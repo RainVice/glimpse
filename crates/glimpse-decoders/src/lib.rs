@@ -1,8 +1,11 @@
 pub mod archive;
+pub mod audio;
 pub mod fallback;
 pub mod folder;
+pub mod font;
 pub mod image;
 pub mod markdown;
+pub mod pdf;
 pub mod plugin_package;
 pub mod table;
 pub mod text;
@@ -10,11 +13,14 @@ pub mod thumbnail;
 
 use glimpse_core::{AppConfig, DecoderRegistry};
 
-pub use archive::ArchiveDecoder;
+pub use archive::{ArchiveDecoder, extract_archive_entry_to_temp};
+pub use audio::AudioDecoder;
 pub use fallback::HexFallbackDecoder;
 pub use folder::FolderDecoder;
+pub use font::FontDecoder;
 pub use image::ImageDecoder;
 pub use markdown::MarkdownDecoder;
+pub use pdf::PdfDecoder;
 pub use plugin_package::PluginPackageDecoder;
 pub use table::TableDecoder;
 pub use text::TextDecoder;
@@ -25,6 +31,9 @@ pub fn default_registry(config: &AppConfig) -> DecoderRegistry {
     let mut registry = DecoderRegistry::new();
     registry.register(PluginPackageDecoder);
     registry.register(DesignThumbnailDecoder);
+    registry.register(PdfDecoder);
+    registry.register(FontDecoder);
+    registry.register(AudioDecoder);
     registry.register(ImageDecoder);
     registry.register(MarkdownDecoder);
     registry.register(TableDecoder);

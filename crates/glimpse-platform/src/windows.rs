@@ -13,6 +13,7 @@ use anyhow::{Result, bail};
 use tracing::{debug, warn};
 use windows::Win32::{
     Foundation::{CloseHandle, HWND, LPARAM, LRESULT, POINT, WPARAM},
+    Graphics::Dwm::{DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute},
     System::{
         Com::{
             CLSCTX_ALL, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance,
@@ -44,13 +45,17 @@ use windows::Win32::{
         WindowsAndMessaging::{
             AppendMenuW, CallNextHookEx, CreateIconFromResourceEx, CreatePopupMenu,
             CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu, DispatchMessageW,
-            FindWindowExW, GUITHREADINFO, GetClassNameW, GetCursorPos, GetForegroundWindow,
-            GetGUIThreadInfo, GetMessageW, GetWindowThreadProcessId, HHOOK, IDI_APPLICATION,
-            KBDLLHOOKSTRUCT, LR_DEFAULTCOLOR, LoadIconW, MF_CHECKED, MF_DISABLED, MF_GRAYED,
-            MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, PostQuitMessage, RegisterClassW,
-            SetForegroundWindow, SetWindowsHookExW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TrackPopupMenu,
+            FindWindowExW, GUITHREADINFO, GWL_EXSTYLE, GetClassNameW, GetCursorPos,
+            GetForegroundWindow, GetGUIThreadInfo, GetMessageW, GetWindowLongPtrW,
+            GetWindowThreadProcessId, HHOOK, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST,
+            IDI_APPLICATION, KBDLLHOOKSTRUCT, LR_DEFAULTCOLOR, LoadIconW, MF_CHECKED, MF_DISABLED,
+            MF_GRAYED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, PostQuitMessage, RegisterClassW,
+            SW_HIDE, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+            SWP_SHOWWINDOW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
+            SetWindowsHookExW, ShowWindowAsync, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TrackPopupMenu,
             TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL, WINDOW_EX_STYLE, WINDOW_STYLE,
-            WM_APP, WM_COMMAND, WM_DESTROY, WM_KEYDOWN, WM_RBUTTONUP, WNDCLASSW,
+            WM_APP, WM_COMMAND, WM_DESTROY, WM_KEYDOWN, WM_RBUTTONUP, WNDCLASSW, WS_EX_APPWINDOW,
+            WS_EX_TOOLWINDOW,
         },
     },
 };
@@ -335,6 +340,98 @@ impl PlatformBridge for WindowsPlatform {
         }
 
         Ok(true)
+    }
+
+    fn configure_floating_overlay(&self, raw_handle: isize, topmost: bool) {
+        if raw_handle == 0 {
+            return;
+        }
+        let hwnd = HWND(raw_handle as *mut core::ffi::c_void);
+        // SAFETY: Valid Win32 HWND owned by the active GPUI preview window.
+        unsafe {
+            // Hide from the Windows taskbar (`ShowInTaskbar = false`) like QuickLook.
+            let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            let next_ex = (ex & !(WS_EX_APPWINDOW.0 as isize)) | (WS_EX_TOOLWINDOW.0 as isize);
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next_ex);
+
+            // Enable native Windows 11 rounded corners and soft DWM drop shadow.
+            let corner = DWMWCP_ROUND;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                (&raw const corner).cast(),
+                std::mem::size_of_val(&corner) as u32,
+            );
+
+            // Place above Explorer WITHOUT stealing focus (`SWP_NOACTIVATE` + `SW_SHOWNOACTIVATE`).
+            let insert_after = if topmost { HWND_TOPMOST } else { HWND_TOP };
+            let _ = SetWindowPos(
+                hwnd,
+                Some(insert_after),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+            );
+            let _ = ShowWindowAsync(hwnd, SW_SHOWNOACTIVATE);
+        }
+    }
+
+    fn show_overlay_no_activate(&self, raw_handle: isize, topmost: bool) {
+        if raw_handle == 0 {
+            return;
+        }
+        let hwnd = HWND(raw_handle as *mut core::ffi::c_void);
+        // SAFETY: Raises/shows our floating preview HWND without activating or stealing focus.
+        unsafe {
+            let insert_after = if topmost { HWND_TOPMOST } else { HWND_TOP };
+            let _ = ShowWindowAsync(hwnd, SW_SHOWNOACTIVATE);
+            let _ = SetWindowPos(
+                hwnd,
+                Some(insert_after),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+        }
+    }
+
+    fn hide_overlay(&self, raw_handle: isize) {
+        if raw_handle == 0 {
+            return;
+        }
+        let hwnd = HWND(raw_handle as *mut core::ffi::c_void);
+        // SAFETY: Hides our floating overlay cleanly without leaving a taskbar button.
+        unsafe {
+            let _ = ShowWindowAsync(hwnd, SW_HIDE);
+        }
+    }
+
+    fn set_overlay_topmost(&self, raw_handle: isize, topmost: bool) {
+        if raw_handle == 0 {
+            return;
+        }
+        let hwnd = HWND(raw_handle as *mut core::ffi::c_void);
+        // SAFETY: Updates Z-order without altering size, position, or keyboard focus.
+        unsafe {
+            let insert_after = if topmost {
+                HWND_TOPMOST
+            } else {
+                HWND_NOTOPMOST
+            };
+            let _ = SetWindowPos(
+                hwnd,
+                Some(insert_after),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
     }
 }
 

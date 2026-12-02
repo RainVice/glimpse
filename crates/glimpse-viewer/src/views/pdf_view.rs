@@ -1,0 +1,122 @@
+use std::sync::Arc;
+
+use glimpse_core::PdfPagePreview;
+use gpui_kit::component::ActiveTheme;
+use gpui_kit::*;
+
+pub fn render_pdf_view(
+    page_count: usize,
+    pages: &[PdfPagePreview],
+    active_page: usize,
+    cached_page_image: Option<&Arc<Image>>,
+    zoom_percent: Option<u32>,
+    truncated: bool,
+    cx: &App,
+) -> AnyElement {
+    let muted = cx.theme().muted_foreground;
+    let border = cx.theme().border.opacity(0.45);
+
+    let Some(page_meta) = pages.get(active_page).or_else(|| pages.first()) else {
+        return div()
+            .flex()
+            .flex_1()
+            .items_center()
+            .justify_center()
+            .text_sm()
+            .text_color(muted)
+            .child("PDF contains no renderable pages")
+            .into_any_element();
+    };
+
+    let Some(image) = cached_page_image else {
+        return div()
+            .flex()
+            .flex_1()
+            .items_center()
+            .justify_center()
+            .text_sm()
+            .text_color(muted)
+            .child("Preparing PDF page...")
+            .into_any_element();
+    };
+
+    let sheet_canvas: AnyElement = match zoom_percent {
+        Some(pct) => {
+            let scale = pct as f32 / 100.0;
+            let scaled_w = (page_meta.width as f32 * scale * 0.65).max(160.0);
+            let scaled_h = (page_meta.height as f32 * scale * 0.65).max(160.0);
+            div()
+                .id("pdf-zoom-scroll")
+                .flex()
+                .flex_1()
+                .size_full()
+                .overflow_scroll()
+                .p_4()
+                .child(
+                    div()
+                        .rounded_md()
+                        .overflow_hidden()
+                        .border_1()
+                        .border_color(border)
+                        .bg(rgb(0xFFFFFF))
+                        .child(
+                            img(image.clone())
+                                .w(px(scaled_w))
+                                .h(px(scaled_h))
+                                .object_fit(ObjectFit::Contain),
+                        ),
+                )
+                .into_any_element()
+        }
+        None => div()
+            .flex()
+            .flex_1()
+            .size_full()
+            .items_center()
+            .justify_center()
+            .p_3()
+            .overflow_hidden()
+            .child(
+                div()
+                    .size_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        img(image.clone())
+                            .size_full()
+                            .object_fit(ObjectFit::Contain),
+                    ),
+            )
+            .into_any_element(),
+    };
+
+    let mut page_badge = format!("Page {} / {page_count}", page_meta.page_number);
+    if truncated {
+        page_badge.push_str(&format!(" (previewing first {} pages)", pages.len()));
+    }
+
+    div()
+        .relative()
+        .flex()
+        .flex_col()
+        .flex_1()
+        .size_full()
+        .min_h(px(0.0))
+        .child(sheet_canvas)
+        .child(
+            div().flex().flex_row().justify_center().pb_2().child(
+                div()
+                    .px_3()
+                    .py(px(3.0))
+                    .rounded_full()
+                    .bg(cx.theme().secondary.opacity(0.85))
+                    .border_1()
+                    .border_color(border)
+                    .text_xs()
+                    .text_color(muted)
+                    .child(page_badge),
+            ),
+        )
+        .into_any_element()
+}

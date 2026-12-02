@@ -6,6 +6,7 @@
 mod views;
 
 use std::{
+    fs,
     io::ErrorKind,
     path::{Path, PathBuf},
     sync::{
@@ -19,7 +20,7 @@ use glimpse_core::{
     AppConfig, CacheKey, CancelToken, DecoderRegistry, FileProbe, PreviewBody, PreviewCache,
     PreviewDocument, RequestId, format_bytes,
 };
-use glimpse_decoders::default_registry;
+use glimpse_decoders::{default_registry, extract_archive_entry_to_temp};
 use glimpse_ipc::{
     DaemonCommand, IpcError, IpcServer, read_message, send_message, viewer_endpoint,
 };
@@ -32,13 +33,17 @@ use gpui_kit::component::{
     label::Label,
 };
 use gpui_kit::*;
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use tracing::{debug, info, warn};
 
 use crate::views::{
     archive_view::render_archive_view,
+    audio_view::render_audio_view,
     folder_view::render_folder_view,
+    font_view::render_font_view,
     image_view::{render_image_view, to_gpui_image_format},
     markdown_view::render_markdown_view,
+    pdf_view::render_pdf_view,
     table_view::render_table_view,
     text_view::render_text_view,
 };
@@ -81,20 +86,83 @@ fn load_plugin_registry() -> Arc<PluginRegistry> {
     Arc::new(reg)
 }
 
+fn extract_raw_window_handle(window: &Window) -> isize {
+    let Ok(handle) = HasWindowHandle::window_handle(window) else {
+        return 0;
+    };
+    match handle.as_raw() {
+        RawWindowHandle::Win32(win32) => win32.hwnd.get(),
+        _ => 0,
+    }
+}
+
+/// Compact QuickLook-style borderless ghost icon button for the 38px floating header bar.
+fn header_icon_btn(
+    id: impl Into<ElementId>,
+    glyph: &'static str,
+    active: bool,
+    danger_hover: bool,
+    cx: &App,
+) -> Stateful<Div> {
+    let fg = if active {
+        cx.theme().primary
+    } else {
+        cx.theme().foreground.opacity(0.78)
+    };
+    let bg = if active {
+        cx.theme().primary.opacity(0.14)
+    } else {
+        cx.theme().background.opacity(0.0)
+    };
+    let hover_bg = if danger_hover {
+        Hsla::from(rgb(0xE81123)).opacity(0.85)
+    } else {
+        cx.theme().accent.opacity(0.16)
+    };
+    let hover_fg = if danger_hover {
+        Hsla::from(rgb(0xFFFFFF))
+    } else {
+        cx.theme().foreground
+    };
+
+    div()
+        .id(id)
+        .w(px(28.0))
+        .h(px(26.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded_md()
+        .bg(bg)
+        .text_sm()
+        .text_color(fg)
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover_bg).text_color(hover_fg))
+        .child(glyph)
+}
+
 struct GlimpseViewer {
     focus_handle: FocusHandle,
+    raw_hwnd: isize,
     registry: Arc<DecoderRegistry>,
     plugins: SharedPluginRegistry,
     plugin_host: Arc<PluginHost>,
     cache: Arc<PreviewCache>,
     serve_mode: bool,
     visible: bool,
+    topmost: bool,
     idle_since: Option<Instant>,
     idle_exit_secs: u64,
     paths: Vec<PathBuf>,
     current_index: usize,
     document: Option<Arc<PreviewDocument>>,
     cached_gpui_image: Option<Arc<Image>>,
+    cached_pdf_page_image: Option<Arc<Image>>,
+    cached_audio_cover: Option<Arc<Image>>,
+    active_pdf_page: usize,
+    /// When previewing a file extracted from inside an archive, tracks `(archive_path, entry_path)`.
+    nested_origin: Option<(PathBuf, String)>,
+    nested_temp_file: Option<PathBuf>,
     error_message: Option<String>,
     pinned: bool,
     show_spotter: bool,
@@ -121,6 +189,7 @@ impl GlimpseViewer {
         let plugin_host = Arc::new(PluginHost::new());
         let cache = Arc::new(PreviewCache::new(config.preloader_capacity));
         let focus_handle = cx.focus_handle();
+        let raw_hwnd = extract_raw_window_handle(window);
 
         let search_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Find in preview... (Esc)"));
@@ -133,15 +202,25 @@ impl GlimpseViewer {
 
         let (paths, current_index) = resolve_navigation_list(initial_paths);
         let starts_visible = !serve_mode || !paths.is_empty();
+        let topmost = true;
+
+        // Configure native QuickLook-style floating overlay: hidden from taskbar,
+        // Win11 rounded corners, always on top, and NEVER steals focus from Explorer.
+        native_platform().configure_floating_overlay(raw_hwnd, topmost);
+        if !starts_visible {
+            native_platform().hide_overlay(raw_hwnd);
+        }
 
         let mut viewer = Self {
             focus_handle,
+            raw_hwnd,
             registry,
             plugins,
             plugin_host,
             cache,
             serve_mode,
             visible: starts_visible,
+            topmost,
             idle_since: if starts_visible {
                 None
             } else {
@@ -152,6 +231,11 @@ impl GlimpseViewer {
             current_index,
             document: None,
             cached_gpui_image: None,
+            cached_pdf_page_image: None,
+            cached_audio_cover: None,
+            active_pdf_page: 0,
+            nested_origin: None,
+            nested_temp_file: None,
             error_message: None,
             pinned: false,
             show_spotter: false,
@@ -165,6 +249,7 @@ impl GlimpseViewer {
         };
 
         viewer.load_current(Some(window));
+        // Set GPUI internal focus handle without activating the OS window.
         window.focus(&viewer.focus_handle, cx);
 
         if let Some(rx) = ipc_rx {
@@ -207,6 +292,7 @@ impl GlimpseViewer {
                                 idle_secs = viewer.idle_exit_secs,
                                 "idle grace period elapsed; exiting warm viewer to reclaim memory"
                             );
+                            viewer.clear_nested_temp();
                             viewer.cache.clear();
                             cx.quit();
                             return false;
@@ -231,8 +317,14 @@ impl GlimpseViewer {
     ) {
         match cmd {
             DaemonCommand::Preview {
-                paths, neighbors, ..
+                paths,
+                neighbors,
+                only_if_visible,
+                ..
             } => {
+                if only_if_visible && !self.visible {
+                    return;
+                }
                 if !paths.is_empty() {
                     self.show_paths(paths, neighbors, window, cx);
                 }
@@ -271,6 +363,7 @@ impl GlimpseViewer {
                 }
             }
             DaemonCommand::Quit => {
+                self.clear_nested_temp();
                 self.cache.clear();
                 cx.quit();
             }
@@ -284,6 +377,7 @@ impl GlimpseViewer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.clear_nested_temp();
         let (paths, current_index) = resolve_navigation_list(incoming_paths);
         self.paths = paths;
         self.current_index = current_index;
@@ -297,22 +391,25 @@ impl GlimpseViewer {
             self.preload_paths(neighbors);
         }
 
-        window.activate_window();
-        window.focus(&self.focus_handle, cx);
-        cx.activate(true);
+        // Float above Explorer WITHOUT stealing keyboard focus!
+        native_platform().show_overlay_no_activate(self.raw_hwnd, self.topmost);
         cx.notify();
     }
 
-    fn dismiss_or_hide(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn dismiss_or_hide(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.clear_nested_temp();
         self.cache.clear();
         self.cached_gpui_image = None;
+        self.cached_pdf_page_image = None;
+        self.cached_audio_cover = None;
         if self.serve_mode {
             self.document = None;
             self.error_message = None;
             self.status_notice = None;
             self.visible = false;
             self.idle_since = Some(Instant::now());
-            window.minimize_window();
+            native_platform().hide_overlay(self.raw_hwnd);
+            #[cfg(target_os = "macos")]
             cx.hide();
             cx.notify();
         } else {
@@ -320,8 +417,21 @@ impl GlimpseViewer {
         }
     }
 
+    fn clear_nested_temp(&mut self) {
+        self.nested_origin = None;
+        if let Some(tmp) = self.nested_temp_file.take() {
+            let _ = fs::remove_file(tmp);
+        }
+    }
+
     fn current_path(&self) -> Option<&PathBuf> {
         self.paths.get(self.current_index)
+    }
+
+    fn active_display_path(&self) -> Option<&PathBuf> {
+        self.nested_temp_file
+            .as_ref()
+            .or_else(|| self.current_path())
     }
 
     fn plugin_snapshot(&self) -> Arc<PluginRegistry> {
@@ -331,11 +441,43 @@ impl GlimpseViewer {
             .clone()
     }
 
+    fn prepare_document_surfaces(&mut self, doc: &PreviewDocument) {
+        self.cached_gpui_image = None;
+        self.cached_pdf_page_image = None;
+        self.cached_audio_cover = None;
+        self.active_pdf_page = 0;
+
+        match &doc.body {
+            PreviewBody::Image {
+                format,
+                encoded_bytes,
+                ..
+            } => {
+                let img = Image::from_bytes(to_gpui_image_format(*format), encoded_bytes.clone());
+                self.cached_gpui_image = Some(Arc::new(img));
+            }
+            PreviewBody::Pdf { pages, .. } => {
+                if let Some(first) = pages.first() {
+                    let img = Image::from_bytes(ImageFormat::Png, first.png_bytes.clone());
+                    self.cached_pdf_page_image = Some(Arc::new(img));
+                }
+            }
+            PreviewBody::Audio {
+                cover_art: Some((fmt, bytes)),
+                ..
+            } => {
+                let img = Image::from_bytes(to_gpui_image_format(*fmt), bytes.clone());
+                self.cached_audio_cover = Some(Arc::new(img));
+            }
+            _ => {}
+        }
+    }
+
     fn load_current(&mut self, window: Option<&mut Window>) {
+        self.clear_nested_temp();
         self.active_sheet = 0;
         self.zoom_percent = None;
         self.status_notice = None;
-        self.cached_gpui_image = None;
 
         let Some(path) = self.current_path().cloned() else {
             self.document = None;
@@ -343,36 +485,86 @@ impl GlimpseViewer {
             return;
         };
 
+        self.load_path_into_view(&path, window, true);
+    }
+
+    fn load_path_into_view(&mut self, path: &Path, window: Option<&mut Window>, preload: bool) {
         let plugins = self.plugin_snapshot();
         match decode_with_cache(
-            &path,
+            path,
             &self.registry,
             &plugins,
             &self.plugin_host,
             &self.cache,
         ) {
             Ok(doc) => {
-                if let PreviewBody::Image {
-                    format,
-                    encoded_bytes,
-                    ..
-                } = &doc.body
-                {
-                    let img =
-                        Image::from_bytes(to_gpui_image_format(*format), encoded_bytes.clone());
-                    self.cached_gpui_image = Some(Arc::new(img));
-                }
+                self.prepare_document_surfaces(&doc);
                 if let Some(w) = window {
                     w.set_window_title(&format!("Glimpse — {}", doc.title));
                 }
                 self.document = Some(doc);
                 self.error_message = None;
-                self.spawn_preloader();
+                if preload {
+                    self.spawn_preloader();
+                }
             }
             Err(err) => {
                 self.document = None;
                 self.error_message = Some(err.to_string());
             }
+        }
+    }
+
+    fn open_archive_entry(
+        &mut self,
+        entry_path: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(archive_path) = self.current_path().cloned() else {
+            return;
+        };
+        match extract_archive_entry_to_temp(&archive_path, &entry_path) {
+            Ok(temp_path) => {
+                self.clear_nested_temp();
+                self.nested_origin = Some((archive_path, entry_path));
+                self.nested_temp_file = Some(temp_path.clone());
+                self.active_sheet = 0;
+                self.zoom_percent = None;
+                self.status_notice = None;
+                self.load_path_into_view(&temp_path, Some(window), false);
+            }
+            Err(err) => {
+                self.status_notice = Some(format!("Cannot preview entry: {err}"));
+            }
+        }
+        cx.notify();
+    }
+
+    fn exit_nested_archive_entry(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.nested_origin.is_some() {
+            self.load_current(Some(window));
+            cx.notify();
+        }
+    }
+
+    fn switch_pdf_page(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let Some(doc) = &self.document else {
+            return;
+        };
+        let PreviewBody::Pdf { pages, .. } = &doc.body else {
+            return;
+        };
+        if pages.len() <= 1 {
+            return;
+        }
+        let next = (self.active_pdf_page as isize + delta)
+            .clamp(0, pages.len().saturating_sub(1) as isize) as usize;
+        if next != self.active_pdf_page {
+            self.active_pdf_page = next;
+            let img = Image::from_bytes(ImageFormat::Png, pages[next].png_bytes.clone());
+            self.cached_pdf_page_image = Some(Arc::new(img));
+            cx.notify();
         }
     }
 
@@ -408,7 +600,7 @@ impl GlimpseViewer {
     }
 
     fn install_current_plugin(&mut self, cx: &mut Context<Self>) {
-        let Some(path) = self.current_path().cloned() else {
+        let Some(path) = self.active_display_path().cloned() else {
             return;
         };
         let plugins_dir = default_plugins_dir();
@@ -420,7 +612,7 @@ impl GlimpseViewer {
                 }
                 self.cache.clear();
                 self.status_notice = Some(format!(
-                    "Installed plugin '{}' v{} — ready immediately",
+                    "Installed '{}' v{} — ready immediately",
                     installed.manifest.name, installed.manifest.version
                 ));
                 info!(
@@ -438,6 +630,14 @@ impl GlimpseViewer {
     }
 
     fn navigate_delta(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(
+            self.document.as_ref().map(|d| &d.body),
+            Some(PreviewBody::Pdf { pages, .. }) if pages.len() > 1
+        ) && self.paths.len() <= 1
+        {
+            self.switch_pdf_page(delta, cx);
+            return;
+        }
         if self.paths.len() <= 1 {
             return;
         }
@@ -459,23 +659,30 @@ impl GlimpseViewer {
             PreviewBody::Image { .. } => {
                 if let Some(img) = &self.cached_gpui_image {
                     cx.write_to_clipboard(ClipboardItem::new_image(img.as_ref()));
-                    self.status_notice = Some("Image copied to clipboard".into());
+                    self.status_notice = Some("Image copied".into());
+                    cx.notify();
+                }
+            }
+            PreviewBody::Pdf { .. } => {
+                if let Some(img) = &self.cached_pdf_page_image {
+                    cx.write_to_clipboard(ClipboardItem::new_image(img.as_ref()));
+                    self.status_notice = Some("PDF page copied as image".into());
                     cx.notify();
                 }
             }
             PreviewBody::Text { content, .. } => {
                 cx.write_to_clipboard(ClipboardItem::new_string(content.clone()));
-                self.status_notice = Some("Text copied to clipboard".into());
+                self.status_notice = Some("Text copied".into());
                 cx.notify();
             }
             PreviewBody::Markdown { raw_markdown, .. } => {
                 cx.write_to_clipboard(ClipboardItem::new_string(raw_markdown.clone()));
-                self.status_notice = Some("Markdown copied to clipboard".into());
+                self.status_notice = Some("Markdown copied".into());
                 cx.notify();
             }
             PreviewBody::Hex { lines, .. } => {
                 cx.write_to_clipboard(ClipboardItem::new_string(lines.join("\n")));
-                self.status_notice = Some("Hex dump copied to clipboard".into());
+                self.status_notice = Some("Hex dump copied".into());
                 cx.notify();
             }
             PreviewBody::Table { sheets, .. } => {
@@ -499,7 +706,7 @@ impl GlimpseViewer {
                     cx.write_to_clipboard(ClipboardItem::new_string(
                         path.to_string_lossy().into_owned(),
                     ));
-                    self.status_notice = Some("File path copied".into());
+                    self.status_notice = Some("Path copied".into());
                     cx.notify();
                 }
             }
@@ -509,7 +716,7 @@ impl GlimpseViewer {
     fn adjust_zoom(&mut self, direction: isize, cx: &mut Context<Self>) {
         if !matches!(
             self.document.as_ref().map(|d| &d.body),
-            Some(PreviewBody::Image { .. })
+            Some(PreviewBody::Image { .. } | PreviewBody::Pdf { .. })
         ) {
             return;
         }
@@ -538,6 +745,8 @@ impl GlimpseViewer {
             self.search_query.clear();
             window.focus(&self.focus_handle, cx);
             cx.notify();
+        } else if self.nested_origin.is_some() {
+            self.exit_nested_archive_entry(window, cx);
         } else {
             self.dismiss_or_hide(window, cx);
         }
@@ -551,7 +760,7 @@ impl GlimpseViewer {
 
     fn on_open_current(&mut self, _: &OpenCurrent, window: &mut Window, cx: &mut Context<Self>) {
         if !self.show_search
-            && let Some(path) = self.current_path().cloned()
+            && let Some(path) = self.active_display_path().cloned()
         {
             let _ = native_platform().open_with_default(&path);
             if !self.pinned {
@@ -628,15 +837,32 @@ impl GlimpseViewer {
         }
         let mut bar = div().flex().flex_row().items_center().gap_1();
         for (idx, sheet) in sheets.iter().enumerate() {
-            let mut btn = Button::new(("sheet-tab", idx)).label(sheet.name.clone());
-            if idx == self.active_sheet {
-                btn = btn.primary();
-            }
-            btn = btn.on_click(cx.listener(move |this, _, _, cx| {
-                this.active_sheet = idx;
-                cx.notify();
-            }));
-            bar = bar.child(btn);
+            let active = idx == self.active_sheet;
+            let bg = if active {
+                cx.theme().primary.opacity(0.18)
+            } else {
+                cx.theme().background.opacity(0.0)
+            };
+            let fg = if active {
+                cx.theme().primary
+            } else {
+                cx.theme().muted_foreground
+            };
+            let tab = div()
+                .id(("sheet-tab", idx))
+                .px_2()
+                .py(px(3.0))
+                .rounded_md()
+                .bg(bg)
+                .text_xs()
+                .text_color(fg)
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.active_sheet = idx;
+                    cx.notify();
+                }))
+                .child(sheet.name.clone());
+            bar = bar.child(tab);
         }
         Some(bar.into_any_element())
     }
@@ -651,7 +877,7 @@ impl GlimpseViewer {
                 .justify_center()
                 .p_6()
                 .gap_2()
-                .child(Label::new("Failed to preview file"))
+                .child(Label::new("Unable to preview file"))
                 .child(
                     div()
                         .text_sm()
@@ -670,7 +896,12 @@ impl GlimpseViewer {
                 .justify_center()
                 .p_6()
                 .gap_2()
-                .child(Label::new("Glimpse"))
+                .child(
+                    div()
+                        .text_xl()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child("Glimpse"),
+                )
                 .child(
                     div()
                         .text_sm()
@@ -723,15 +954,29 @@ impl GlimpseViewer {
                 total_uncompressed,
                 truncated,
                 ..
-            } => render_archive_view(
-                format,
-                entries,
-                *total_entries,
-                *total_uncompressed,
-                *truncated,
-                &self.search_query,
-                cx,
-            ),
+            } => {
+                let entity = cx.weak_entity();
+                render_archive_view(
+                    format,
+                    entries,
+                    *total_entries,
+                    *total_uncompressed,
+                    *truncated,
+                    &self.search_query,
+                    move |entry_path, _idx| {
+                        let entity = entity.clone();
+                        Box::new(move |_ev, window, app| {
+                            if let Some(view) = entity.upgrade() {
+                                let path = entry_path.clone();
+                                view.update(app, |this, cx| {
+                                    this.open_archive_entry(path, window, cx);
+                                });
+                            }
+                        })
+                    },
+                    cx,
+                )
+            }
             PreviewBody::Table {
                 format,
                 sheets,
@@ -743,6 +988,66 @@ impl GlimpseViewer {
                 *truncated,
                 &self.search_query,
                 sheet_tabs,
+                cx,
+            ),
+            PreviewBody::Pdf {
+                page_count,
+                pages,
+                truncated,
+            } => render_pdf_view(
+                *page_count,
+                pages,
+                self.active_pdf_page,
+                self.cached_pdf_page_image.as_ref(),
+                self.zoom_percent,
+                *truncated,
+                cx,
+            ),
+            PreviewBody::Font {
+                family,
+                subfamily,
+                full_name,
+                version,
+                glyph_count,
+                weight,
+                is_italic,
+                is_monospace,
+                has_cjk,
+            } => render_font_view(
+                family,
+                subfamily,
+                full_name,
+                version.as_deref(),
+                *glyph_count,
+                *weight,
+                *is_italic,
+                *is_monospace,
+                *has_cjk,
+                cx,
+            ),
+            PreviewBody::Audio {
+                format,
+                title,
+                artist,
+                album,
+                duration_secs,
+                sample_rate,
+                channels,
+                bitrate_kbps,
+                waveform,
+                ..
+            } => render_audio_view(
+                format,
+                title.as_deref(),
+                artist.as_deref(),
+                album.as_deref(),
+                *duration_secs,
+                *sample_rate,
+                *channels,
+                *bitrate_kbps,
+                self.cached_audio_cover.as_ref(),
+                waveform,
+                &doc.title,
                 cx,
             ),
             PreviewBody::Folder {
@@ -773,24 +1078,24 @@ impl GlimpseViewer {
                     .flex_1()
                     .size_full()
                     .min_h(px(0.0))
-                    .p_3()
-                    .gap_2()
+                    .bg(cx.theme().background.opacity(0.76))
                     .child(
                         div()
                             .id("hex-scroll")
                             .flex_1()
                             .size_full()
                             .overflow_scroll()
-                            .p_3()
-                            .rounded_md()
-                            .border_1()
-                            .border_color(cx.theme().border)
+                            .p_4()
                             .font_family(mono)
                             .text_xs()
                             .child(dump),
                     )
                     .child(
                         div()
+                            .px_4()
+                            .py_1()
+                            .border_t_1()
+                            .border_color(cx.theme().border.opacity(0.35))
                             .text_xs()
                             .text_color(cx.theme().muted_foreground)
                             .child(format!(
@@ -802,18 +1107,18 @@ impl GlimpseViewer {
                     .into_any_element()
             }
             PreviewBody::PropertyCard { heading, summary } => {
-                let border = cx.theme().border;
+                let border = cx.theme().border.opacity(0.45);
                 let muted = cx.theme().muted_foreground;
                 let mut card = div()
                     .flex()
                     .flex_col()
-                    .w(px(520.0))
+                    .w(px(500.0))
                     .p_6()
                     .gap_3()
-                    .rounded_lg()
+                    .rounded_xl()
                     .border_1()
                     .border_color(border)
-                    .bg(cx.theme().secondary)
+                    .bg(cx.theme().secondary.opacity(0.68))
                     .child(
                         div()
                             .text_lg()
@@ -883,18 +1188,18 @@ impl GlimpseViewer {
             return None;
         }
         let doc = self.document.as_ref()?;
-        let border = cx.theme().border;
+        let border = cx.theme().border.opacity(0.4);
         let muted = cx.theme().muted_foreground;
 
         let mut panel = div()
             .flex()
             .flex_col()
-            .w(px(260.0))
+            .w(px(250.0))
             .flex_shrink_0()
             .h_full()
             .p_3()
             .gap_2()
-            .bg(cx.theme().secondary)
+            .bg(cx.theme().secondary.opacity(0.72))
             .border_l_1()
             .border_color(border)
             .child(
@@ -902,7 +1207,7 @@ impl GlimpseViewer {
                     .text_xs()
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(muted)
-                    .child("INSPECTOR (SPOTTER)"),
+                    .child("INSPECTOR"),
             );
 
         for item in &doc.properties {
@@ -936,144 +1241,233 @@ impl GlimpseViewer {
 
 impl Render for GlimpseViewer {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let title = self
-            .document
-            .as_ref()
-            .map(|d| d.title.clone())
-            .unwrap_or_else(|| "Glimpse".to_string());
+        let title = match (&self.nested_origin, &self.document) {
+            (Some((_, entry)), _) => entry.clone(),
+            (None, Some(d)) => d.title.clone(),
+            (None, None) => "Glimpse".to_string(),
+        };
         let subtitle = self
             .document
             .as_ref()
             .and_then(|d| d.subtitle.clone())
             .unwrap_or_default();
-        let decoder_id = self
-            .document
-            .as_ref()
-            .map(|d| d.decoder_id.clone())
-            .unwrap_or_else(|| "idle".to_string());
-        let plugin_count = self.plugin_snapshot().all().len();
 
-        let is_image = matches!(
+        let is_zoomable = matches!(
             self.document.as_ref().map(|d| &d.body),
-            Some(PreviewBody::Image { .. })
+            Some(PreviewBody::Image { .. } | PreviewBody::Pdf { .. })
         );
+        let is_searchable = matches!(
+            self.document.as_ref().map(|d| &d.body),
+            Some(
+                PreviewBody::Text { .. }
+                    | PreviewBody::Markdown { .. }
+                    | PreviewBody::Table { .. }
+                    | PreviewBody::Archive { .. }
+                    | PreviewBody::Folder { .. }
+            )
+        );
+        let pdf_pages_count = match self.document.as_ref().map(|d| &d.body) {
+            Some(PreviewBody::Pdf { pages, .. }) => pages.len(),
+            _ => 0,
+        };
         let can_install_plugin = self
             .document
             .as_ref()
             .is_some_and(|d| d.actions.iter().any(|a| a.id == "install_plugin"));
-        let open_path = self.current_path().cloned();
-        let pin_label = if self.pinned { "Pinned" } else { "Pin" };
-        let info_label = if self.show_spotter {
-            "Hide Info"
-        } else {
-            "Info"
-        };
-        let zoom_label = self
-            .zoom_percent
-            .map(|p| format!("{p}%"))
-            .unwrap_or_else(|| "Fit".to_string());
+        let open_path = self.active_display_path().cloned();
 
-        let mut controls = div().flex().flex_row().items_center().gap_1();
+        let border = cx.theme().border.opacity(0.42);
+        let muted = cx.theme().muted_foreground;
+        let header_bg = cx.theme().secondary.opacity(0.55);
 
-        if self.paths.len() > 1 {
-            controls = controls
-                .child(Button::new("prev-file").label("<").on_click(cx.listener(
-                    |this, _, window, cx| {
-                        this.navigate_delta(-1, window, cx);
+        // QuickLook-inspired left header cluster: [↑ Topmost] [◈ Pin] (optional ← Back)
+        let mut left_controls = div().flex().flex_row().items_center().gap(px(2.0));
+        left_controls = left_controls
+            .child(
+                header_icon_btn("toggle-topmost", "↑", self.topmost, false, cx).on_click(
+                    cx.listener(|this, _, _, cx| {
+                        this.topmost = !this.topmost;
+                        native_platform().set_overlay_topmost(this.raw_hwnd, this.topmost);
+                        cx.notify();
+                    }),
+                ),
+            )
+            .child(
+                header_icon_btn("toggle-pin", "◈", self.pinned, false, cx).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.pinned = !this.pinned;
+                        cx.notify();
                     },
-                )))
-                .child(
-                    div()
-                        .px_1()
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(format!("{}/{}", self.current_index + 1, self.paths.len())),
-                )
-                .child(Button::new("next-file").label(">").on_click(cx.listener(
+                )),
+            );
+
+        if self.nested_origin.is_some() {
+            left_controls = left_controls.child(
+                header_icon_btn("back-archive", "←", true, false, cx).on_click(cx.listener(
                     |this, _, window, cx| {
-                        this.navigate_delta(1, window, cx);
+                        this.exit_nested_archive_entry(window, cx);
                     },
-                )));
+                )),
+            );
         }
 
-        if is_image {
-            controls = controls
+        // QuickLook-inspired right icon toolbar (compact ghost icons, zero heavy boxes)
+        let mut right_controls = div().flex().flex_row().items_center().gap(px(2.0));
+
+        if pdf_pages_count > 1 {
+            right_controls = right_controls
                 .child(
-                    Button::new("zoom-out")
-                        .label("-")
+                    header_icon_btn("pdf-prev", "‹", false, false, cx)
+                        .on_click(cx.listener(|this, _, _, cx| this.switch_pdf_page(-1, cx))),
+                )
+                .child(div().px_1().text_xs().text_color(muted).child(format!(
+                    "{}/{}",
+                    self.active_pdf_page + 1,
+                    pdf_pages_count
+                )))
+                .child(
+                    header_icon_btn("pdf-next", "›", false, false, cx)
+                        .on_click(cx.listener(|this, _, _, cx| this.switch_pdf_page(1, cx))),
+                );
+        } else if self.paths.len() > 1 && self.nested_origin.is_none() {
+            right_controls = right_controls
+                .child(
+                    header_icon_btn("prev-file", "‹", false, false, cx).on_click(cx.listener(
+                        |this, _, window, cx| {
+                            this.navigate_delta(-1, window, cx);
+                        },
+                    )),
+                )
+                .child(div().px_1().text_xs().text_color(muted).child(format!(
+                    "{}/{}",
+                    self.current_index + 1,
+                    self.paths.len()
+                )))
+                .child(
+                    header_icon_btn("next-file", "›", false, false, cx).on_click(cx.listener(
+                        |this, _, window, cx| {
+                            this.navigate_delta(1, window, cx);
+                        },
+                    )),
+                );
+        }
+
+        if is_zoomable {
+            let zoom_label = self
+                .zoom_percent
+                .map(|p| format!("{p}%"))
+                .unwrap_or_else(|| "Fit".to_string());
+            let zoom_hover = cx.theme().accent.opacity(0.14);
+            right_controls = right_controls
+                .child(
+                    header_icon_btn("zoom-out", "−", false, false, cx)
                         .on_click(cx.listener(|this, _, _, cx| this.adjust_zoom(-1, cx))),
                 )
                 .child(
-                    Button::new("zoom-reset")
-                        .label(zoom_label)
+                    div()
+                        .id("zoom-reset")
+                        .px_2()
+                        .h(px(26.0))
+                        .flex()
+                        .items_center()
+                        .rounded_md()
+                        .text_xs()
+                        .text_color(muted)
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(zoom_hover))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.zoom_percent = None;
                             cx.notify();
-                        })),
+                        }))
+                        .child(zoom_label),
                 )
                 .child(
-                    Button::new("zoom-in")
-                        .label("+")
+                    header_icon_btn("zoom-in", "+", false, false, cx)
                         .on_click(cx.listener(|this, _, _, cx| this.adjust_zoom(1, cx))),
                 );
-        } else if self.document.is_some() {
-            controls = controls.child(Button::new("toggle-search").label("Find").on_click(
-                cx.listener(|this, _, window, cx| {
-                    this.on_toggle_search(&ToggleSearch, window, cx);
-                }),
-            ));
         }
 
-        controls = controls
-            .child(
-                Button::new("copy-current")
-                    .label("Copy")
-                    .on_click(cx.listener(|this, _, _, cx| this.copy_current(cx))),
-            )
-            .child(
-                Button::new("toggle-info")
-                    .label(info_label)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.show_spotter = !this.show_spotter;
-                        cx.notify();
-                    })),
-            )
-            .child(
-                Button::new("toggle-pin")
-                    .label(pin_label)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.pinned = !this.pinned;
-                        cx.notify();
-                    })),
+        if is_searchable {
+            right_controls = right_controls.child(
+                header_icon_btn("toggle-search", "⌕", self.show_search, false, cx).on_click(
+                    cx.listener(|this, _, window, cx| {
+                        this.on_toggle_search(&ToggleSearch, window, cx);
+                    }),
+                ),
             );
+        }
+
+        if self.document.is_some() {
+            right_controls = right_controls
+                .child(
+                    header_icon_btn("copy-current", "⎘", false, false, cx)
+                        .on_click(cx.listener(|this, _, _, cx| this.copy_current(cx))),
+                )
+                .child(
+                    header_icon_btn("toggle-info", "ⓘ", self.show_spotter, false, cx).on_click(
+                        cx.listener(|this, _, _, cx| {
+                            this.show_spotter = !this.show_spotter;
+                            cx.notify();
+                        }),
+                    ),
+                );
+        }
 
         if can_install_plugin {
-            controls = controls.child(
+            right_controls = right_controls.child(
                 Button::new("install-plugin-bar")
                     .primary()
-                    .label("Install Plugin")
+                    .label("Install")
                     .on_click(cx.listener(|this, _, _, cx| this.install_current_plugin(cx))),
             );
-        } else {
-            controls = controls.child(
-                Button::new("open-default")
-                    .primary()
-                    .label("Open")
-                    .on_click(move |_, _, _| {
-                        if let Some(p) = &open_path {
-                            let _ = native_platform().open_with_default(p);
-                        }
-                    }),
+        } else if self.document.is_some() {
+            right_controls = right_controls.child(
+                header_icon_btn("open-default", "↗", false, false, cx).on_click(move |_, _, _| {
+                    if let Some(p) = &open_path {
+                        let _ = native_platform().open_with_default(p);
+                    }
+                }),
             );
         }
 
-        controls = controls.child(Button::new("close-window").label("Close").on_click(
-            cx.listener(|this, _, window, cx| {
-                this.dismiss_or_hide(window, cx);
-            }),
-        ));
+        right_controls = right_controls
+            .child(
+                header_icon_btn("toggle-fullscreen", "⤢", false, false, cx)
+                    .on_click(|_, window, _| window.toggle_fullscreen()),
+            )
+            .child(
+                header_icon_btn("close-window", "✕", false, true, cx).on_click(cx.listener(
+                    |this, _, window, cx| {
+                        this.dismiss_or_hide(window, cx);
+                    },
+                )),
+            );
+
+        // Draggable 38px floating title area (matches QuickLook caption bar)
+        let mut title_row = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .flex_1()
+            .h_full()
+            .min_w(px(0.0))
+            .px_2()
+            .gap_2()
+            .window_control_area(WindowControlArea::Drag)
+            .child(
+                div()
+                    .text_sm()
+                    .font_weight(FontWeight::MEDIUM)
+                    .truncate()
+                    .child(title),
+            );
+        if !subtitle.is_empty() {
+            title_row =
+                title_row.child(div().text_xs().truncate().text_color(muted).child(subtitle));
+        }
 
         let mut main_area = div()
+            .relative()
             .flex()
             .flex_row()
             .flex_1()
@@ -1086,9 +1480,23 @@ impl Render for GlimpseViewer {
             main_area = main_area.child(sidebar);
         }
 
-        let footer_right = self.status_notice.clone().unwrap_or_else(|| {
-            "Space/Esc: Close · ←/→: Switch · Enter: Open · Ctrl/Cmd+F: Find".into()
-        });
+        // Whisper-quiet floating toast pill bottom-right only when a notice is active.
+        if let Some(notice) = &self.status_notice {
+            main_area = main_area.child(
+                div()
+                    .absolute()
+                    .bottom_3()
+                    .right_3()
+                    .px_3()
+                    .py_1()
+                    .rounded_full()
+                    .bg(cx.theme().secondary.opacity(0.92))
+                    .border_1()
+                    .border_color(border)
+                    .text_xs()
+                    .child(notice.clone()),
+            );
+        }
 
         let mut root = div()
             .track_focus(&self.focus_handle)
@@ -1107,36 +1515,27 @@ impl Render for GlimpseViewer {
             .flex()
             .flex_col()
             .size_full()
-            .bg(cx.theme().background)
+            .bg(cx.theme().background.opacity(0.68))
             .text_color(cx.theme().foreground)
+            .border_1()
+            .border_color(border)
             .child(
-                // Top control bar
+                // Sleek 38px floating QuickLook-style translucent header bar
                 div()
                     .flex()
                     .flex_row()
                     .items_center()
-                    .justify_between()
-                    .px_4()
-                    .py_2()
-                    .gap_3()
+                    .w_full()
+                    .h(px(38.0))
+                    .flex_shrink_0()
+                    .px_2()
+                    .gap_1()
+                    .bg(header_bg)
                     .border_b_1()
-                    .border_color(cx.theme().border)
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .child(Label::new(title))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .truncate()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(subtitle),
-                            ),
-                    )
-                    .child(controls),
+                    .border_color(border)
+                    .child(left_controls)
+                    .child(title_row)
+                    .child(right_controls),
             );
 
         if self.show_search {
@@ -1145,42 +1544,24 @@ impl Render for GlimpseViewer {
                     .flex()
                     .flex_row()
                     .items_center()
-                    .px_4()
-                    .py_2()
+                    .px_3()
+                    .py_1()
                     .gap_2()
-                    .bg(cx.theme().secondary)
+                    .bg(header_bg)
                     .border_b_1()
-                    .border_color(cx.theme().border)
+                    .border_color(border)
                     .child(div().flex_1().child(Input::new(&self.search_input)))
                     .child(
-                        Button::new("close-search")
-                            .label("Done")
-                            .on_click(cx.listener(|this, _, window, cx| {
+                        header_icon_btn("close-search", "✕", false, false, cx).on_click(
+                            cx.listener(|this, _, window, cx| {
                                 this.on_dismiss(&Dismiss, window, cx);
-                            })),
+                            }),
+                        ),
                     ),
             );
         }
 
-        root.child(main_area).child(
-            // Footer status bar
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .px_4()
-                .py_1()
-                .border_t_1()
-                .border_color(cx.theme().border)
-                .text_xs()
-                .text_color(cx.theme().muted_foreground)
-                .child(format!(
-                    "Decoder: {decoder_id} · Preloader: {} · Plugins: {plugin_count}",
-                    self.cache.len()
-                ))
-                .child(footer_right),
-        )
+        root.child(main_area)
     }
 }
 
@@ -1330,6 +1711,7 @@ fn main() {
                         req_id: RequestId(1),
                         paths: initial_paths,
                         neighbors: Vec::new(),
+                        only_if_visible: false,
                     };
                     let _ = send_message(&ep, &cmd);
                 }
@@ -1351,20 +1733,35 @@ fn main() {
         init(cx);
         bind_shortcuts(cx);
 
-        let bounds = Bounds::centered(None, size(px(960.0), px(680.0)), cx);
+        let bounds = Bounds::centered(None, size(px(920.0), px(640.0)), cx);
         let paths = initial_paths.clone();
         let rx = ipc_rx_cell.borrow_mut().take();
+
+        #[cfg(target_os = "windows")]
+        let backdrop = WindowBackgroundAppearance::MicaBackdrop;
+        #[cfg(not(target_os = "windows"))]
+        let backdrop = WindowBackgroundAppearance::Blurred;
+
         open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
+                titlebar: Some(TitlebarOptions {
+                    title: None,
+                    appears_transparent: true,
+                    traffic_light_position: None,
+                }),
+                focus: false,
+                show: true,
+                is_movable: true,
+                is_resizable: true,
+                is_minimizable: false,
+                window_background: backdrop,
+                window_min_size: Some(size(px(460.0), px(320.0))),
                 ..Default::default()
             },
             cx,
             move |window, cx| cx.new(|cx| GlimpseViewer::new(paths, serve_mode, rx, window, cx)),
         )
-        .expect("failed to open Glimpse preview window");
-        if !serve_mode || !initial_paths.is_empty() {
-            cx.activate(true);
-        }
+        .expect("failed to open Glimpse preview overlay");
     });
 }

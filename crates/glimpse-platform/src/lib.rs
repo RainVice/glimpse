@@ -48,6 +48,19 @@ pub trait PlatformBridge: Send + Sync {
     fn set_autostart(&self, enabled: bool) -> Result<()>;
     fn start_keyboard_hook(&self) -> Result<Option<Receiver<HookKey>>>;
     fn run_tray_loop(&self, on_command: Box<dyn Fn(TrayCommand) + Send + 'static>) -> Result<bool>;
+
+    /// Configures a native preview window as a QuickLook-style floating overlay
+    /// (hidden from taskbar, rounded corners, topmost without stealing focus).
+    fn configure_floating_overlay(&self, _raw_handle: isize, _topmost: bool) {}
+
+    /// Shows or raises the floating overlay without stealing focus from the file manager.
+    fn show_overlay_no_activate(&self, _raw_handle: isize, _topmost: bool) {}
+
+    /// Hides the floating overlay cleanly (no taskbar stub) while keeping the warm process alive.
+    fn hide_overlay(&self, _raw_handle: isize) {}
+
+    /// Toggles always-on-top z-order without stealing focus.
+    fn set_overlay_topmost(&self, _raw_handle: isize, _topmost: bool) {}
 }
 
 #[cfg(target_os = "windows")]

@@ -47,7 +47,7 @@ pub fn render_image_view(
                 .flex_1()
                 .size_full()
                 .overflow_scroll()
-                .p_4()
+                .p_3()
                 .child(
                     img(image.clone())
                         .w(px(scaled_w))
@@ -62,7 +62,7 @@ pub fn render_image_view(
             .size_full()
             .items_center()
             .justify_center()
-            .p_4()
+            .p_2()
             .overflow_hidden()
             .child(
                 img(image.clone())
@@ -82,12 +82,18 @@ pub fn render_image_view(
 
     if let Some(note) = source_note {
         wrapper = wrapper.child(
-            div()
-                .px_4()
-                .py_1()
-                .text_xs()
-                .text_color(cx.theme().muted_foreground)
-                .child(note.to_string()),
+            div().flex().flex_row().justify_center().pb_2().child(
+                div()
+                    .px_3()
+                    .py(px(2.0))
+                    .rounded_full()
+                    .bg(cx.theme().secondary.opacity(0.8))
+                    .border_1()
+                    .border_color(cx.theme().border.opacity(0.4))
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(note.to_string()),
+            ),
         );
     }
 

@@ -11,8 +11,8 @@ pub use cancel::{CancelToken, RequestId, RequestIdGenerator};
 pub use config::AppConfig;
 pub use decoder::{Decoder, DecoderRegistry, priority};
 pub use document::{
-    ArchiveEntry, DirectoryEntry, ImageFormatKind, MarkdownBlock, PreviewAction, PreviewBody,
-    PreviewDocument, PropertyItem, StyledSpan, TableSheet, format_bytes,
+    ArchiveEntry, DirectoryEntry, ImageFormatKind, MarkdownBlock, PdfPagePreview, PreviewAction,
+    PreviewBody, PreviewDocument, PropertyItem, StyledSpan, TableSheet, format_bytes,
 };
 pub use plugin::{ManifestError, PluginKind, PluginManifest, PluginPermission, PluginRuntime};
 pub use probe::{FileProbe, PROBE_HEADER_LEN, ProbeError};

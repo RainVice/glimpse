@@ -38,6 +38,10 @@ pub enum DaemonCommand {
         paths: Vec<PathBuf>,
         #[serde(default)]
         neighbors: Vec<PathBuf>,
+        /// When true (e.g. Explorer arrow-key navigation), only switch content if
+        /// the preview overlay is already visible; never reopen a hidden warm viewer.
+        #[serde(default)]
+        only_if_visible: bool,
     },
     /// Toggle preview for the given selection (close if already showing same target).
     Toggle {
@@ -148,6 +152,7 @@ mod tests {
             req_id: RequestId(42),
             paths: vec![PathBuf::from("/tmp/example.png")],
             neighbors: vec![PathBuf::from("/tmp/next.png")],
+            only_if_visible: false,
         };
 
         let mut buf = Vec::new();
@@ -178,6 +183,7 @@ mod tests {
                 req_id: RequestId(7),
                 paths: vec![PathBuf::from("demo.md")],
                 neighbors: vec![],
+                only_if_visible: true,
             };
             send_message(&ep_clone, &cmd).unwrap();
         });
@@ -192,6 +198,7 @@ mod tests {
                 req_id: RequestId(7),
                 paths: vec![PathBuf::from("demo.md")],
                 neighbors: vec![],
+                only_if_visible: true,
             }
         );
     }

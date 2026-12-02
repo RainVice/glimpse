@@ -119,6 +119,16 @@ pub struct TableSheet {
     pub total_rows: usize,
 }
 
+/// A single rasterized page inside a PDF preview.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PdfPagePreview {
+    pub page_number: usize,
+    pub width: u32,
+    pub height: u32,
+    /// PNG-encoded raster image for zero-cost GPUI display and clipboard copy.
+    pub png_bytes: Vec<u8>,
+}
+
 /// Unified, UI-agnostic intermediate representation (IR) produced by both
 /// built-in decoders and external WASM/Subprocess plugins.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -167,6 +177,35 @@ pub enum PreviewBody {
         format: String,
         sheets: Vec<TableSheet>,
         truncated: bool,
+    },
+    Pdf {
+        page_count: usize,
+        pages: Vec<PdfPagePreview>,
+        truncated: bool,
+    },
+    Font {
+        family: String,
+        subfamily: String,
+        full_name: String,
+        version: Option<String>,
+        glyph_count: u16,
+        weight: u16,
+        is_italic: bool,
+        is_monospace: bool,
+        has_cjk: bool,
+    },
+    Audio {
+        format: String,
+        title: Option<String>,
+        artist: Option<String>,
+        album: Option<String>,
+        duration_secs: Option<f64>,
+        sample_rate: Option<u32>,
+        channels: Option<u16>,
+        bitrate_kbps: Option<u32>,
+        cover_art: Option<(ImageFormatKind, Vec<u8>)>,
+        /// Normalized 0..=100 amplitude envelope peaks for visual waveform rendering.
+        waveform: Vec<u8>,
     },
     Folder {
         file_count: u64,

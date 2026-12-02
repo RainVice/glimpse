@@ -175,6 +175,7 @@ pub fn render_markdown_view(
         .flex_1()
         .size_full()
         .min_h(px(0.0))
+        .bg(cx.theme().background.opacity(0.76))
         .overflow_scroll()
         .child(col)
         .into_any_element()

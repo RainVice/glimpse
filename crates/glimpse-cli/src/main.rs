@@ -173,6 +173,7 @@ fn main() -> Result<()> {
         req_id: RequestId(1),
         paths: abs_paths.clone(),
         neighbors: Vec::new(),
+        only_if_visible: false,
     };
 
     // Fast path 1: hot-switch an already-warm `glimpse-viewer --serve`.

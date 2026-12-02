@@ -4,7 +4,7 @@ use gpui_kit::*;
 
 use super::contains_ci;
 
-const MAX_RENDERED_LINES: usize = 350;
+const MAX_RENDERED_LINES: usize = 400;
 
 pub fn render_text_view(
     content: &str,
@@ -16,13 +16,16 @@ pub fn render_text_view(
     cx: &App,
 ) -> AnyElement {
     let mono_font = cx.theme().mono_font_family.clone();
-    let muted = cx.theme().muted_foreground;
-    let highlight_bg = cx.theme().accent.opacity(0.25);
+    let muted = cx.theme().muted_foreground.opacity(0.55);
+    let note_muted = cx.theme().muted_foreground;
+    let highlight_bg = cx.theme().accent.opacity(0.26);
+    let surface_bg = cx.theme().background.opacity(0.76);
 
     let mut rows = div()
         .flex()
         .flex_col()
         .w_full()
+        .py_2()
         .font_family(mono_font)
         .text_sm()
         .gap_0();
@@ -37,14 +40,14 @@ pub fn render_text_view(
                 match_count += 1;
             }
 
-            let mut line_el = div().flex().flex_row().w_full().px_2().py(px(1.0)).gap_3();
+            let mut line_el = div().flex().flex_row().w_full().px_3().py(px(1.5)).gap_3();
             if is_match {
                 line_el = line_el.bg(highlight_bg);
             }
 
             line_el = line_el.child(
                 div()
-                    .w(px(40.0))
+                    .w(px(36.0))
                     .flex_shrink_0()
                     .text_xs()
                     .text_color(muted)
@@ -68,14 +71,14 @@ pub fn render_text_view(
             if is_match {
                 match_count += 1;
             }
-            let mut line_el = div().flex().flex_row().w_full().px_2().py(px(1.0)).gap_3();
+            let mut line_el = div().flex().flex_row().w_full().px_3().py(px(1.5)).gap_3();
             if is_match {
                 line_el = line_el.bg(highlight_bg);
             }
             line_el = line_el
                 .child(
                     div()
-                        .w(px(40.0))
+                        .w(px(36.0))
                         .flex_shrink_0()
                         .text_xs()
                         .text_color(muted)
@@ -96,35 +99,37 @@ pub fn render_text_view(
         .flex_1()
         .size_full()
         .min_h(px(0.0))
-        .p_3()
-        .gap_2()
+        .bg(surface_bg)
         .child(
             div()
                 .id("text-preview-scroll")
                 .flex_1()
                 .size_full()
                 .overflow_scroll()
-                .p_2()
-                .rounded_md()
-                .border_1()
-                .border_color(cx.theme().border)
                 .child(rows),
         );
 
     let mut notes = Vec::new();
     if !search_query.is_empty() {
-        notes.push(format!(
-            "{match_count} matching line(s) for \"{search_query}\""
-        ));
+        notes.push(format!("{match_count} match(es) for \"{search_query}\""));
     }
     if truncated {
         notes.push(format!(
-            "Preview truncated ({encoding}, total {})",
+            "Showing excerpt ({encoding}, total {})",
             format_bytes(total_bytes)
         ));
     }
     if !notes.is_empty() {
-        container = container.child(div().text_xs().text_color(muted).child(notes.join(" · ")));
+        container = container.child(
+            div()
+                .px_3()
+                .py_1()
+                .border_t_1()
+                .border_color(cx.theme().border.opacity(0.35))
+                .text_xs()
+                .text_color(note_muted)
+                .child(notes.join(" · ")),
+        );
     }
 
     container.into_any_element()

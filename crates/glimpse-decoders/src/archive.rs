@@ -204,6 +204,107 @@ fn read_tar<R: std::io::Read>(
     ))
 }
 
+const MAX_NESTED_PREVIEW_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Safely extracts a single file entry from a ZIP, TAR, or TAR.GZ archive into a
+/// bounded temporary file so Glimpse can preview it with any built-in or plugin decoder.
+pub fn extract_archive_entry_to_temp(
+    archive_path: &std::path::Path,
+    entry_path: &str,
+) -> Result<std::path::PathBuf> {
+    let probe = FileProbe::from_path(archive_path)?;
+    let kind = ArchiveDecoder::detect(&probe)
+        .ok_or_else(|| anyhow::anyhow!("not a supported archive: {}", archive_path.display()))?;
+
+    let leaf_name = std::path::Path::new(entry_path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty() && !n.contains(".."))
+        .unwrap_or("entry.bin");
+    let safe_leaf: String = leaf_name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ' ') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+
+    let out_dir = std::env::temp_dir().join("glimpse-nested");
+    std::fs::create_dir_all(&out_dir)?;
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let dest = out_dir.join(format!("{}-{stamp}-{safe_leaf}", std::process::id()));
+
+    match kind {
+        ArchiveKind::Zip => {
+            let file = File::open(archive_path)?;
+            let mut archive = zip::ZipArchive::new(file)?;
+            let item = archive.by_name(entry_path)?;
+            if item.is_dir() {
+                bail!("cannot preview directory entry");
+            }
+            if item.size() > MAX_NESTED_PREVIEW_BYTES {
+                bail!(
+                    "entry exceeds {} secondary-preview limit",
+                    format_bytes(MAX_NESTED_PREVIEW_BYTES)
+                );
+            }
+            let mut out = File::create(&dest)?;
+            let mut limited = std::io::Read::take(item, MAX_NESTED_PREVIEW_BYTES + 1);
+            let copied = std::io::copy(&mut limited, &mut out)?;
+            if copied > MAX_NESTED_PREVIEW_BYTES {
+                let _ = std::fs::remove_file(&dest);
+                bail!(
+                    "entry exceeds {} secondary-preview limit",
+                    format_bytes(MAX_NESTED_PREVIEW_BYTES)
+                );
+            }
+        }
+        ArchiveKind::Tar => {
+            extract_tar_entry(File::open(archive_path)?, entry_path, &dest)?;
+        }
+        ArchiveKind::TarGz => {
+            extract_tar_entry(GzDecoder::new(File::open(archive_path)?), entry_path, &dest)?;
+        }
+    }
+
+    Ok(dest)
+}
+
+fn extract_tar_entry<R: std::io::Read>(
+    reader: R,
+    entry_path: &str,
+    dest: &std::path::Path,
+) -> Result<()> {
+    let mut archive = tar::Archive::new(reader);
+    for entry in archive.entries()? {
+        let entry = entry?;
+        let current = entry.path()?.to_string_lossy().into_owned();
+        if current == entry_path {
+            if entry.header().entry_type().is_dir() {
+                bail!("cannot preview directory entry");
+            }
+            let mut out = File::create(dest)?;
+            let mut limited = std::io::Read::take(entry, MAX_NESTED_PREVIEW_BYTES + 1);
+            let copied = std::io::copy(&mut limited, &mut out)?;
+            if copied > MAX_NESTED_PREVIEW_BYTES {
+                let _ = std::fs::remove_file(dest);
+                bail!(
+                    "entry exceeds {} secondary-preview limit",
+                    format_bytes(MAX_NESTED_PREVIEW_BYTES)
+                );
+            }
+            return Ok(());
+        }
+    }
+    bail!("entry `{entry_path}` not found in tar archive")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -242,6 +343,12 @@ mod tests {
             }
             other => panic!("expected Archive body, got {other:?}"),
         }
+
+        // Verify nested secondary extraction preserves extension and contents.
+        let extracted = extract_archive_entry_to_temp(&path, "docs/hello.txt").unwrap();
+        assert_eq!(extracted.extension().and_then(|e| e.to_str()), Some("txt"));
+        assert_eq!(fs::read_to_string(&extracted).unwrap(), "hello archive");
+        let _ = fs::remove_file(&extracted);
 
         let _ = fs::remove_dir_all(&dir);
     }

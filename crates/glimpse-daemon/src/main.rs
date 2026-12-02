@@ -229,6 +229,7 @@ fn spawn_keyboard_worker(
                                 req_id: req_gen.next_id(),
                                 paths: snapshot.selected,
                                 neighbors: snapshot.neighbors,
+                                only_if_visible: true,
                             };
                             let _ = supervisor.send_if_running(&cmd);
                         }
@@ -248,6 +249,7 @@ fn dispatch_direct_files(paths: Vec<PathBuf>) -> Result<()> {
         req_id: RequestId(1),
         paths: abs_paths.clone(),
         neighbors: Vec::new(),
+        only_if_visible: false,
     };
 
     if send_message(&viewer_endpoint(), &cmd).is_ok() {

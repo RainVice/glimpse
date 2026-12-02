@@ -13,9 +13,10 @@ pub fn render_table_view(
     sheet_tabs: Option<AnyElement>,
     cx: &App,
 ) -> AnyElement {
-    let border = cx.theme().border;
+    let border = cx.theme().border.opacity(0.35);
     let muted = cx.theme().muted_foreground;
-    let even_bg = cx.theme().table_even;
+    let even_bg = cx.theme().table_even.opacity(0.45);
+    let surface_bg = cx.theme().background.opacity(0.76);
 
     let Some(sheet) = sheets.get(active_sheet).or_else(|| sheets.first()) else {
         return div()
@@ -41,11 +42,11 @@ pub fn render_table_view(
         let mut hrow = div()
             .flex()
             .flex_row()
-            .bg(cx.theme().table_head)
+            .bg(cx.theme().table_head.opacity(0.70))
             .border_b_1()
             .border_color(border)
-            .px_2()
-            .py_1()
+            .px_3()
+            .py_2()
             .gap_2()
             .text_xs()
             .font_weight(FontWeight::SEMIBOLD);
@@ -58,7 +59,7 @@ pub fn render_table_view(
         );
         for col_idx in 0..col_count {
             let label = sheet.headers.get(col_idx).cloned().unwrap_or_default();
-            hrow = hrow.child(div().w(px(140.0)).flex_shrink_0().truncate().child(label));
+            hrow = hrow.child(div().w(px(144.0)).flex_shrink_0().truncate().child(label));
         }
         table = table.child(hrow);
     }
@@ -68,7 +69,7 @@ pub fn render_table_view(
         if !search_query.is_empty() && !row.iter().any(|cell| contains_ci(cell, search_query)) {
             continue;
         }
-        let mut r = div().flex().flex_row().px_2().py_1().gap_2().text_xs();
+        let mut r = div().flex().flex_row().px_3().py(px(5.0)).gap_2().text_xs();
         if shown % 2 == 1 {
             r = r.bg(even_bg);
         }
@@ -81,7 +82,7 @@ pub fn render_table_view(
         );
         for col_idx in 0..col_count {
             let val = row.get(col_idx).cloned().unwrap_or_default();
-            r = r.child(div().w(px(140.0)).flex_shrink_0().truncate().child(val));
+            r = r.child(div().w(px(144.0)).flex_shrink_0().truncate().child(val));
         }
         table = table.child(r);
         shown += 1;
@@ -93,19 +94,25 @@ pub fn render_table_view(
         .flex_1()
         .size_full()
         .min_h(px(0.0))
-        .p_3()
-        .gap_2();
+        .bg(surface_bg);
 
     if let Some(tabs) = sheet_tabs {
-        wrapper = wrapper.child(tabs);
+        wrapper = wrapper.child(
+            div()
+                .px_3()
+                .py_1()
+                .border_b_1()
+                .border_color(border)
+                .child(tabs),
+        );
     }
 
     let mut footer = format!(
-        "{format} · Sheet \"{}\" · {} total row(s)",
+        "{format} · Sheet \"{}\" · {} row(s)",
         sheet.name, sheet.total_rows
     );
     if !search_query.is_empty() {
-        footer.push_str(&format!(" · showing {shown} matching row(s)"));
+        footer.push_str(&format!(" · {shown} match(es)"));
     } else if truncated {
         footer.push_str(" · preview capped at 300 rows");
     }
@@ -117,11 +124,17 @@ pub fn render_table_view(
                 .flex_1()
                 .size_full()
                 .overflow_scroll()
-                .rounded_md()
-                .border_1()
-                .border_color(border)
                 .child(table),
         )
-        .child(div().text_xs().text_color(muted).child(footer))
+        .child(
+            div()
+                .px_3()
+                .py_1()
+                .border_t_1()
+                .border_color(border)
+                .text_xs()
+                .text_color(muted)
+                .child(footer),
+        )
         .into_any_element()
 }

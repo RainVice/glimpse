@@ -9,3 +9,4 @@ description = "Public plugin contract and JSON-RPC envelopes for building Glimps
 [dependencies]
 glimpse-core.workspace = true
 serde.workspace = true
+serde_json.workspace = true

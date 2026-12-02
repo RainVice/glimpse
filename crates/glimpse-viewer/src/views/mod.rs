@@ -1,7 +1,10 @@
 pub mod archive_view;
+pub mod audio_view;
 pub mod folder_view;
+pub mod font_view;
 pub mod image_view;
 pub mod markdown_view;
+pub mod pdf_view;
 pub mod table_view;
 pub mod text_view;
 
