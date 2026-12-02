@@ -12,7 +12,7 @@ use std::{
 use anyhow::{Result, bail};
 use tracing::{debug, warn};
 use windows::Win32::{
-    Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM},
+    Foundation::{CloseHandle, HWND, LPARAM, LRESULT, POINT, WPARAM},
     System::{
         Com::{
             CLSCTX_ALL, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance,
@@ -23,6 +23,7 @@ use windows::Win32::{
             HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_SZ, RegCloseKey,
             RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
         },
+        Threading::CreateMutexW,
         Variant::VARIANT,
     },
     UI::{
@@ -36,20 +37,20 @@ use windows::Win32::{
         },
         Shell::{
             IFolderView, IShellBrowser, IShellItemArray, IShellWindows, IWebBrowserApp, NIF_ICON,
-            NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, SID_STopLevelBrowser,
-            SIGDN_FILESYSPATH, SVGIO_SELECTION, SWC_DESKTOP, SWFO_NEEDDISPATCH, Shell_NotifyIconW,
-            ShellWindows,
+            NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
+            SID_STopLevelBrowser, SIGDN_FILESYSPATH, SVGIO_SELECTION, SWC_DESKTOP,
+            SWFO_NEEDDISPATCH, Shell_NotifyIconW, ShellWindows,
         },
         WindowsAndMessaging::{
-            AppendMenuW, CallNextHookEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
-            DestroyMenu, DispatchMessageW, FindWindowExW, GUITHREADINFO, GetClassNameW,
-            GetCursorPos, GetForegroundWindow, GetGUIThreadInfo, GetMessageW,
-            GetWindowThreadProcessId, HHOOK, IDI_APPLICATION, KBDLLHOOKSTRUCT, LoadIconW,
-            MF_CHECKED, MF_DISABLED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG,
-            PostQuitMessage, RegisterClassW, SetForegroundWindow, SetWindowsHookExW,
-            TPM_BOTTOMALIGN, TPM_LEFTALIGN, TrackPopupMenu, TranslateMessage, UnhookWindowsHookEx,
-            WH_KEYBOARD_LL, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_COMMAND, WM_DESTROY,
-            WM_KEYDOWN, WM_RBUTTONUP, WNDCLASSW,
+            AppendMenuW, CallNextHookEx, CreateIconFromResourceEx, CreatePopupMenu,
+            CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu, DispatchMessageW,
+            FindWindowExW, GUITHREADINFO, GetClassNameW, GetCursorPos, GetForegroundWindow,
+            GetGUIThreadInfo, GetMessageW, GetWindowThreadProcessId, HHOOK, IDI_APPLICATION,
+            KBDLLHOOKSTRUCT, LR_DEFAULTCOLOR, LoadIconW, MF_CHECKED, MF_DISABLED, MF_GRAYED,
+            MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, PostQuitMessage, RegisterClassW,
+            SetForegroundWindow, SetWindowsHookExW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TrackPopupMenu,
+            TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL, WINDOW_EX_STYLE, WINDOW_STYLE,
+            WM_APP, WM_COMMAND, WM_DESTROY, WM_KEYDOWN, WM_RBUTTONUP, WNDCLASSW,
         },
     },
 };
@@ -60,6 +61,8 @@ use crate::{HookKey, PlatformBridge, SelectionSnapshot, TrayCommand};
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const RUN_KEY_PATH: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
 const RUN_VALUE_NAME: PCWSTR = w!("Glimpse");
+const APP_MUTEX_NAME: PCWSTR = w!("GlimpseSingleInstanceMutex");
+const TRAY_ICON_PNG: &[u8] = include_bytes!("../../../assets/glimpse-tray-32.png");
 
 const WM_TRAY_ICON: u32 = WM_APP + 1;
 const MENU_AUTOSTART: usize = 1001;
@@ -254,8 +257,9 @@ impl PlatformBridge for WindowsPlatform {
     fn run_tray_loop(&self, on_command: Box<dyn Fn(TrayCommand) + Send + 'static>) -> Result<bool> {
         let _ = TRAY_HANDLER.set(Mutex::new(on_command));
 
-        // SAFETY: Standard Win32 hidden message window + Shell_NotifyIconW tray lifecycle.
+        // SAFETY: Standard Win32 named mutex + hidden message window + Shell_NotifyIconW tray lifecycle.
         unsafe {
+            let app_mutex = CreateMutexW(None, false, APP_MUTEX_NAME).ok();
             let hmodule = GetModuleHandleW(None)?;
             let hinstance = hmodule.into();
             let class_name = w!("GlimpseDaemonTrayWindow");
@@ -283,20 +287,35 @@ impl PlatformBridge for WindowsPlatform {
                 None,
             )?;
 
+            let (tray_icon, owns_icon) = match CreateIconFromResourceEx(
+                TRAY_ICON_PNG,
+                true,
+                0x0003_0000,
+                32,
+                32,
+                LR_DEFAULTCOLOR,
+            ) {
+                Ok(icon) => (icon, true),
+                Err(_) => (LoadIconW(None, IDI_APPLICATION).unwrap_or_default(), false),
+            };
+
             let mut nid = NOTIFYICONDATAW {
                 cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
                 hWnd: hwnd,
                 uID: 1,
-                uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
+                uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_INFO,
                 uCallbackMessage: WM_TRAY_ICON,
-                hIcon: LoadIconW(None, IDI_APPLICATION).unwrap_or_default(),
+                hIcon: tray_icon,
+                dwInfoFlags: NIIF_INFO,
                 ..Default::default()
             };
 
-            let tip = "Glimpse — Press Space to Preview";
-            for (dst, src) in nid.szTip.iter_mut().zip(tip.encode_utf16()) {
-                *dst = src;
-            }
+            copy_utf16_str(&mut nid.szTip, "Glimpse — 按空格键快速预览文件");
+            copy_utf16_str(&mut nid.szInfoTitle, "Glimpse 已在后台就绪");
+            copy_utf16_str(
+                &mut nid.szInfo,
+                "在文件资源管理器或桌面选中任意文件，按空格键即可瞬间预览。",
+            );
 
             let _ = Shell_NotifyIconW(NIM_ADD, &nid);
 
@@ -307,9 +326,22 @@ impl PlatformBridge for WindowsPlatform {
             }
 
             let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+            if owns_icon {
+                let _ = DestroyIcon(tray_icon);
+            }
+            if let Some(mutex) = app_mutex {
+                let _ = CloseHandle(mutex);
+            }
         }
 
         Ok(true)
+    }
+}
+
+fn copy_utf16_str(dst: &mut [u16], text: &str) {
+    let max_chars = dst.len().saturating_sub(1);
+    for (slot, code_unit) in dst.iter_mut().take(max_chars).zip(text.encode_utf16()) {
+        *slot = code_unit;
     }
 }
 
@@ -402,23 +434,18 @@ unsafe fn show_tray_menu(hwnd: HWND) {
             menu,
             MF_STRING | MF_DISABLED | MF_GRAYED,
             0,
-            w!("Glimpse (Space to Preview)"),
+            w!("Glimpse（按空格键快速预览）"),
         );
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(
             menu,
             MF_STRING | autostart_flag,
             MENU_AUTOSTART,
-            w!("Start with Windows"),
+            w!("开机自动启动"),
         );
-        let _ = AppendMenuW(
-            menu,
-            MF_STRING,
-            MENU_OPEN_PLUGINS,
-            w!("Open Plugins Folder"),
-        );
+        let _ = AppendMenuW(menu, MF_STRING, MENU_OPEN_PLUGINS, w!("打开插件目录"));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        let _ = AppendMenuW(menu, MF_STRING, MENU_QUIT, w!("Quit Glimpse"));
+        let _ = AppendMenuW(menu, MF_STRING, MENU_QUIT, w!("退出 Glimpse"));
 
         let mut pt = POINT::default();
         if GetCursorPos(&mut pt).is_ok() {

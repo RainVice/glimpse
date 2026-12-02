@@ -17,7 +17,7 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use glimpse_core::{AppConfig, RequestIdGenerator};
+use glimpse_core::{AppConfig, RequestId, RequestIdGenerator};
 use glimpse_ipc::{
     DaemonCommand, IpcError, IpcServer, daemon_endpoint, is_endpoint_alive, read_message,
     send_message, viewer_endpoint,
@@ -28,8 +28,6 @@ use tracing::{debug, info, warn};
 
 const ARROW_DEBOUNCE: Duration = Duration::from_millis(35);
 const SPACE_DEBOUNCE: Duration = Duration::from_millis(90);
-const VIEWER_READY_POLL_INTERVAL: Duration = Duration::from_millis(40);
-const VIEWER_READY_MAX_ATTEMPTS: usize = 75; // ~3 seconds
 
 struct ViewerSupervisor {
     viewer_ep: String,
@@ -54,16 +52,17 @@ impl ViewerSupervisor {
     }
 
     /// Delivers `cmd` to an active viewer, spawning `glimpse-viewer --serve` on demand
-    /// when receiving `Preview` or `Toggle`.
+    /// with the target paths passed directly so frame 1 displays immediately.
     fn dispatch(&self, cmd: &DaemonCommand) -> Result<()> {
         if send_message(&self.viewer_ep, cmd).is_ok() {
             return Ok(());
         }
 
-        if !matches!(
-            cmd,
-            DaemonCommand::Preview { .. } | DaemonCommand::Toggle { .. }
-        ) {
+        let initial_paths: &[PathBuf] = match cmd {
+            DaemonCommand::Preview { paths, .. } | DaemonCommand::Toggle { paths, .. } => paths,
+            _ => return Ok(()),
+        };
+        if initial_paths.is_empty() {
             return Ok(());
         }
 
@@ -78,34 +77,48 @@ impl ViewerSupervisor {
         info!(viewer = %viewer_bin.display(), "spawning glimpse-viewer on demand");
         Command::new(&viewer_bin)
             .arg("--serve")
+            .args(initial_paths)
             .spawn()
             .with_context(|| format!("failed to spawn viewer binary: {}", viewer_bin.display()))?;
 
-        for _ in 0..VIEWER_READY_MAX_ATTEMPTS {
-            std::thread::sleep(VIEWER_READY_POLL_INTERVAL);
-            if send_message(&self.viewer_ep, cmd).is_ok() {
-                return Ok(());
-            }
-        }
-
-        anyhow::bail!(
-            "timed out waiting for glimpse-viewer IPC endpoint: {}",
-            self.viewer_ep
-        )
+        Ok(())
     }
 }
 
+fn absolutize(path: PathBuf) -> PathBuf {
+    if path.is_absolute() {
+        return path;
+    }
+    std::env::current_dir()
+        .map(|cwd| cwd.join(&path))
+        .unwrap_or(path)
+}
+
+/// Locates the internal `glimpse-viewer` helper binary:
+/// 1. `<exe_dir>/bin/glimpse-viewer(.exe)` (installed / portable clean root layout)
+/// 2. `<exe_dir>/glimpse-viewer(.exe)` (Cargo target / macOS Contents/MacOS layout)
+/// 3. `PATH` fallback
 fn resolve_viewer_binary() -> PathBuf {
     let viewer_name = if cfg!(target_os = "windows") {
         "glimpse-viewer.exe"
     } else {
         "glimpse-viewer"
     };
-    std::env::current_exe()
-        .ok()
-        .and_then(|exe| exe.parent().map(|dir| dir.join(viewer_name)))
-        .filter(|candidate| candidate.is_file())
-        .unwrap_or_else(|| PathBuf::from(viewer_name))
+
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let in_bin = dir.join("bin").join(viewer_name);
+        if in_bin.is_file() {
+            return in_bin;
+        }
+        let sibling = dir.join(viewer_name);
+        if sibling.is_file() {
+            return sibling;
+        }
+    }
+
+    PathBuf::from(viewer_name)
 }
 
 fn spawn_ipc_server(
@@ -229,6 +242,30 @@ fn spawn_keyboard_worker(
     Ok(())
 }
 
+fn dispatch_direct_files(paths: Vec<PathBuf>) -> Result<()> {
+    let abs_paths: Vec<PathBuf> = paths.into_iter().map(absolutize).collect();
+    let cmd = DaemonCommand::Preview {
+        req_id: RequestId(1),
+        paths: abs_paths.clone(),
+        neighbors: Vec::new(),
+    };
+
+    if send_message(&viewer_endpoint(), &cmd).is_ok() {
+        return Ok(());
+    }
+    if send_message(&daemon_endpoint(), &cmd).is_ok() {
+        return Ok(());
+    }
+
+    let viewer_bin = resolve_viewer_binary();
+    Command::new(&viewer_bin)
+        .arg("--serve")
+        .args(&abs_paths)
+        .spawn()
+        .with_context(|| format!("failed to launch viewer binary: {}", viewer_bin.display()))?;
+    Ok(())
+}
+
 fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -236,6 +273,17 @@ fn main() -> Result<()> {
                 .unwrap_or_else(|_| "glimpse_daemon=info".into()),
         )
         .init();
+
+    // Support direct file invocation (drag-and-drop onto Glimpse.exe, "Open with Glimpse",
+    // or double-clicking a `.glimpseplugin` package) without spawning a console window.
+    let direct_paths: Vec<PathBuf> = std::env::args_os()
+        .skip(1)
+        .filter(|arg| !arg.to_string_lossy().starts_with("--"))
+        .map(PathBuf::from)
+        .collect();
+    if !direct_paths.is_empty() {
+        return dispatch_direct_files(direct_paths);
+    }
 
     let config = AppConfig::default();
     let platform = native_platform();
@@ -245,7 +293,7 @@ fn main() -> Result<()> {
     let server = match IpcServer::bind(&daemon_ep) {
         Ok(s) => s,
         Err(IpcError::Io(err)) if err.kind() == ErrorKind::AddrInUse => {
-            info!(endpoint = %daemon_ep, "glimpse-daemon is already running; exiting");
+            info!(endpoint = %daemon_ep, "Glimpse is already running in the system tray");
             return Ok(());
         }
         Err(err) => return Err(err.into()),
@@ -262,7 +310,7 @@ fn main() -> Result<()> {
         idle_exit_secs = config.idle_exit_secs,
         preloader_capacity = config.preloader_capacity,
         plugins = plugin_count,
-        "glimpse-daemon started"
+        "Glimpse resident service started"
     );
 
     let supervisor = Arc::new(ViewerSupervisor::new(viewer_ep));

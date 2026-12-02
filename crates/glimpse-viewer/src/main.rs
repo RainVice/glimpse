@@ -47,6 +47,8 @@ actions!(
     glimpse,
     [
         Dismiss,
+        SpaceDismiss,
+        OpenCurrent,
         PrevFile,
         NextFile,
         ToggleSearch,
@@ -541,6 +543,23 @@ impl GlimpseViewer {
         }
     }
 
+    fn on_space_dismiss(&mut self, _: &SpaceDismiss, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.show_search {
+            self.dismiss_or_hide(window, cx);
+        }
+    }
+
+    fn on_open_current(&mut self, _: &OpenCurrent, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.show_search
+            && let Some(path) = self.current_path().cloned()
+        {
+            let _ = native_platform().open_with_default(&path);
+            if !self.pinned {
+                self.dismiss_or_hide(window, cx);
+            }
+        }
+    }
+
     fn on_prev_file(&mut self, _: &PrevFile, window: &mut Window, cx: &mut Context<Self>) {
         if !self.show_search {
             self.navigate_delta(-1, window, cx);
@@ -656,7 +675,7 @@ impl GlimpseViewer {
                     div()
                         .text_sm()
                         .text_color(cx.theme().muted_foreground)
-                        .child("Pass one or more file paths: glimpse <path...>"),
+                        .child("Select any file in File Explorer and press Space to preview."),
                 )
                 .into_any_element();
         };
@@ -1068,12 +1087,14 @@ impl Render for GlimpseViewer {
         }
 
         let footer_right = self.status_notice.clone().unwrap_or_else(|| {
-            "Esc: Close · ←/→: Switch · Ctrl/Cmd+F: Find · Ctrl/Cmd+C: Copy".into()
+            "Space/Esc: Close · ←/→: Switch · Enter: Open · Ctrl/Cmd+F: Find".into()
         });
 
         let mut root = div()
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::on_dismiss))
+            .on_action(cx.listener(Self::on_space_dismiss))
+            .on_action(cx.listener(Self::on_open_current))
             .on_action(cx.listener(Self::on_prev_file))
             .on_action(cx.listener(Self::on_next_file))
             .on_action(cx.listener(Self::on_toggle_search))
@@ -1249,6 +1270,8 @@ fn spawn_viewer_ipc_listener(server: IpcServer) -> Receiver<DaemonCommand> {
 fn bind_shortcuts(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("escape", Dismiss, None),
+        KeyBinding::new("space", SpaceDismiss, None),
+        KeyBinding::new("enter", OpenCurrent, None),
         KeyBinding::new("left", PrevFile, None),
         KeyBinding::new("right", NextFile, None),
     ]);
