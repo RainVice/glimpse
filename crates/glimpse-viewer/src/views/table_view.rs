@@ -1,9 +1,12 @@
-use glimpse_core::TableSheet;
-use gpui_kit::component::ActiveTheme;
-use gpui_kit::*;
+use glimpse_core::{Strings, TableSheet};
+use gpui_kit::{
+    component::{ActiveTheme, scroll::ScrollableElement},
+    *,
+};
 
 use super::contains_ci;
 
+#[allow(clippy::too_many_arguments)]
 pub fn render_table_view(
     format: &str,
     sheets: &[TableSheet],
@@ -11,6 +14,7 @@ pub fn render_table_view(
     truncated: bool,
     search_query: &str,
     sheet_tabs: Option<AnyElement>,
+    strings: &Strings,
     cx: &App,
 ) -> AnyElement {
     let border = cx.theme().border.opacity(0.35);
@@ -26,7 +30,7 @@ pub fn render_table_view(
             .justify_center()
             .text_sm()
             .text_color(muted)
-            .child("Empty spreadsheet")
+            .child(strings.empty_spreadsheet)
             .into_any_element();
     };
 
@@ -108,28 +112,29 @@ pub fn render_table_view(
     }
 
     let mut footer = format!(
-        "{format} · Sheet \"{}\" · {} row(s)",
-        sheet.name, sheet.total_rows
+        "{format} · {} \"{}\" · {} {}",
+        strings.sheet_label, sheet.name, sheet.total_rows, strings.unit_rows
     );
     if !search_query.is_empty() {
-        footer.push_str(&format!(" · {shown} match(es)"));
+        footer.push_str(&format!(" · {shown} {}", strings.unit_matches));
     } else if truncated {
-        footer.push_str(" · preview capped at 300 rows");
+        footer.push_str(&format!(" · {}", strings.table_truncated));
     }
 
     wrapper
         .child(
             div()
-                .id("table-scroll")
                 .flex_1()
                 .size_full()
-                .overflow_scroll()
-                .child(table),
+                .min_h(px(0.0))
+                .child(table)
+                .overflow_scrollbar()
+                .id("table-view-scroll"),
         )
         .child(
             div()
                 .px_3()
-                .py_1()
+                .py(px(5.0))
                 .border_t_1()
                 .border_color(border)
                 .text_xs()

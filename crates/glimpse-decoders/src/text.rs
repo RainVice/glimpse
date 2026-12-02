@@ -21,46 +21,109 @@ const KNOWN_TEXT_EXTENSIONS: &[&str] = &[
     "txt",
     "md",
     "markdown",
+    "mdx",
     "rs",
     "toml",
+    "lock",
     "json",
     "jsonc",
+    "jsonl",
+    "ndjson",
+    "jsonlines",
     "yaml",
     "yml",
     "xml",
+    "svg",
+    "plist",
+    "xaml",
+    "csproj",
     "html",
     "htm",
+    "vue",
+    "svelte",
+    "astro",
     "css",
     "scss",
+    "sass",
+    "less",
     "js",
     "jsx",
+    "mjs",
+    "cjs",
     "ts",
     "tsx",
+    "mts",
+    "cts",
     "py",
+    "pyi",
     "go",
     "c",
     "h",
     "cpp",
+    "cc",
+    "cxx",
     "hpp",
+    "hxx",
     "cs",
     "java",
     "kt",
+    "kts",
+    "gradle",
     "swift",
+    "zig",
+    "lua",
+    "rb",
+    "php",
+    "pl",
+    "pm",
+    "r",
+    "dart",
+    "scala",
+    "groovy",
+    "ex",
+    "exs",
+    "erl",
+    "hs",
+    "nix",
+    "tf",
+    "hcl",
+    "proto",
+    "graphql",
+    "gql",
+    "prisma",
     "sh",
     "bash",
     "zsh",
+    "fish",
     "ps1",
+    "psm1",
+    "psd1",
     "bat",
     "cmd",
+    "vbs",
     "sql",
     "ini",
     "cfg",
     "conf",
+    "cnf",
+    "inf",
+    "iss",
     "env",
+    "properties",
+    "editorconfig",
+    "reg",
+    "desktop",
+    "service",
     "log",
     "csv",
     "tsv",
+    "diff",
+    "patch",
+    "cmake",
     "gitignore",
+    "dockerignore",
+    "gitconfig",
+    "npmrc",
     "dockerfile",
     "makefile",
 ];
@@ -77,7 +140,8 @@ fn highlight_theme() -> &'static Theme {
         let themes = ThemeSet::load_defaults();
         themes
             .themes
-            .get("base16-ocean.dark")
+            .get("InspiredGitHub")
+            .or_else(|| themes.themes.get("base16-ocean.light"))
             .cloned()
             .unwrap_or_else(|| themes.themes.into_values().next().unwrap_or_default())
     })
@@ -124,7 +188,7 @@ impl Decoder for TextDecoder {
         {
             return true;
         }
-        // Handle extensionless text files (README, LICENSE, Makefile, etc.)
+        // Handle extensionless text files (README, LICENSE, Makefile, Dockerfile, .env, etc.)
         probe.mime.is_none() && !probe.looks_binary()
     }
 
@@ -134,7 +198,7 @@ impl Decoder for TextDecoder {
         let language_hint = probe.extension.clone();
 
         let highlighted_lines =
-            highlight_content(&content, language_hint.as_deref(), &probe.file_name, cancel)?;
+            highlight_source(&content, language_hint.as_deref(), &probe.file_name, cancel)?;
 
         let syntax_label = language_hint
             .as_deref()
@@ -219,16 +283,29 @@ fn read_bounded_bytes(
     Ok((raw, truncated))
 }
 
-fn highlight_content(
+/// Highlights source code or configuration text using either the dedicated native
+/// semantic highlighter (for TOML, INI/CONF/ISS/ENV, JSONL, Dockerfile, PowerShell,
+/// logs) or `syntect`'s full Sublime grammar bundle.
+pub fn highlight_source(
     content: &str,
     ext: Option<&str>,
     file_name: &str,
     cancel: &CancelToken,
 ) -> Result<Option<Vec<Vec<StyledSpan>>>> {
+    if let Some(native) = crate::highlight::detect_native_syntax(ext, file_name) {
+        let lines =
+            crate::highlight::highlight_native(content, native, MAX_HIGHLIGHT_LINES, cancel)?;
+        return Ok(Some(lines));
+    }
+
     let ss = syntax_set();
     let syntax = ext
-        .and_then(|e| ss.find_syntax_by_extension(e))
-        .or_else(|| ss.find_syntax_by_extension(map_extension_alias(ext.unwrap_or(""))))
+        .and_then(|e| {
+            let lower = e.to_ascii_lowercase();
+            ss.find_syntax_by_extension(&lower)
+                .or_else(|| ss.find_syntax_by_extension(map_extension_alias(&lower)))
+                .or_else(|| ss.find_syntax_by_token(&lower))
+        })
         .or_else(|| ss.find_syntax_for_file(file_name).ok().flatten());
 
     let Some(syntax) = syntax else {
@@ -269,10 +346,18 @@ fn highlight_content(
 
 fn map_extension_alias(ext: &str) -> &str {
     match ext {
-        "ts" | "tsx" | "mts" | "cts" => "js",
-        "jsx" | "mjs" | "cjs" => "js",
-        "toml" | "ini" | "cfg" => "ini",
-        "jsonc" => "json",
+        "ts" | "tsx" | "mts" | "cts" | "jsx" | "mjs" | "cjs" => "js",
+        "json5" | "arb" | "webmanifest" => "json",
+        "vue" | "svelte" | "astro" => "html",
+        "xaml" | "csproj" | "plist" | "svg" => "xml",
+        "kts" | "gradle" => "groovy",
+        "kt" => "java",
+        "zsh" | "fish" | "bashrc" | "profile" => "sh",
+        "hpp" | "hxx" | "cc" | "cxx" => "cpp",
+        "mdx" | "mdown" | "mkd" => "md",
+        "pyi" => "py",
+        "scss" | "sass" | "less" => "css",
+        "hcl" | "tf" => "rb",
         _ => ext,
     }
 }
@@ -342,6 +427,65 @@ mod tests {
                 assert!(!lines[0].is_empty());
             }
             other => panic!("expected Text body, got {other:?}"),
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn highlights_toml_conf_iss_jsonl_and_env_files() {
+        let dir = std::env::temp_dir().join(format!("glimpse-text-native-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+
+        let cases: &[(&str, &str)] = &[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"glimpse\"\nversion = \"0.1.0\" # comment\n",
+            ),
+            (
+                "nginx.conf",
+                "# main config\nserver {\n    listen 8080;\n    server_name \"localhost\";\n}\n",
+            ),
+            (
+                "glimpse.iss",
+                "#define MyAppName \"Glimpse\"\n[Files]\nSource: \"Glimpse.exe\"; DestDir: \"{app}\"; Flags: ignoreversion\n",
+            ),
+            (
+                "events.jsonl",
+                "{\"level\":\"info\",\"count\":42,\"ok\":true}\n{\"level\":\"warn\",\"count\":7,\"ok\":false}\n",
+            ),
+            (
+                "app.env",
+                "# runtime env\nexport API_PORT=3000\nDEBUG=true\n",
+            ),
+        ];
+
+        for &(name, body) in cases {
+            let path = dir.join(name);
+            fs::write(&path, body).unwrap();
+            let probe = FileProbe::from_path(&path).unwrap();
+            let decoder = TextDecoder::default();
+            assert!(
+                decoder.can_handle(&probe),
+                "{name} should be handled as text"
+            );
+            let doc = decoder.decode(&probe, &CancelToken::new()).unwrap();
+            match doc.body {
+                PreviewBody::Text {
+                    highlighted_lines, ..
+                } => {
+                    let lines = highlighted_lines
+                        .unwrap_or_else(|| panic!("{name} must produce syntax highlights"));
+                    assert!(!lines.is_empty(), "{name} highlight lines empty");
+                    let distinct_colors: std::collections::HashSet<u32> =
+                        lines.iter().flat_map(|l| l.iter().map(|s| s.rgb)).collect();
+                    assert!(
+                        distinct_colors.len() >= 3,
+                        "{name} should have multi-color tokens, got {distinct_colors:?}"
+                    );
+                }
+                other => panic!("expected Text body for {name}, got {other:?}"),
+            }
         }
 
         let _ = fs::remove_dir_all(&dir);

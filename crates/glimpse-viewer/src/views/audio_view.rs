@@ -1,7 +1,11 @@
 use std::sync::Arc;
 
-use gpui_kit::component::ActiveTheme;
-use gpui_kit::*;
+use glimpse_core::Strings;
+use gpui_kit::{
+    assets::IconName,
+    component::{ActiveTheme, Icon},
+    *,
+};
 
 #[allow(clippy::too_many_arguments)]
 pub fn render_audio_view(
@@ -16,6 +20,7 @@ pub fn render_audio_view(
     cached_cover: Option<&Arc<Image>>,
     waveform: &[u8],
     fallback_name: &str,
+    strings: &Strings,
     cx: &App,
 ) -> AnyElement {
     let border = cx.theme().border.opacity(0.45);
@@ -47,8 +52,13 @@ pub fn render_audio_view(
             .flex_col()
             .items_center()
             .justify_center()
-            .gap_1()
-            .child(div().text_3xl().text_color(accent).child("♫"))
+            .gap_2()
+            .child(
+                Icon::new(IconName::Music)
+                    .w(px(40.0))
+                    .h(px(40.0))
+                    .text_color(accent),
+            )
             .child(div().text_xs().text_color(muted).child(format.to_string()))
             .into_any_element()
     };
@@ -64,11 +74,11 @@ pub fn render_audio_view(
     }
     if let Some(ch) = channels {
         spec_items.push(if ch == 1 {
-            "Mono".to_string()
+            strings.audio_mono.to_string()
         } else if ch == 2 {
-            "Stereo".to_string()
+            strings.audio_stereo.to_string()
         } else {
-            format!("{ch} ch")
+            format!("{ch} {}", strings.audio_ch)
         });
     }
     if let Some(br) = bitrate_kbps {
@@ -182,7 +192,7 @@ pub fn render_audio_view(
                     div()
                         .text_xs()
                         .text_color(muted)
-                        .child("Press Enter or click ↗ to play in your default audio player"),
+                        .child(strings.audio_play_hint),
                 ),
         )
         .into_any_element()

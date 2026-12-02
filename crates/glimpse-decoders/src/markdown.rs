@@ -49,6 +49,10 @@ impl Decoder for MarkdownDecoder {
 
         let raw_markdown = String::from_utf8_lossy(&raw_bytes).into_owned();
         let blocks = parse_markdown_blocks(&raw_markdown, cancel)?;
+        let source_highlighted_lines =
+            crate::text::highlight_source(&raw_markdown, Some("md"), &probe.file_name, cancel)
+                .ok()
+                .flatten();
         let headings = blocks
             .iter()
             .filter(|b| matches!(b, MarkdownBlock::Heading { .. }))
@@ -74,6 +78,7 @@ impl Decoder for MarkdownDecoder {
             body: PreviewBody::Markdown {
                 blocks,
                 raw_markdown,
+                source_highlighted_lines,
                 truncated,
             },
             properties,
@@ -202,7 +207,16 @@ fn parse_markdown_blocks(input: &str, cancel: &CancelToken) -> Result<Vec<Markdo
                 TagEnd::CodeBlock => {
                     if let Some(language) = in_code_block.take() {
                         let code = buf.trim_end_matches('\n').to_string();
-                        blocks.push(MarkdownBlock::CodeBlock { language, code });
+                        let highlighted_lines = language.as_deref().and_then(|lang| {
+                            crate::text::highlight_source(&code, Some(lang), "", cancel)
+                                .ok()
+                                .flatten()
+                        });
+                        blocks.push(MarkdownBlock::CodeBlock {
+                            language,
+                            code,
+                            highlighted_lines,
+                        });
                     }
                     buf.clear();
                 }

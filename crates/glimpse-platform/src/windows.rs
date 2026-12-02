@@ -315,12 +315,10 @@ impl PlatformBridge for WindowsPlatform {
                 ..Default::default()
             };
 
-            copy_utf16_str(&mut nid.szTip, "Glimpse — 按空格键快速预览文件");
-            copy_utf16_str(&mut nid.szInfoTitle, "Glimpse 已在后台就绪");
-            copy_utf16_str(
-                &mut nid.szInfo,
-                "在文件资源管理器或桌面选中任意文件，按空格键即可瞬间预览。",
-            );
+            let s = glimpse_core::Locale::detect_system().strings();
+            copy_utf16_str(&mut nid.szTip, s.tray_tip);
+            copy_utf16_str(&mut nid.szInfoTitle, s.tray_ready_title);
+            copy_utf16_str(&mut nid.szInfo, s.tray_ready_body);
 
             let _ = Shell_NotifyIconW(NIM_ADD, &nid);
 
@@ -526,23 +524,36 @@ unsafe fn show_tray_menu(hwnd: HWND) {
         MF_UNCHECKED
     };
 
+    let s = glimpse_core::Locale::detect_system().strings();
+    let to_wide =
+        |text: &str| -> Vec<u16> { text.encode_utf16().chain(std::iter::once(0)).collect() };
+    let w_header = to_wide(s.tray_header);
+    let w_autostart = to_wide(s.tray_autostart);
+    let w_plugins = to_wide(s.tray_plugins);
+    let w_quit = to_wide(s.tray_quit);
+
     unsafe {
         let _ = AppendMenuW(
             menu,
             MF_STRING | MF_DISABLED | MF_GRAYED,
             0,
-            w!("Glimpse（按空格键快速预览）"),
+            PCWSTR(w_header.as_ptr()),
         );
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(
             menu,
             MF_STRING | autostart_flag,
             MENU_AUTOSTART,
-            w!("开机自动启动"),
+            PCWSTR(w_autostart.as_ptr()),
         );
-        let _ = AppendMenuW(menu, MF_STRING, MENU_OPEN_PLUGINS, w!("打开插件目录"));
+        let _ = AppendMenuW(
+            menu,
+            MF_STRING,
+            MENU_OPEN_PLUGINS,
+            PCWSTR(w_plugins.as_ptr()),
+        );
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        let _ = AppendMenuW(menu, MF_STRING, MENU_QUIT, w!("退出 Glimpse"));
+        let _ = AppendMenuW(menu, MF_STRING, MENU_QUIT, PCWSTR(w_quit.as_ptr()));
 
         let mut pt = POINT::default();
         if GetCursorPos(&mut pt).is_ok() {

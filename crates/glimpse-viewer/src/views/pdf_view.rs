@@ -1,9 +1,12 @@
 use std::sync::Arc;
 
-use glimpse_core::PdfPagePreview;
-use gpui_kit::component::ActiveTheme;
-use gpui_kit::*;
+use glimpse_core::{PdfPagePreview, Strings};
+use gpui_kit::{
+    component::{ActiveTheme, scroll::ScrollableElement},
+    *,
+};
 
+#[allow(clippy::too_many_arguments)]
 pub fn render_pdf_view(
     page_count: usize,
     pages: &[PdfPagePreview],
@@ -11,6 +14,7 @@ pub fn render_pdf_view(
     cached_page_image: Option<&Arc<Image>>,
     zoom_percent: Option<u32>,
     truncated: bool,
+    strings: &Strings,
     cx: &App,
 ) -> AnyElement {
     let muted = cx.theme().muted_foreground;
@@ -24,7 +28,7 @@ pub fn render_pdf_view(
             .justify_center()
             .text_sm()
             .text_color(muted)
-            .child("PDF contains no renderable pages")
+            .child(strings.pdf_no_pages)
             .into_any_element();
     };
 
@@ -36,7 +40,7 @@ pub fn render_pdf_view(
             .justify_center()
             .text_sm()
             .text_color(muted)
-            .child("Preparing PDF page...")
+            .child(strings.pdf_preparing)
             .into_any_element();
     };
 
@@ -46,11 +50,9 @@ pub fn render_pdf_view(
             let scaled_w = (page_meta.width as f32 * scale * 0.65).max(160.0);
             let scaled_h = (page_meta.height as f32 * scale * 0.65).max(160.0);
             div()
-                .id("pdf-zoom-scroll")
-                .flex()
                 .flex_1()
                 .size_full()
-                .overflow_scroll()
+                .min_h(px(0.0))
                 .p_4()
                 .child(
                     div()
@@ -66,6 +68,8 @@ pub fn render_pdf_view(
                                 .object_fit(ObjectFit::Contain),
                         ),
                 )
+                .overflow_scrollbar()
+                .id("pdf-zoom-scroll")
                 .into_any_element()
         }
         None => div()
@@ -91,9 +95,17 @@ pub fn render_pdf_view(
             .into_any_element(),
     };
 
-    let mut page_badge = format!("Page {} / {page_count}", page_meta.page_number);
+    let mut page_badge = format!(
+        "{} {} / {page_count}",
+        strings.pdf_page, page_meta.page_number
+    );
     if truncated {
-        page_badge.push_str(&format!(" (previewing first {} pages)", pages.len()));
+        page_badge.push_str(&format!(
+            " {} {} {}",
+            strings.pdf_truncated_prefix,
+            pages.len(),
+            strings.pdf_truncated_suffix
+        ));
     }
 
     div()

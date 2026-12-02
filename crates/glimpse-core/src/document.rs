@@ -84,6 +84,8 @@ pub enum MarkdownBlock {
     CodeBlock {
         language: Option<String>,
         code: String,
+        #[serde(default)]
+        highlighted_lines: Option<Vec<Vec<StyledSpan>>>,
     },
     ListItem {
         ordered: bool,
@@ -163,6 +165,8 @@ pub enum PreviewBody {
     Markdown {
         blocks: Vec<MarkdownBlock>,
         raw_markdown: String,
+        #[serde(default)]
+        source_highlighted_lines: Option<Vec<Vec<StyledSpan>>>,
         truncated: bool,
     },
     Archive {

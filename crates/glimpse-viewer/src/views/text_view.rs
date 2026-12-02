@@ -1,11 +1,14 @@
-use glimpse_core::{StyledSpan, format_bytes};
-use gpui_kit::component::ActiveTheme;
-use gpui_kit::*;
+use glimpse_core::{Strings, StyledSpan, format_bytes};
+use gpui_kit::{
+    component::{ActiveTheme, scroll::ScrollableElement},
+    *,
+};
 
 use super::contains_ci;
 
 const MAX_RENDERED_LINES: usize = 400;
 
+#[allow(clippy::too_many_arguments)]
 pub fn render_text_view(
     content: &str,
     encoding: &str,
@@ -13,13 +16,15 @@ pub fn render_text_view(
     truncated: bool,
     total_bytes: u64,
     search_query: &str,
+    strings: &Strings,
     cx: &App,
 ) -> AnyElement {
     let mono_font = cx.theme().mono_font_family.clone();
-    let muted = cx.theme().muted_foreground.opacity(0.55);
+    let gutter_fg = cx.theme().muted_foreground.opacity(0.55);
+    let gutter_border = cx.theme().border.opacity(0.28);
     let note_muted = cx.theme().muted_foreground;
-    let highlight_bg = cx.theme().accent.opacity(0.26);
-    let surface_bg = cx.theme().background.opacity(0.76);
+    let highlight_bg = cx.theme().accent.opacity(0.24);
+    let surface_bg = cx.theme().background.opacity(0.78);
 
     let mut rows = div()
         .flex()
@@ -47,11 +52,15 @@ pub fn render_text_view(
 
             line_el = line_el.child(
                 div()
-                    .w(px(36.0))
+                    .w(px(40.0))
+                    .pr_2()
                     .flex_shrink_0()
+                    .border_r_1()
+                    .border_color(gutter_border)
+                    .text_right()
                     .text_xs()
-                    .text_color(muted)
-                    .child(format!("{:>4}", idx + 1)),
+                    .text_color(gutter_fg)
+                    .child(format!("{}", idx + 1)),
             );
 
             let mut code_row = div().flex().flex_row().flex_1().whitespace_nowrap();
@@ -78,17 +87,26 @@ pub fn render_text_view(
             line_el = line_el
                 .child(
                     div()
-                        .w(px(36.0))
+                        .w(px(40.0))
+                        .pr_2()
                         .flex_shrink_0()
+                        .border_r_1()
+                        .border_color(gutter_border)
+                        .text_right()
                         .text_xs()
-                        .text_color(muted)
-                        .child(format!("{:>4}", idx + 1)),
+                        .text_color(gutter_fg)
+                        .child(format!("{}", idx + 1)),
                 )
-                .child(div().flex_1().child(if line.is_empty() {
-                    " ".to_string()
-                } else {
-                    line.to_string()
-                }));
+                .child(
+                    div()
+                        .flex_1()
+                        .whitespace_nowrap()
+                        .child(if line.is_empty() {
+                            " ".to_string()
+                        } else {
+                            line.to_string()
+                        }),
+                );
             rows = rows.child(line_el);
         }
     }
@@ -102,20 +120,26 @@ pub fn render_text_view(
         .bg(surface_bg)
         .child(
             div()
-                .id("text-preview-scroll")
                 .flex_1()
                 .size_full()
-                .overflow_scroll()
-                .child(rows),
+                .min_h(px(0.0))
+                .child(rows)
+                .overflow_scrollbar()
+                .id("text-preview-scroll"),
         );
 
     let mut notes = Vec::new();
     if !search_query.is_empty() {
-        notes.push(format!("{match_count} match(es) for \"{search_query}\""));
+        notes.push(format!(
+            "{match_count} {} (\"{search_query}\")",
+            strings.unit_matches
+        ));
     }
     if truncated {
         notes.push(format!(
-            "Showing excerpt ({encoding}, total {})",
+            "{} ({encoding}, {} {})",
+            strings.text_excerpt,
+            strings.text_total,
             format_bytes(total_bytes)
         ));
     }
@@ -123,7 +147,7 @@ pub fn render_text_view(
         container = container.child(
             div()
                 .px_3()
-                .py_1()
+                .py(px(5.0))
                 .border_t_1()
                 .border_color(cx.theme().border.opacity(0.35))
                 .text_xs()

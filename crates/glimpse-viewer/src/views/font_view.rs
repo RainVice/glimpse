@@ -1,5 +1,8 @@
-use gpui_kit::component::ActiveTheme;
-use gpui_kit::*;
+use glimpse_core::Strings;
+use gpui_kit::{
+    component::{ActiveTheme, scroll::ScrollableElement},
+    *,
+};
 
 #[allow(clippy::too_many_arguments)]
 pub fn render_font_view(
@@ -12,6 +15,7 @@ pub fn render_font_view(
     is_italic: bool,
     is_monospace: bool,
     has_cjk: bool,
+    strings: &Strings,
     cx: &App,
 ) -> AnyElement {
     let border = cx.theme().border.opacity(0.45);
@@ -21,22 +25,22 @@ pub fn render_font_view(
     let mut badges = div().flex().flex_row().flex_wrap().gap_2();
     for label in [
         subfamily.to_string(),
-        format!("Weight {weight}"),
-        format!("{glyph_count} glyphs"),
+        format!("{} {weight}", strings.font_weight),
+        format!("{glyph_count} {}", strings.font_glyphs),
         if is_monospace {
-            "Monospace".to_string()
+            strings.font_monospace.to_string()
         } else {
-            "Proportional".to_string()
+            strings.font_proportional.to_string()
         },
         if is_italic {
-            "Italic".to_string()
+            strings.font_italic.to_string()
         } else {
-            "Upright".to_string()
+            strings.font_upright.to_string()
         },
         if has_cjk {
-            "CJK Supported".to_string()
+            strings.font_cjk.to_string()
         } else {
-            "Latin".to_string()
+            strings.font_latin.to_string()
         },
     ] {
         badges = badges.child(
@@ -136,11 +140,11 @@ pub fn render_font_view(
     }
 
     div()
-        .id("font-scroll")
         .flex_1()
         .size_full()
         .min_h(px(0.0))
-        .overflow_scroll()
         .child(col)
+        .overflow_y_scrollbar()
+        .id("font-view-scroll")
         .into_any_element()
 }

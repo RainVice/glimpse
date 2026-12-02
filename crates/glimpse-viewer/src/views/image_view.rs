@@ -1,8 +1,10 @@
 use std::sync::Arc;
 
-use glimpse_core::ImageFormatKind;
-use gpui_kit::component::{ActiveTheme, label::Label};
-use gpui_kit::*;
+use glimpse_core::{ImageFormatKind, Strings};
+use gpui_kit::{
+    component::{ActiveTheme, label::Label, scroll::ScrollableElement},
+    *,
+};
 
 pub fn to_gpui_image_format(kind: ImageFormatKind) -> ImageFormat {
     match kind {
@@ -24,6 +26,7 @@ pub fn render_image_view(
     height: Option<u32>,
     zoom_percent: Option<u32>,
     source_note: Option<&str>,
+    strings: &Strings,
     cx: &App,
 ) -> AnyElement {
     let Some(image) = cached_image else {
@@ -32,7 +35,7 @@ pub fn render_image_view(
             .flex_1()
             .items_center()
             .justify_center()
-            .child(Label::new("Unable to prepare image surface"))
+            .child(Label::new(strings.image_prepare_error))
             .into_any_element();
     };
 
@@ -42,11 +45,9 @@ pub fn render_image_view(
             let scaled_w = (w as f32 * scale).max(32.0);
             let scaled_h = (h as f32 * scale).max(32.0);
             div()
-                .id("image-zoom-scroll")
-                .flex()
                 .flex_1()
                 .size_full()
-                .overflow_scroll()
+                .min_h(px(0.0))
                 .p_3()
                 .child(
                     img(image.clone())
@@ -54,6 +55,8 @@ pub fn render_image_view(
                         .h(px(scaled_h))
                         .object_fit(ObjectFit::Contain),
                 )
+                .overflow_scrollbar()
+                .id("image-zoom-scroll")
                 .into_any_element()
         }
         _ => div()

@@ -3,6 +3,7 @@ pub mod audio;
 pub mod fallback;
 pub mod folder;
 pub mod font;
+pub mod highlight;
 pub mod image;
 pub mod markdown;
 pub mod pdf;
