@@ -1,3 +1,6 @@
+pub mod installer;
+pub mod runtime;
+
 use std::{
     collections::HashMap,
     fs,
@@ -5,8 +8,14 @@ use std::{
 };
 
 use anyhow::Result;
-use glimpse_core::{FileProbe, PluginKind, PluginManifest};
+use glimpse_core::{
+    CancelToken, FileProbe, PluginKind, PluginManifest, PreviewDocument, PropertyItem,
+};
+use glimpse_plugin_sdk::{PLUGIN_PROTOCOL_VERSION, PluginRequest, PluginResponse};
 use tracing::warn;
+
+pub use installer::{default_plugins_dir, inspect_package, install_package, uninstall_plugin};
+pub use runtime::PluginHost;
 
 /// Metadata record for an installed plugin discovered purely by reading its
 /// `manifest.toml` — no plugin code is loaded or executed during discovery.
@@ -109,7 +118,7 @@ impl PluginRegistry {
             }
         }
 
-        // Also match wildcard plugins (empty extension list + matching MIME prefix or catch-all)
+        // Also match wildcard plugins (matching MIME prefix or catch-all empty lists)
         for plugin in &self.plugins {
             if !plugin.enabled || plugin.manifest.kind != kind {
                 continue;
@@ -124,13 +133,73 @@ impl PluginRegistry {
                     .iter()
                     .any(|prefix| mime.starts_with(prefix))
             });
-            if mime_matched {
+            let is_catch_all =
+                plugin.manifest.extensions.is_empty() && plugin.manifest.mime_prefixes.is_empty();
+            if mime_matched || is_catch_all {
                 matches.push(plugin);
             }
         }
 
         matches.sort_by_key(|plugin| std::cmp::Reverse(plugin.manifest.priority));
         matches
+    }
+
+    /// Attempts to decode `probe` using the highest-priority matching Format plugin
+    /// whose priority beats `min_priority`.
+    pub fn try_render_format(
+        &self,
+        host: &PluginHost,
+        probe: &FileProbe,
+        min_priority: i32,
+        cancel: &CancelToken,
+    ) -> Option<PreviewDocument> {
+        let req = PluginRequest::RenderFormat {
+            protocol_version: PLUGIN_PROTOCOL_VERSION,
+            path: probe.path.clone(),
+            extension: probe.extension.clone(),
+            mime: probe.mime.clone(),
+        };
+
+        for plugin in self.match_plugins(probe, PluginKind::Format) {
+            if plugin.manifest.priority < min_priority {
+                break;
+            }
+            match host.invoke(plugin, &req, cancel) {
+                Ok(PluginResponse::Document { document }) => return Some(*document),
+                Ok(PluginResponse::Error { message }) => {
+                    warn!(plugin = %plugin.manifest.id, error = %message, "format plugin returned error");
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    warn!(plugin = %plugin.manifest.id, error = %err, "format plugin invocation failed");
+                }
+            }
+        }
+        None
+    }
+
+    /// Collects extra Spotter metadata properties from all matching Inspector plugins.
+    pub fn collect_inspector_properties(
+        &self,
+        host: &PluginHost,
+        probe: &FileProbe,
+        cancel: &CancelToken,
+    ) -> Vec<PropertyItem> {
+        let req = PluginRequest::InspectProperties {
+            protocol_version: PLUGIN_PROTOCOL_VERSION,
+            path: probe.path.clone(),
+        };
+        let mut extra = Vec::new();
+        for plugin in self.match_plugins(probe, PluginKind::Inspector) {
+            if cancel.is_cancelled() {
+                break;
+            }
+            if let Ok(PluginResponse::Properties { properties }) = host.invoke(plugin, &req, cancel)
+            {
+                extra.extend(properties);
+            }
+        }
+        extra
     }
 
     pub fn all(&self) -> &[InstalledPlugin] {

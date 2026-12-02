@@ -3,6 +3,7 @@ pub mod fallback;
 pub mod folder;
 pub mod image;
 pub mod markdown;
+pub mod plugin_package;
 pub mod table;
 pub mod text;
 pub mod thumbnail;
@@ -14,6 +15,7 @@ pub use fallback::HexFallbackDecoder;
 pub use folder::FolderDecoder;
 pub use image::ImageDecoder;
 pub use markdown::MarkdownDecoder;
+pub use plugin_package::PluginPackageDecoder;
 pub use table::TableDecoder;
 pub use text::TextDecoder;
 pub use thumbnail::DesignThumbnailDecoder;
@@ -21,6 +23,7 @@ pub use thumbnail::DesignThumbnailDecoder;
 /// Builds the default registry of built-in Glimpse decoders ordered by priority.
 pub fn default_registry(config: &AppConfig) -> DecoderRegistry {
     let mut registry = DecoderRegistry::new();
+    registry.register(PluginPackageDecoder);
     registry.register(DesignThumbnailDecoder);
     registry.register(ImageDecoder);
     registry.register(MarkdownDecoder);

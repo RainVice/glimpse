@@ -1,0 +1,612 @@
+use std::{
+    ffi::OsStr,
+    os::windows::{ffi::OsStrExt, process::CommandExt},
+    path::{Path, PathBuf},
+    process::Command,
+    sync::{
+        Mutex, OnceLock,
+        mpsc::{self, Receiver, SyncSender},
+    },
+};
+
+use anyhow::{Result, bail};
+use tracing::{debug, warn};
+use windows::Win32::{
+    Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM},
+    System::{
+        Com::{
+            CLSCTX_ALL, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance,
+            CoInitializeEx, CoTaskMemFree, CoUninitialize, IServiceProvider,
+        },
+        LibraryLoader::GetModuleHandleW,
+        Registry::{
+            HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_SZ, RegCloseKey,
+            RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+        },
+        Variant::VARIANT,
+    },
+    UI::{
+        Accessibility::{
+            CUIAutomation, IUIAutomation, UIA_ComboBoxControlTypeId, UIA_DocumentControlTypeId,
+            UIA_EditControlTypeId,
+        },
+        Input::KeyboardAndMouse::{
+            GetAsyncKeyState, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_LWIN, VK_MENU, VK_RETURN,
+            VK_RIGHT, VK_RWIN, VK_SPACE, VK_UP,
+        },
+        Shell::{
+            IFolderView, IShellBrowser, IShellItemArray, IShellWindows, IWebBrowserApp, NIF_ICON,
+            NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, SID_STopLevelBrowser,
+            SIGDN_FILESYSPATH, SVGIO_SELECTION, SWC_DESKTOP, SWFO_NEEDDISPATCH, Shell_NotifyIconW,
+            ShellWindows,
+        },
+        WindowsAndMessaging::{
+            AppendMenuW, CallNextHookEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
+            DestroyMenu, DispatchMessageW, FindWindowExW, GUITHREADINFO, GetClassNameW,
+            GetCursorPos, GetForegroundWindow, GetGUIThreadInfo, GetMessageW,
+            GetWindowThreadProcessId, HHOOK, IDI_APPLICATION, KBDLLHOOKSTRUCT, LoadIconW,
+            MF_CHECKED, MF_DISABLED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG,
+            PostQuitMessage, RegisterClassW, SetForegroundWindow, SetWindowsHookExW,
+            TPM_BOTTOMALIGN, TPM_LEFTALIGN, TrackPopupMenu, TranslateMessage, UnhookWindowsHookEx,
+            WH_KEYBOARD_LL, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_COMMAND, WM_DESTROY,
+            WM_KEYDOWN, WM_RBUTTONUP, WNDCLASSW,
+        },
+    },
+};
+use windows_core::{Interface, PCWSTR, w};
+
+use crate::{HookKey, PlatformBridge, SelectionSnapshot, TrayCommand};
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const RUN_KEY_PATH: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
+const RUN_VALUE_NAME: PCWSTR = w!("Glimpse");
+
+const WM_TRAY_ICON: u32 = WM_APP + 1;
+const MENU_AUTOSTART: usize = 1001;
+const MENU_OPEN_PLUGINS: usize = 1002;
+const MENU_QUIT: usize = 1003;
+
+static HOOK_SENDER: OnceLock<SyncSender<HookKey>> = OnceLock::new();
+type TrayCallback = Box<dyn Fn(TrayCommand) + Send + 'static>;
+static TRAY_HANDLER: OnceLock<Mutex<TrayCallback>> = OnceLock::new();
+
+pub struct WindowsPlatform;
+
+struct ComGuard {
+    should_uninit: bool,
+}
+
+impl ComGuard {
+    fn init_sta() -> Self {
+        // SAFETY: Initializes COM STA on the current worker thread; uninitializes only if S_OK/S_FALSE.
+        let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        Self {
+            should_uninit: hr.is_ok(),
+        }
+    }
+}
+
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.should_uninit {
+            // SAFETY: Balanced with `CoInitializeEx` on the same thread.
+            unsafe {
+                CoUninitialize();
+            }
+        }
+    }
+}
+
+impl PlatformBridge for WindowsPlatform {
+    fn platform_name(&self) -> &'static str {
+        "windows"
+    }
+
+    fn resolve_selection(&self) -> Result<Option<SelectionSnapshot>> {
+        let _com = ComGuard::init_sta();
+
+        // SAFETY: Standard Win32 query of current foreground window.
+        let fg = unsafe { GetForegroundWindow() };
+        if fg.is_invalid() {
+            return Ok(None);
+        }
+
+        let class_name = window_class_name(fg);
+        let is_explorer = class_name == "CabinetWClass" || class_name == "ExploreWClass";
+        let is_desktop = (class_name == "WorkerW" || class_name == "Progman")
+            && has_child_class(fg, w!("SHELLDLL_DefView"));
+
+        if !is_explorer && !is_desktop {
+            return Ok(None);
+        }
+
+        // Anti-false-trigger guard: reject when typing in rename box, search box, address bar, or IME.
+        if is_text_input_focused(fg) {
+            debug!(class = %class_name, "ignoring trigger while text input / caret is active");
+            return Ok(None);
+        }
+
+        let selected = if is_desktop {
+            query_desktop_selection()?
+        } else {
+            query_explorer_selection(fg)?
+        };
+
+        if selected.is_empty() {
+            return Ok(None);
+        }
+
+        let neighbors = discover_adjacent_neighbors(&selected[0]);
+        Ok(Some(SelectionSnapshot {
+            selected,
+            neighbors,
+        }))
+    }
+
+    fn open_with_default(&self, path: &Path) -> Result<()> {
+        Command::new("cmd")
+            .args(["/C", "start", ""])
+            .arg(path)
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()?;
+        Ok(())
+    }
+
+    fn is_autostart_enabled(&self) -> bool {
+        let mut hkey = HKEY::default();
+        // SAFETY: Read-only check under HKCU\...\Run.
+        let status = unsafe {
+            RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                RUN_KEY_PATH,
+                None,
+                KEY_QUERY_VALUE,
+                &mut hkey,
+            )
+        };
+        if status.is_err() {
+            return false;
+        }
+        let exists =
+            unsafe { RegQueryValueExW(hkey, RUN_VALUE_NAME, None, None, None, None).is_ok() };
+        unsafe {
+            let _ = RegCloseKey(hkey);
+        }
+        exists
+    }
+
+    fn set_autostart(&self, enabled: bool) -> Result<()> {
+        let mut hkey = HKEY::default();
+        // SAFETY: Writes or removes HKCU\...\Run\Glimpse for current user only.
+        let status = unsafe {
+            RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                RUN_KEY_PATH,
+                None,
+                KEY_SET_VALUE,
+                &mut hkey,
+            )
+        };
+        if status.is_err() {
+            bail!("failed to open HKCU Run registry key: {status:?}");
+        }
+
+        let res = if enabled {
+            let exe = std::env::current_exe()?;
+            let quoted = format!("\"{}\"", exe.display());
+            let wide: Vec<u16> = OsStr::new(&quoted)
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            let bytes =
+                unsafe { std::slice::from_raw_parts(wide.as_ptr().cast::<u8>(), wide.len() * 2) };
+            unsafe { RegSetValueExW(hkey, RUN_VALUE_NAME, None, REG_SZ, Some(bytes)) }
+        } else {
+            unsafe { RegDeleteValueW(hkey, RUN_VALUE_NAME) }
+        };
+
+        unsafe {
+            let _ = RegCloseKey(hkey);
+        }
+
+        if res.is_err() {
+            bail!("failed to update autostart registry value: {res:?}");
+        }
+        Ok(())
+    }
+
+    fn start_keyboard_hook(&self) -> Result<Option<Receiver<HookKey>>> {
+        let (tx, rx) = mpsc::sync_channel::<HookKey>(64);
+        if HOOK_SENDER.set(tx).is_err() {
+            warn!("keyboard hook sender already initialized");
+        }
+
+        std::thread::Builder::new()
+            .name("glimpse-ll-hook".to_string())
+            .spawn(|| {
+                // SAFETY: Installs a lightweight WH_KEYBOARD_LL hook on a dedicated Win32 message loop.
+                let hook: HHOOK = match unsafe {
+                    SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_keyboard_proc), None, 0)
+                } {
+                    Ok(h) => h,
+                    Err(err) => {
+                        warn!(error = %err, "failed to install WH_KEYBOARD_LL hook");
+                        return;
+                    }
+                };
+
+                let mut msg = MSG::default();
+                while unsafe { GetMessageW(&mut msg, None, 0, 0) }.as_bool() {
+                    unsafe {
+                        let _ = TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
+                }
+
+                unsafe {
+                    let _ = UnhookWindowsHookEx(hook);
+                }
+            })?;
+
+        Ok(Some(rx))
+    }
+
+    fn run_tray_loop(&self, on_command: Box<dyn Fn(TrayCommand) + Send + 'static>) -> Result<bool> {
+        let _ = TRAY_HANDLER.set(Mutex::new(on_command));
+
+        // SAFETY: Standard Win32 hidden message window + Shell_NotifyIconW tray lifecycle.
+        unsafe {
+            let hmodule = GetModuleHandleW(None)?;
+            let hinstance = hmodule.into();
+            let class_name = w!("GlimpseDaemonTrayWindow");
+
+            let wc = WNDCLASSW {
+                lpfnWndProc: Some(tray_wnd_proc),
+                hInstance: hinstance,
+                lpszClassName: class_name,
+                ..Default::default()
+            };
+            RegisterClassW(&wc);
+
+            let hwnd = CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                class_name,
+                w!("Glimpse Tray"),
+                WINDOW_STYLE::default(),
+                0,
+                0,
+                0,
+                0,
+                None,
+                None,
+                Some(hinstance),
+                None,
+            )?;
+
+            let mut nid = NOTIFYICONDATAW {
+                cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+                hWnd: hwnd,
+                uID: 1,
+                uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
+                uCallbackMessage: WM_TRAY_ICON,
+                hIcon: LoadIconW(None, IDI_APPLICATION).unwrap_or_default(),
+                ..Default::default()
+            };
+
+            let tip = "Glimpse — Press Space to Preview";
+            for (dst, src) in nid.szTip.iter_mut().zip(tip.encode_utf16()) {
+                *dst = src;
+            }
+
+            let _ = Shell_NotifyIconW(NIM_ADD, &nid);
+
+            let mut msg = MSG::default();
+            while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+
+            let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+        }
+
+        Ok(true)
+    }
+}
+
+/// Ultra-fast low-level keyboard hook callback (< 50µs, ZERO COM/UIA/IO).
+unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code >= 0 && (wparam.0 as u32) == WM_KEYDOWN {
+        // SAFETY: `lparam` points to `KBDLLHOOKSTRUCT` for WH_KEYBOARD_LL.
+        let kb = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
+        let has_modifier = unsafe {
+            GetAsyncKeyState(VK_CONTROL.0 as i32) < 0
+                || GetAsyncKeyState(VK_MENU.0 as i32) < 0
+                || GetAsyncKeyState(VK_LWIN.0 as i32) < 0
+                || GetAsyncKeyState(VK_RWIN.0 as i32) < 0
+        };
+
+        if !has_modifier {
+            let mapped = match kb.vkCode as u16 {
+                v if v == VK_SPACE.0 => Some(HookKey::Space),
+                v if v == VK_ESCAPE.0 => Some(HookKey::Escape),
+                v if v == VK_RETURN.0 => Some(HookKey::Enter),
+                v if v == VK_LEFT.0 => Some(HookKey::Left),
+                v if v == VK_RIGHT.0 => Some(HookKey::Right),
+                v if v == VK_UP.0 => Some(HookKey::Up),
+                v if v == VK_DOWN.0 => Some(HookKey::Down),
+                _ => None,
+            };
+            if let (Some(key), Some(tx)) = (mapped, HOOK_SENDER.get()) {
+                let _ = tx.try_send(key);
+            }
+        }
+    }
+
+    // SAFETY: Always chain to the next hook immediately.
+    unsafe { CallNextHookEx(None, code, wparam, lparam) }
+}
+
+unsafe extern "system" fn tray_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_TRAY_ICON => {
+            if (lparam.0 as u32) == WM_RBUTTONUP {
+                unsafe { show_tray_menu(hwnd) };
+            }
+            LRESULT(0)
+        }
+        WM_COMMAND => {
+            let id = (wparam.0 & 0xFFFF) as usize;
+            let cmd = match id {
+                MENU_AUTOSTART => Some(TrayCommand::ToggleAutoStart),
+                MENU_OPEN_PLUGINS => Some(TrayCommand::OpenPluginsFolder),
+                MENU_QUIT => Some(TrayCommand::Quit),
+                _ => None,
+            };
+            if let Some(cmd) = cmd {
+                if let Some(handler) = TRAY_HANDLER.get()
+                    && let Ok(guard) = handler.lock()
+                {
+                    guard(cmd);
+                }
+                if cmd == TrayCommand::Quit {
+                    unsafe { PostQuitMessage(0) };
+                }
+            }
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            unsafe { PostQuitMessage(0) };
+            LRESULT(0)
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+unsafe fn show_tray_menu(hwnd: HWND) {
+    let Ok(menu) = (unsafe { CreatePopupMenu() }) else {
+        return;
+    };
+    let autostart_flag = if WindowsPlatform.is_autostart_enabled() {
+        MF_CHECKED
+    } else {
+        MF_UNCHECKED
+    };
+
+    unsafe {
+        let _ = AppendMenuW(
+            menu,
+            MF_STRING | MF_DISABLED | MF_GRAYED,
+            0,
+            w!("Glimpse (Space to Preview)"),
+        );
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        let _ = AppendMenuW(
+            menu,
+            MF_STRING | autostart_flag,
+            MENU_AUTOSTART,
+            w!("Start with Windows"),
+        );
+        let _ = AppendMenuW(
+            menu,
+            MF_STRING,
+            MENU_OPEN_PLUGINS,
+            w!("Open Plugins Folder"),
+        );
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        let _ = AppendMenuW(menu, MF_STRING, MENU_QUIT, w!("Quit Glimpse"));
+
+        let mut pt = POINT::default();
+        if GetCursorPos(&mut pt).is_ok() {
+            let _ = SetForegroundWindow(hwnd);
+            let _ = TrackPopupMenu(
+                menu,
+                TPM_LEFTALIGN | TPM_BOTTOMALIGN,
+                pt.x,
+                pt.y,
+                None,
+                hwnd,
+                None,
+            );
+        }
+        let _ = DestroyMenu(menu);
+    }
+}
+
+fn window_class_name(hwnd: HWND) -> String {
+    let mut buf = [0u16; 256];
+    // SAFETY: Valid buffer slice for GetClassNameW.
+    let len = unsafe { GetClassNameW(hwnd, &mut buf) };
+    if len <= 0 {
+        return String::new();
+    }
+    String::from_utf16_lossy(&buf[..len as usize])
+}
+
+fn has_child_class(parent: HWND, class_name: PCWSTR) -> bool {
+    // SAFETY: Non-mutating lookup of child window class.
+    unsafe { FindWindowExW(Some(parent), None, class_name, PCWSTR::null()) }
+        .is_ok_and(|h| !h.is_invalid())
+}
+
+fn is_text_input_focused(fg_hwnd: HWND) -> bool {
+    // 1. Fast caret check via GetGUIThreadInfo (blocks F2 rename & search box typing).
+    let thread_id = unsafe { GetWindowThreadProcessId(fg_hwnd, None) };
+    if thread_id != 0 {
+        let mut info = GUITHREADINFO {
+            cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        if unsafe { GetGUIThreadInfo(thread_id, &mut info) }.is_ok() && !info.hwndCaret.is_invalid()
+        {
+            return true;
+        }
+    }
+
+    // 2. UI Automation focused control check (blocks Win11 Explorer search/address Edit controls).
+    let uia: windows_core::Result<IUIAutomation> =
+        unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) };
+    if let Ok(uia) = uia
+        && let Ok(elem) = unsafe { uia.GetFocusedElement() }
+        && let Ok(ctrl_type) = unsafe { elem.CurrentControlType() }
+    {
+        return ctrl_type == UIA_EditControlTypeId
+            || ctrl_type == UIA_ComboBoxControlTypeId
+            || ctrl_type == UIA_DocumentControlTypeId;
+    }
+
+    false
+}
+
+/// Resolves selected paths in Windows Explorer with explicit Windows 11 multi-tab
+/// (`ShellTabWindowClass`) disambiguation.
+fn query_explorer_selection(fg_hwnd: HWND) -> Result<Vec<PathBuf>> {
+    // On Win11 tabbed Explorer, the first `ShellTabWindowClass` child is the active visible tab.
+    let active_tab_hwnd = unsafe {
+        FindWindowExW(
+            Some(fg_hwnd),
+            None,
+            w!("ShellTabWindowClass"),
+            PCWSTR::null(),
+        )
+    }
+    .ok()
+    .filter(|h| !h.is_invalid());
+
+    let shell_windows: IShellWindows =
+        unsafe { CoCreateInstance(&ShellWindows, None, CLSCTX_ALL) }?;
+    let count = unsafe { shell_windows.Count() }?;
+
+    for i in 0..count {
+        let index = VARIANT::from(i);
+        let Ok(disp) = (unsafe { shell_windows.Item(&index) }) else {
+            continue;
+        };
+        let Ok(web) = disp.cast::<IWebBrowserApp>() else {
+            continue;
+        };
+        let Ok(hwnd_ptr) = (unsafe { web.HWND() }) else {
+            continue;
+        };
+        if hwnd_ptr.0 != fg_hwnd.0 as isize {
+            continue;
+        }
+
+        let Ok(sp) = web.cast::<IServiceProvider>() else {
+            continue;
+        };
+        let Ok(browser) = (unsafe { sp.QueryService::<IShellBrowser>(&SID_STopLevelBrowser) })
+        else {
+            continue;
+        };
+
+        if let Some(tab_hwnd) = active_tab_hwnd
+            && let Ok(browser_hwnd) = (unsafe { browser.GetWindow() })
+            && browser_hwnd != tab_hwnd
+        {
+            continue;
+        }
+
+        if let Ok(paths) = extract_paths_from_browser(&browser)
+            && !paths.is_empty()
+        {
+            return Ok(paths);
+        }
+    }
+
+    Ok(Vec::new())
+}
+
+fn query_desktop_selection() -> Result<Vec<PathBuf>> {
+    let shell_windows: IShellWindows =
+        unsafe { CoCreateInstance(&ShellWindows, None, CLSCTX_ALL) }?;
+    let empty = VARIANT::default();
+    let mut desktop_hwnd = 0i32;
+
+    let disp = unsafe {
+        shell_windows.FindWindowSW(
+            &empty,
+            &empty,
+            SWC_DESKTOP,
+            &mut desktop_hwnd,
+            SWFO_NEEDDISPATCH,
+        )
+    }?;
+    let sp: IServiceProvider = disp.cast()?;
+    let browser: IShellBrowser = unsafe { sp.QueryService(&SID_STopLevelBrowser) }?;
+    extract_paths_from_browser(&browser)
+}
+
+fn extract_paths_from_browser(browser: &IShellBrowser) -> Result<Vec<PathBuf>> {
+    let view = unsafe { browser.QueryActiveShellView() }?;
+    let folder_view: IFolderView = view.cast()?;
+    let items: IShellItemArray = unsafe { folder_view.Items(SVGIO_SELECTION) }?;
+    let count = unsafe { items.GetCount() }?;
+
+    let mut paths = Vec::with_capacity(count as usize);
+    for idx in 0..count {
+        let item = unsafe { items.GetItemAt(idx) }?;
+        let Ok(pwstr) = (unsafe { item.GetDisplayName(SIGDN_FILESYSPATH) }) else {
+            continue;
+        };
+        let path_str = unsafe { pwstr.to_string() }.unwrap_or_default();
+        unsafe {
+            CoTaskMemFree(Some(pwstr.0.cast()));
+        }
+        if !path_str.is_empty() {
+            paths.push(PathBuf::from(path_str));
+        }
+    }
+    Ok(paths)
+}
+
+fn discover_adjacent_neighbors(target: &Path) -> Vec<PathBuf> {
+    let Some(parent) = target.parent() else {
+        return Vec::new();
+    };
+    let Ok(rd) = std::fs::read_dir(parent) else {
+        return Vec::new();
+    };
+    let mut entries: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|x| x.path())).collect();
+    entries.sort_by_cached_key(|p| {
+        p.file_name()
+            .map(|n| n.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default()
+    });
+
+    let Some(pos) = entries.iter().position(|p| p == target) else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(2);
+    if pos + 1 < entries.len() {
+        out.push(entries[pos + 1].clone());
+    }
+    if pos > 0 {
+        out.push(entries[pos - 1].clone());
+    }
+    out
+}

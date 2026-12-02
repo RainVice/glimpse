@@ -1,3 +1,5 @@
+pub mod transport;
+
 use std::{
     io::{Read, Write},
     path::PathBuf,
@@ -6,6 +8,11 @@ use std::{
 use glimpse_core::RequestId;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use thiserror::Error;
+
+pub use transport::{
+    IpcServer, IpcStream, is_endpoint_alive, read_message, request_reply, send_message,
+    write_message,
+};
 
 /// Defensive upper bound for a single IPC message frame (16 MiB).
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
@@ -85,15 +92,11 @@ pub fn read_frame<R: Read, T: DeserializeOwned>(reader: &mut R) -> Result<T, Ipc
     Ok(serde_json::from_slice(&payload)?)
 }
 
-/// Returns the default user-scoped local IPC endpoint string:
-/// - Windows: `\\.\pipe\glimpse.ipc.<username>`
-/// - macOS / Unix: `<temp_dir>/glimpse.<username>.sock`
-pub fn default_endpoint() -> String {
+fn safe_username() -> String {
     let user = std::env::var("USERNAME")
         .or_else(|_| std::env::var("USER"))
         .unwrap_or_else(|_| "default".to_string());
-    let safe_user: String = user
-        .chars()
+    user.chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
                 c
@@ -101,19 +104,37 @@ pub fn default_endpoint() -> String {
                 '_'
             }
         })
-        .collect();
+        .collect()
+}
 
+fn named_endpoint(role: &str) -> String {
+    let safe_user = safe_username();
     #[cfg(target_os = "windows")]
     {
-        format!(r"\\.\pipe\glimpse.ipc.{safe_user}")
+        format!(r"\\.\pipe\glimpse.{role}.{safe_user}")
     }
     #[cfg(not(target_os = "windows"))]
     {
         std::env::temp_dir()
-            .join(format!("glimpse.{safe_user}.sock"))
+            .join(format!("glimpse.{role}.{safe_user}.sock"))
             .to_string_lossy()
             .into_owned()
     }
+}
+
+/// Endpoint listened on by the resident `glimpse-daemon` single-instance server.
+pub fn daemon_endpoint() -> String {
+    named_endpoint("daemon")
+}
+
+/// Endpoint listened on by `glimpse-viewer --serve` for hot in-place preview updates.
+pub fn viewer_endpoint() -> String {
+    named_endpoint("viewer")
+}
+
+/// Alias retained for backwards compatibility with Phase 0 callers.
+pub fn default_endpoint() -> String {
+    daemon_endpoint()
 }
 
 #[cfg(test)]
@@ -143,5 +164,35 @@ mod tests {
         let mut cursor = Cursor::new(fake_len);
         let err = read_frame::<_, ViewerEvent>(&mut cursor).unwrap_err();
         assert!(matches!(err, IpcError::FrameTooLarge(_)));
+    }
+
+    #[test]
+    fn server_and_client_exchange_live_ipc_commands() {
+        let unique = format!("test-{}", std::process::id());
+        let endpoint = named_endpoint(&unique);
+        let server = IpcServer::bind(&endpoint).unwrap();
+
+        let ep_clone = endpoint.clone();
+        let handle = std::thread::spawn(move || {
+            let cmd = DaemonCommand::Preview {
+                req_id: RequestId(7),
+                paths: vec![PathBuf::from("demo.md")],
+                neighbors: vec![],
+            };
+            send_message(&ep_clone, &cmd).unwrap();
+        });
+
+        let mut conn = server.accept().unwrap();
+        let received: DaemonCommand = read_message(&mut conn).unwrap();
+        handle.join().unwrap();
+
+        assert_eq!(
+            received,
+            DaemonCommand::Preview {
+                req_id: RequestId(7),
+                paths: vec![PathBuf::from("demo.md")],
+                neighbors: vec![],
+            }
+        );
     }
 }

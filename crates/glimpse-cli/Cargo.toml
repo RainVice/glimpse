@@ -15,4 +15,6 @@ anyhow.workspace = true
 clap.workspace = true
 glimpse-core.workspace = true
 glimpse-decoders.workspace = true
+glimpse-ipc.workspace = true
+glimpse-plugin.workspace = true
 serde_json.workspace = true

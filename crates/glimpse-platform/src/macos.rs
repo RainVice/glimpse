@@ -1,0 +1,43 @@
+use std::{path::Path, process::Command, sync::mpsc::Receiver};
+
+use anyhow::Result;
+
+use crate::{HookKey, PlatformBridge, SelectionSnapshot, TrayCommand};
+
+pub struct MacOsPlatform;
+
+impl PlatformBridge for MacOsPlatform {
+    fn platform_name(&self) -> &'static str {
+        "macos"
+    }
+
+    fn resolve_selection(&self) -> Result<Option<SelectionSnapshot>> {
+        // Phase 4: Apple Events / AX API Finder selection resolver.
+        Ok(None)
+    }
+
+    fn open_with_default(&self, path: &Path) -> Result<()> {
+        Command::new("open").arg(path).spawn()?;
+        Ok(())
+    }
+
+    fn is_autostart_enabled(&self) -> bool {
+        false
+    }
+
+    fn set_autostart(&self, _enabled: bool) -> Result<()> {
+        Ok(())
+    }
+
+    fn start_keyboard_hook(&self) -> Result<Option<Receiver<HookKey>>> {
+        // Phase 4: CGEventTap Option+Space trigger with Accessibility onboarding.
+        Ok(None)
+    }
+
+    fn run_tray_loop(
+        &self,
+        _on_command: Box<dyn Fn(TrayCommand) + Send + 'static>,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+}

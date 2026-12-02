@@ -5,14 +5,26 @@
 
 mod views;
 
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    io::ErrorKind,
+    path::{Path, PathBuf},
+    sync::{
+        Arc, RwLock,
+        mpsc::{self, Receiver},
+    },
+    time::{Duration, Instant},
+};
 
 use glimpse_core::{
     AppConfig, CacheKey, CancelToken, DecoderRegistry, FileProbe, PreviewBody, PreviewCache,
-    PreviewDocument, format_bytes,
+    PreviewDocument, RequestId, format_bytes,
 };
 use glimpse_decoders::default_registry;
+use glimpse_ipc::{
+    DaemonCommand, IpcError, IpcServer, read_message, send_message, viewer_endpoint,
+};
 use glimpse_platform::{PlatformBridge, native_platform};
+use glimpse_plugin::{PluginHost, PluginRegistry, default_plugins_dir, install_package};
 use gpui_kit::component::{
     ActiveTheme,
     button::{Button, ButtonVariants},
@@ -20,6 +32,7 @@ use gpui_kit::component::{
     label::Label,
 };
 use gpui_kit::*;
+use tracing::{debug, info, warn};
 
 use crate::views::{
     archive_view::render_archive_view,
@@ -47,11 +60,35 @@ actions!(
 );
 
 const ZOOM_STEPS: &[u32] = &[25, 50, 75, 100, 125, 150, 200, 300, 400];
+const IPC_POLL_INTERVAL: Duration = Duration::from_millis(25);
+
+type SharedPluginRegistry = Arc<RwLock<Arc<PluginRegistry>>>;
+
+fn load_plugin_registry() -> Arc<PluginRegistry> {
+    let mut reg = PluginRegistry::new();
+    let dir = default_plugins_dir();
+    match reg.scan_dir(&dir) {
+        Ok(count) if count > 0 => {
+            info!(count, dir = %dir.display(), "loaded user plugin manifests lazily");
+        }
+        Ok(_) => {}
+        Err(err) => {
+            warn!(error = %err, dir = %dir.display(), "failed to scan plugins directory");
+        }
+    }
+    Arc::new(reg)
+}
 
 struct GlimpseViewer {
     focus_handle: FocusHandle,
     registry: Arc<DecoderRegistry>,
+    plugins: SharedPluginRegistry,
+    plugin_host: Arc<PluginHost>,
     cache: Arc<PreviewCache>,
+    serve_mode: bool,
+    visible: bool,
+    idle_since: Option<Instant>,
+    idle_exit_secs: u64,
     paths: Vec<PathBuf>,
     current_index: usize,
     document: Option<Arc<PreviewDocument>>,
@@ -69,9 +106,17 @@ struct GlimpseViewer {
 }
 
 impl GlimpseViewer {
-    fn new(initial_paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(
+        initial_paths: Vec<PathBuf>,
+        serve_mode: bool,
+        ipc_rx: Option<Receiver<DaemonCommand>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let config = AppConfig::default();
         let registry = Arc::new(default_registry(&config));
+        let plugins: SharedPluginRegistry = Arc::new(RwLock::new(load_plugin_registry()));
+        let plugin_host = Arc::new(PluginHost::new());
         let cache = Arc::new(PreviewCache::new(config.preloader_capacity));
         let focus_handle = cx.focus_handle();
 
@@ -85,11 +130,22 @@ impl GlimpseViewer {
         });
 
         let (paths, current_index) = resolve_navigation_list(initial_paths);
+        let starts_visible = !serve_mode || !paths.is_empty();
 
         let mut viewer = Self {
             focus_handle,
             registry,
+            plugins,
+            plugin_host,
             cache,
+            serve_mode,
+            visible: starts_visible,
+            idle_since: if starts_visible {
+                None
+            } else {
+                Some(Instant::now())
+            },
+            idle_exit_secs: config.idle_exit_secs,
             paths,
             current_index,
             document: None,
@@ -106,16 +162,174 @@ impl GlimpseViewer {
             _subscriptions: vec![subscription],
         };
 
-        viewer.load_current();
+        viewer.load_current(Some(window));
         window.focus(&viewer.focus_handle, cx);
+
+        if let Some(rx) = ipc_rx {
+            viewer.start_ipc_poller(rx, window, cx);
+        }
+
         viewer
+    }
+
+    fn start_ipc_poller(
+        &self,
+        rx: Receiver<DaemonCommand>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor().timer(IPC_POLL_INTERVAL).await;
+
+                let mut pending = Vec::new();
+                while let Ok(cmd) = rx.try_recv() {
+                    pending.push(cmd);
+                }
+
+                let should_continue = cx.update(|window, app| {
+                    let Some(entity) = this.upgrade() else {
+                        return false;
+                    };
+                    entity.update(app, |viewer, cx| {
+                        for cmd in pending {
+                            viewer.handle_daemon_command(cmd, window, cx);
+                        }
+
+                        if viewer.serve_mode
+                            && !viewer.visible
+                            && let Some(since) = viewer.idle_since
+                            && since.elapsed() >= Duration::from_secs(viewer.idle_exit_secs)
+                        {
+                            info!(
+                                idle_secs = viewer.idle_exit_secs,
+                                "idle grace period elapsed; exiting warm viewer to reclaim memory"
+                            );
+                            viewer.cache.clear();
+                            cx.quit();
+                            return false;
+                        }
+                        true
+                    })
+                });
+
+                if !matches!(should_continue, Ok(true)) {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn handle_daemon_command(
+        &mut self,
+        cmd: DaemonCommand,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match cmd {
+            DaemonCommand::Preview {
+                paths, neighbors, ..
+            } => {
+                if !paths.is_empty() {
+                    self.show_paths(paths, neighbors, window, cx);
+                }
+            }
+            DaemonCommand::Toggle {
+                paths, neighbors, ..
+            } => {
+                let same_target = self.visible
+                    && !self.pinned
+                    && paths.first().is_some()
+                    && paths.first() == self.current_path();
+                if same_target {
+                    self.dismiss_or_hide(window, cx);
+                } else if !paths.is_empty() {
+                    self.show_paths(paths, neighbors, window, cx);
+                }
+            }
+            DaemonCommand::Close => {
+                if !self.pinned {
+                    self.dismiss_or_hide(window, cx);
+                }
+            }
+            DaemonCommand::ToggleFullscreen => {
+                window.toggle_fullscreen();
+            }
+            DaemonCommand::TogglePin => {
+                self.pinned = !self.pinned;
+                cx.notify();
+            }
+            DaemonCommand::OpenDefault => {
+                if let Some(path) = self.current_path().cloned() {
+                    let _ = native_platform().open_with_default(&path);
+                    if !self.pinned {
+                        self.dismiss_or_hide(window, cx);
+                    }
+                }
+            }
+            DaemonCommand::Quit => {
+                self.cache.clear();
+                cx.quit();
+            }
+        }
+    }
+
+    fn show_paths(
+        &mut self,
+        incoming_paths: Vec<PathBuf>,
+        neighbors: Vec<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (paths, current_index) = resolve_navigation_list(incoming_paths);
+        self.paths = paths;
+        self.current_index = current_index;
+        self.visible = true;
+        self.idle_since = None;
+        self.show_search = false;
+        self.search_query.clear();
+
+        self.load_current(Some(window));
+        if !neighbors.is_empty() {
+            self.preload_paths(neighbors);
+        }
+
+        window.activate_window();
+        window.focus(&self.focus_handle, cx);
+        cx.activate(true);
+        cx.notify();
+    }
+
+    fn dismiss_or_hide(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.cache.clear();
+        self.cached_gpui_image = None;
+        if self.serve_mode {
+            self.document = None;
+            self.error_message = None;
+            self.status_notice = None;
+            self.visible = false;
+            self.idle_since = Some(Instant::now());
+            window.minimize_window();
+            cx.hide();
+            cx.notify();
+        } else {
+            cx.quit();
+        }
     }
 
     fn current_path(&self) -> Option<&PathBuf> {
         self.paths.get(self.current_index)
     }
 
-    fn load_current(&mut self) {
+    fn plugin_snapshot(&self) -> Arc<PluginRegistry> {
+        self.plugins
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn load_current(&mut self, window: Option<&mut Window>) {
         self.active_sheet = 0;
         self.zoom_percent = None;
         self.status_notice = None;
@@ -127,7 +341,14 @@ impl GlimpseViewer {
             return;
         };
 
-        match decode_with_cache(&path, &self.registry, &self.cache) {
+        let plugins = self.plugin_snapshot();
+        match decode_with_cache(
+            &path,
+            &self.registry,
+            &plugins,
+            &self.plugin_host,
+            &self.cache,
+        ) {
             Ok(doc) => {
                 if let PreviewBody::Image {
                     format,
@@ -138,6 +359,9 @@ impl GlimpseViewer {
                     let img =
                         Image::from_bytes(to_gpui_image_format(*format), encoded_bytes.clone());
                     self.cached_gpui_image = Some(Arc::new(img));
+                }
+                if let Some(w) = window {
+                    w.set_window_title(&format!("Glimpse — {}", doc.title));
                 }
                 self.document = Some(doc);
                 self.error_message = None;
@@ -163,20 +387,55 @@ impl GlimpseViewer {
         if self.current_index > 0 {
             neighbors.push(self.paths[self.current_index - 1].clone());
         }
+        self.preload_paths(neighbors);
+    }
+
+    fn preload_paths(&self, neighbors: Vec<PathBuf>) {
         if neighbors.is_empty() {
             return;
         }
-
         let registry = self.registry.clone();
+        let plugins = self.plugin_snapshot();
+        let plugin_host = self.plugin_host.clone();
         let cache = self.cache.clone();
         std::thread::spawn(move || {
             for neighbor in neighbors {
-                let _ = decode_with_cache(&neighbor, &registry, &cache);
+                let _ = decode_with_cache(&neighbor, &registry, &plugins, &plugin_host, &cache);
             }
         });
     }
 
-    fn navigate_delta(&mut self, delta: isize, cx: &mut Context<Self>) {
+    fn install_current_plugin(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self.current_path().cloned() else {
+            return;
+        };
+        let plugins_dir = default_plugins_dir();
+        match install_package(&path, &plugins_dir) {
+            Ok(installed) => {
+                let fresh = load_plugin_registry();
+                if let Ok(mut guard) = self.plugins.write() {
+                    *guard = fresh;
+                }
+                self.cache.clear();
+                self.status_notice = Some(format!(
+                    "Installed plugin '{}' v{} — ready immediately",
+                    installed.manifest.name, installed.manifest.version
+                ));
+                info!(
+                    id = %installed.manifest.id,
+                    version = %installed.manifest.version,
+                    "installed plugin package from preview"
+                );
+            }
+            Err(err) => {
+                self.status_notice = Some(format!("Plugin install failed: {err}"));
+                warn!(error = %err, path = %path.display(), "plugin package install failed");
+            }
+        }
+        cx.notify();
+    }
+
+    fn navigate_delta(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
         if self.paths.len() <= 1 {
             return;
         }
@@ -184,7 +443,7 @@ impl GlimpseViewer {
         let next = (self.current_index as isize + delta).rem_euclid(len) as usize;
         if next != self.current_index {
             self.current_index = next;
-            self.load_current();
+            self.load_current(Some(window));
             cx.notify();
         }
     }
@@ -278,20 +537,19 @@ impl GlimpseViewer {
             window.focus(&self.focus_handle, cx);
             cx.notify();
         } else {
-            self.cache.clear();
-            cx.quit();
+            self.dismiss_or_hide(window, cx);
         }
     }
 
-    fn on_prev_file(&mut self, _: &PrevFile, _window: &mut Window, cx: &mut Context<Self>) {
+    fn on_prev_file(&mut self, _: &PrevFile, window: &mut Window, cx: &mut Context<Self>) {
         if !self.show_search {
-            self.navigate_delta(-1, cx);
+            self.navigate_delta(-1, window, cx);
         }
     }
 
-    fn on_next_file(&mut self, _: &NextFile, _window: &mut Window, cx: &mut Context<Self>) {
+    fn on_next_file(&mut self, _: &NextFile, window: &mut Window, cx: &mut Context<Self>) {
         if !self.show_search {
-            self.navigate_delta(1, cx);
+            self.navigate_delta(1, window, cx);
         }
     }
 
@@ -404,6 +662,7 @@ impl GlimpseViewer {
         };
 
         let sheet_tabs = self.render_sheet_tabs(cx);
+        let can_install_plugin = doc.actions.iter().any(|a| a.id == "install_plugin");
 
         match &doc.body {
             PreviewBody::Image {
@@ -524,24 +783,70 @@ impl GlimpseViewer {
                     .into_any_element()
             }
             PreviewBody::PropertyCard { heading, summary } => {
-                let mut el = div()
+                let border = cx.theme().border;
+                let muted = cx.theme().muted_foreground;
+                let mut card = div()
+                    .flex()
+                    .flex_col()
+                    .w(px(520.0))
+                    .p_6()
+                    .gap_3()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(border)
+                    .bg(cx.theme().secondary)
+                    .child(
+                        div()
+                            .text_lg()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(heading.clone()),
+                    );
+
+                if let Some(s) = summary {
+                    card = card.child(div().text_sm().text_color(muted).child(s.clone()));
+                }
+
+                if !doc.properties.is_empty() {
+                    let mut list = div().flex().flex_col().gap_1().pt_2();
+                    for item in &doc.properties {
+                        list = list.child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .justify_between()
+                                .py_1()
+                                .border_b_1()
+                                .border_color(border)
+                                .text_xs()
+                                .child(div().text_color(muted).child(item.label.clone()))
+                                .child(div().child(item.value.clone())),
+                        );
+                    }
+                    card = card.child(list);
+                }
+
+                if can_install_plugin {
+                    card = card.child(
+                        div().flex().flex_row().justify_end().pt_2().child(
+                            Button::new("install-plugin-card")
+                                .primary()
+                                .label("Install Plugin")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.install_current_plugin(cx);
+                                })),
+                        ),
+                    );
+                }
+
+                div()
                     .flex()
                     .flex_col()
                     .flex_1()
                     .items_center()
                     .justify_center()
                     .p_6()
-                    .gap_2()
-                    .child(Label::new(heading.clone()));
-                if let Some(s) = summary {
-                    el = el.child(
-                        div()
-                            .text_sm()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(s.clone()),
-                    );
-                }
-                el.into_any_element()
+                    .child(card)
+                    .into_any_element()
             }
             PreviewBody::Unsupported { reason } => div()
                 .flex()
@@ -627,11 +932,16 @@ impl Render for GlimpseViewer {
             .as_ref()
             .map(|d| d.decoder_id.clone())
             .unwrap_or_else(|| "idle".to_string());
+        let plugin_count = self.plugin_snapshot().all().len();
 
         let is_image = matches!(
             self.document.as_ref().map(|d| &d.body),
             Some(PreviewBody::Image { .. })
         );
+        let can_install_plugin = self
+            .document
+            .as_ref()
+            .is_some_and(|d| d.actions.iter().any(|a| a.id == "install_plugin"));
         let open_path = self.current_path().cloned();
         let pin_label = if self.pinned { "Pinned" } else { "Pin" };
         let info_label = if self.show_spotter {
@@ -649,8 +959,8 @@ impl Render for GlimpseViewer {
         if self.paths.len() > 1 {
             controls = controls
                 .child(Button::new("prev-file").label("<").on_click(cx.listener(
-                    |this, _, _, cx| {
-                        this.navigate_delta(-1, cx);
+                    |this, _, window, cx| {
+                        this.navigate_delta(-1, window, cx);
                     },
                 )))
                 .child(
@@ -661,8 +971,8 @@ impl Render for GlimpseViewer {
                         .child(format!("{}/{}", self.current_index + 1, self.paths.len())),
                 )
                 .child(Button::new("next-file").label(">").on_click(cx.listener(
-                    |this, _, _, cx| {
-                        this.navigate_delta(1, cx);
+                    |this, _, window, cx| {
+                        this.navigate_delta(1, window, cx);
                     },
                 )));
         }
@@ -716,8 +1026,17 @@ impl Render for GlimpseViewer {
                         this.pinned = !this.pinned;
                         cx.notify();
                     })),
-            )
-            .child(
+            );
+
+        if can_install_plugin {
+            controls = controls.child(
+                Button::new("install-plugin-bar")
+                    .primary()
+                    .label("Install Plugin")
+                    .on_click(cx.listener(|this, _, _, cx| this.install_current_plugin(cx))),
+            );
+        } else {
+            controls = controls.child(
                 Button::new("open-default")
                     .primary()
                     .label("Open")
@@ -726,12 +1045,14 @@ impl Render for GlimpseViewer {
                             let _ = native_platform().open_with_default(p);
                         }
                     }),
-            )
-            .child(
-                Button::new("close-window")
-                    .label("Close")
-                    .on_click(|_, _, cx| cx.quit()),
             );
+        }
+
+        controls = controls.child(Button::new("close-window").label("Close").on_click(
+            cx.listener(|this, _, window, cx| {
+                this.dismiss_or_hide(window, cx);
+            }),
+        ));
 
         let mut main_area = div()
             .flex()
@@ -834,7 +1155,7 @@ impl Render for GlimpseViewer {
                 .text_xs()
                 .text_color(cx.theme().muted_foreground)
                 .child(format!(
-                    "Decoder: {decoder_id} · Preloader cache: {}",
+                    "Decoder: {decoder_id} · Preloader: {} · Plugins: {plugin_count}",
                     self.cache.len()
                 ))
                 .child(footer_right),
@@ -858,8 +1179,10 @@ fn resolve_navigation_list(initial_paths: Vec<PathBuf>) -> (Vec<PathBuf>, usize)
 }
 
 fn decode_with_cache(
-    path: &PathBuf,
+    path: &Path,
     registry: &DecoderRegistry,
+    plugins: &PluginRegistry,
+    plugin_host: &PluginHost,
     cache: &PreviewCache,
 ) -> anyhow::Result<Arc<PreviewDocument>> {
     let probe = FileProbe::from_path(path)?;
@@ -867,9 +1190,60 @@ fn decode_with_cache(
     if let Some(hit) = cache.get(&key) {
         return Ok(hit);
     }
-    let doc = Arc::new(registry.decode(&probe, &CancelToken::new())?);
+
+    let cancel = CancelToken::new();
+    let builtin_prio = registry
+        .match_decoder(&probe)
+        .map(|d| d.priority())
+        .unwrap_or(i32::MIN);
+
+    let mut doc = if let Some(plugin_doc) =
+        plugins.try_render_format(plugin_host, &probe, builtin_prio + 1, &cancel)
+    {
+        plugin_doc
+    } else {
+        registry.decode(&probe, &cancel)?
+    };
+
+    let extra_props = plugins.collect_inspector_properties(plugin_host, &probe, &cancel);
+    if !extra_props.is_empty() {
+        doc.properties.extend(extra_props);
+    }
+
+    let doc = Arc::new(doc);
     cache.insert(key, doc.clone());
     Ok(doc)
+}
+
+fn spawn_viewer_ipc_listener(server: IpcServer) -> Receiver<DaemonCommand> {
+    let (tx, rx) = mpsc::channel();
+    let _ = std::thread::Builder::new()
+        .name("glimpse-viewer-ipc".to_string())
+        .spawn(move || {
+            loop {
+                let mut stream = match server.accept() {
+                    Ok(s) => s,
+                    Err(err) => {
+                        warn!(error = %err, "viewer IPC accept error");
+                        std::thread::sleep(Duration::from_millis(50));
+                        continue;
+                    }
+                };
+
+                match read_message::<DaemonCommand>(&mut stream) {
+                    Ok(cmd) => {
+                        let is_quit = matches!(cmd, DaemonCommand::Quit);
+                        if tx.send(cmd).is_err() || is_quit {
+                            break;
+                        }
+                    }
+                    Err(err) => {
+                        debug!(error = %err, "ignoring probe/EOF connection on viewer IPC");
+                    }
+                }
+            }
+        });
+    rx
 }
 
 fn bind_shortcuts(cx: &mut App) {
@@ -910,7 +1284,45 @@ fn main() {
         )
         .init();
 
-    let initial_paths: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
+    let mut serve_mode = false;
+    let mut initial_paths = Vec::new();
+    for arg in std::env::args_os().skip(1) {
+        if arg == "--serve" {
+            serve_mode = true;
+        } else {
+            initial_paths.push(PathBuf::from(arg));
+        }
+    }
+
+    let ipc_rx = if serve_mode {
+        let ep = viewer_endpoint();
+        match IpcServer::bind(&ep) {
+            Ok(server) => {
+                info!(endpoint = %ep, "glimpse-viewer IPC server active");
+                Some(spawn_viewer_ipc_listener(server))
+            }
+            Err(IpcError::Io(err)) if err.kind() == ErrorKind::AddrInUse => {
+                if !initial_paths.is_empty() {
+                    let cmd = DaemonCommand::Preview {
+                        req_id: RequestId(1),
+                        paths: initial_paths,
+                        neighbors: Vec::new(),
+                    };
+                    let _ = send_message(&ep, &cmd);
+                }
+                return;
+            }
+            Err(err) => {
+                warn!(error = %err, endpoint = %ep, "failed to bind viewer IPC server; running standalone");
+                serve_mode = false;
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    let ipc_rx_cell = std::cell::RefCell::new(ipc_rx);
 
     application().with_assets(assets::Assets).run(move |cx| {
         init(cx);
@@ -918,15 +1330,18 @@ fn main() {
 
         let bounds = Bounds::centered(None, size(px(960.0), px(680.0)), cx);
         let paths = initial_paths.clone();
+        let rx = ipc_rx_cell.borrow_mut().take();
         open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 ..Default::default()
             },
             cx,
-            move |window, cx| cx.new(|cx| GlimpseViewer::new(paths, window, cx)),
+            move |window, cx| cx.new(|cx| GlimpseViewer::new(paths, serve_mode, rx, window, cx)),
         )
         .expect("failed to open Glimpse preview window");
-        cx.activate(true);
+        if !serve_mode || !initial_paths.is_empty() {
+            cx.activate(true);
+        }
     });
 }

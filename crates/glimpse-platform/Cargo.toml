@@ -4,7 +4,12 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "OS-specific native platform bridges for Windows and macOS in Glimpse."
+description = "OS-specific native platform bridges (Windows Win32/COM/UIA/Tray & macOS) for Glimpse."
 
 [dependencies]
 anyhow.workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
+tracing.workspace = true
+windows.workspace = true
+windows-core.workspace = true
