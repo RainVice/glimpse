@@ -1,16 +1,31 @@
+pub mod archive;
 pub mod fallback;
 pub mod folder;
+pub mod image;
+pub mod markdown;
+pub mod table;
 pub mod text;
+pub mod thumbnail;
 
 use glimpse_core::{AppConfig, DecoderRegistry};
 
+pub use archive::ArchiveDecoder;
 pub use fallback::HexFallbackDecoder;
 pub use folder::FolderDecoder;
+pub use image::ImageDecoder;
+pub use markdown::MarkdownDecoder;
+pub use table::TableDecoder;
 pub use text::TextDecoder;
+pub use thumbnail::DesignThumbnailDecoder;
 
-/// Builds the default registry of built-in Glimpse decoders.
+/// Builds the default registry of built-in Glimpse decoders ordered by priority.
 pub fn default_registry(config: &AppConfig) -> DecoderRegistry {
     let mut registry = DecoderRegistry::new();
+    registry.register(DesignThumbnailDecoder);
+    registry.register(ImageDecoder);
+    registry.register(MarkdownDecoder);
+    registry.register(TableDecoder);
+    registry.register(ArchiveDecoder);
     registry.register(TextDecoder::new(config.max_text_preview_bytes));
     registry.register(FolderDecoder);
     registry.register(HexFallbackDecoder);
@@ -60,6 +75,22 @@ mod tests {
             }
             other => panic!("expected Folder body, got {other:?}"),
         }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn routes_markdown_ahead_of_plain_text() {
+        let dir = std::env::temp_dir().join(format!("glimpse-md-route-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let md_path = dir.join("notes.md");
+        fs::write(&md_path, "# Title\n\nParagraph text.\n").unwrap();
+
+        let probe = FileProbe::from_path(&md_path).unwrap();
+        let registry = default_registry(&AppConfig::default());
+        let doc = registry.decode(&probe, &CancelToken::new()).unwrap();
+        assert_eq!(doc.decoder_id, "builtin.markdown");
+        assert!(matches!(doc.body, PreviewBody::Markdown { .. }));
 
         let _ = fs::remove_dir_all(&dir);
     }

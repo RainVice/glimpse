@@ -24,12 +24,99 @@ pub struct PreviewAction {
     pub shortcut_hint: Option<String>,
 }
 
-/// Entry inside a folder or archive listing.
+/// Entry inside a folder listing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DirectoryEntry {
     pub name: String,
     pub is_dir: bool,
     pub size: u64,
+}
+
+/// UI-agnostic image format enumeration corresponding to GPUI-renderable encoded formats.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImageFormatKind {
+    Png,
+    Jpeg,
+    Webp,
+    Gif,
+    Svg,
+    Bmp,
+    Tiff,
+    Ico,
+    Pnm,
+}
+
+impl ImageFormatKind {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Png => "PNG",
+            Self::Jpeg => "JPEG",
+            Self::Webp => "WebP",
+            Self::Gif => "GIF",
+            Self::Svg => "SVG",
+            Self::Bmp => "BMP",
+            Self::Tiff => "TIFF",
+            Self::Ico => "ICO",
+            Self::Pnm => "PNM",
+        }
+    }
+}
+
+/// A syntax-highlighted text fragment carrying a 24-bit RGB foreground color (`0xRRGGBB`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StyledSpan {
+    pub text: String,
+    pub rgb: u32,
+}
+
+/// Structured block produced by the Markdown decoder for native GPUI rendering.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum MarkdownBlock {
+    Heading {
+        level: u8,
+        text: String,
+    },
+    Paragraph {
+        text: String,
+    },
+    CodeBlock {
+        language: Option<String>,
+        code: String,
+    },
+    ListItem {
+        ordered: bool,
+        index: Option<u64>,
+        checked: Option<bool>,
+        text: String,
+    },
+    BlockQuote {
+        text: String,
+    },
+    Table {
+        headers: Vec<String>,
+        rows: Vec<Vec<String>>,
+    },
+    Rule,
+}
+
+/// Single entry inside a ZIP/TAR archive central directory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArchiveEntry {
+    pub path: String,
+    pub is_dir: bool,
+    pub uncompressed_size: u64,
+    pub compressed_size: u64,
+}
+
+/// A single sheet inside a CSV, TSV, or Excel workbook preview.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TableSheet {
+    pub name: String,
+    pub headers: Vec<String>,
+    pub rows: Vec<Vec<String>>,
+    pub total_rows: usize,
 }
 
 /// Unified, UI-agnostic intermediate representation (IR) produced by both
@@ -50,15 +137,36 @@ pub enum PreviewBody {
         content: String,
         encoding: String,
         language_hint: Option<String>,
+        highlighted_lines: Option<Vec<Vec<StyledSpan>>>,
         truncated: bool,
         total_bytes: u64,
     },
     Image {
-        width: u32,
-        height: u32,
+        width: Option<u32>,
+        height: Option<u32>,
+        format: ImageFormatKind,
+        /// Encoded image payload (PNG/JPEG/WebP/GIF/SVG/etc.) so GPUI preserves
+        /// animated frames, crisp SVG vector scaling, and direct clipboard image copy.
+        encoded_bytes: Vec<u8>,
+        source_note: Option<String>,
+    },
+    Markdown {
+        blocks: Vec<MarkdownBlock>,
+        raw_markdown: String,
+        truncated: bool,
+    },
+    Archive {
         format: String,
-        /// Encoded image bytes (PNG/WebP/etc.) or raw RGBA when decoded in-memory.
-        rgba_pixels: Vec<u8>,
+        entries: Vec<ArchiveEntry>,
+        total_entries: usize,
+        total_uncompressed: u64,
+        total_compressed: u64,
+        truncated: bool,
+    },
+    Table {
+        format: String,
+        sheets: Vec<TableSheet>,
+        truncated: bool,
     },
     Folder {
         file_count: u64,

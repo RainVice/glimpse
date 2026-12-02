@@ -123,6 +123,49 @@ impl FileProbe {
             .count();
         suspicious * 10 > self.header_bytes.len()
     }
+
+    /// Discovers sorted sibling entries in the same parent directory so single-file
+    /// preview sessions support `Left` / `Right` navigation and adjacent preloading.
+    pub fn discover_siblings(&self) -> (Vec<PathBuf>, usize) {
+        let Some(parent) = self.path.parent() else {
+            return (vec![self.path.clone()], 0);
+        };
+        let Ok(read_dir) = fs::read_dir(parent) else {
+            return (vec![self.path.clone()], 0);
+        };
+
+        let mut siblings: Vec<PathBuf> = read_dir
+            .filter_map(|entry| entry.ok().map(|e| e.path()))
+            .collect();
+        siblings.sort_by(|a, b| {
+            let a_name = a
+                .file_name()
+                .map(|n| n.to_string_lossy().to_ascii_lowercase())
+                .unwrap_or_default();
+            let b_name = b
+                .file_name()
+                .map(|n| n.to_string_lossy().to_ascii_lowercase())
+                .unwrap_or_default();
+            a_name.cmp(&b_name)
+        });
+
+        let target_canonical = fs::canonicalize(&self.path).unwrap_or_else(|_| self.path.clone());
+        let index = siblings
+            .iter()
+            .position(|p| {
+                p == &self.path
+                    || fs::canonicalize(p)
+                        .map(|c| c == target_canonical)
+                        .unwrap_or(false)
+            })
+            .unwrap_or(0);
+
+        if siblings.is_empty() {
+            (vec![self.path.clone()], 0)
+        } else {
+            (siblings, index)
+        }
+    }
 }
 
 #[cfg(test)]

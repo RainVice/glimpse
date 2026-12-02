@@ -1,0 +1,95 @@
+use std::sync::Arc;
+
+use glimpse_core::ImageFormatKind;
+use gpui_kit::component::{ActiveTheme, label::Label};
+use gpui_kit::*;
+
+pub fn to_gpui_image_format(kind: ImageFormatKind) -> ImageFormat {
+    match kind {
+        ImageFormatKind::Png => ImageFormat::Png,
+        ImageFormatKind::Jpeg => ImageFormat::Jpeg,
+        ImageFormatKind::Webp => ImageFormat::Webp,
+        ImageFormatKind::Gif => ImageFormat::Gif,
+        ImageFormatKind::Svg => ImageFormat::Svg,
+        ImageFormatKind::Bmp => ImageFormat::Bmp,
+        ImageFormatKind::Tiff => ImageFormat::Tiff,
+        ImageFormatKind::Ico => ImageFormat::Ico,
+        ImageFormatKind::Pnm => ImageFormat::Pnm,
+    }
+}
+
+pub fn render_image_view(
+    cached_image: Option<&Arc<Image>>,
+    width: Option<u32>,
+    height: Option<u32>,
+    zoom_percent: Option<u32>,
+    source_note: Option<&str>,
+    cx: &App,
+) -> AnyElement {
+    let Some(image) = cached_image else {
+        return div()
+            .flex()
+            .flex_1()
+            .items_center()
+            .justify_center()
+            .child(Label::new("Unable to prepare image surface"))
+            .into_any_element();
+    };
+
+    let image_el: AnyElement = match (zoom_percent, width, height) {
+        (Some(pct), Some(w), Some(h)) => {
+            let scale = pct as f32 / 100.0;
+            let scaled_w = (w as f32 * scale).max(32.0);
+            let scaled_h = (h as f32 * scale).max(32.0);
+            div()
+                .id("image-zoom-scroll")
+                .flex()
+                .flex_1()
+                .size_full()
+                .overflow_scroll()
+                .p_4()
+                .child(
+                    img(image.clone())
+                        .w(px(scaled_w))
+                        .h(px(scaled_h))
+                        .object_fit(ObjectFit::Contain),
+                )
+                .into_any_element()
+        }
+        _ => div()
+            .flex()
+            .flex_1()
+            .size_full()
+            .items_center()
+            .justify_center()
+            .p_4()
+            .overflow_hidden()
+            .child(
+                img(image.clone())
+                    .size_full()
+                    .object_fit(ObjectFit::Contain),
+            )
+            .into_any_element(),
+    };
+
+    let mut wrapper = div()
+        .flex()
+        .flex_col()
+        .flex_1()
+        .size_full()
+        .min_h(px(0.0))
+        .child(image_el);
+
+    if let Some(note) = source_note {
+        wrapper = wrapper.child(
+            div()
+                .px_4()
+                .py_1()
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child(note.to_string()),
+        );
+    }
+
+    wrapper.into_any_element()
+}

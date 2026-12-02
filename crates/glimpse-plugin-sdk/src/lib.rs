@@ -3,8 +3,9 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 pub use glimpse_core::{
-    DirectoryEntry, PluginKind, PluginManifest, PluginPermission, PluginRuntime, PreviewAction,
-    PreviewBody, PreviewDocument, PropertyItem,
+    ArchiveEntry, DirectoryEntry, ImageFormatKind, MarkdownBlock, PluginKind, PluginManifest,
+    PluginPermission, PluginRuntime, PreviewAction, PreviewBody, PreviewDocument, PropertyItem,
+    StyledSpan, TableSheet,
 };
 
 /// Protocol version spoken by Glimpse Subprocess and WASM plugins.
@@ -35,7 +36,7 @@ pub enum PluginRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum PluginResponse {
-    Document { document: PreviewDocument },
+    Document { document: Box<PreviewDocument> },
     Properties { properties: Vec<PropertyItem> },
     ActionOk { message: Option<String> },
     Error { message: String },

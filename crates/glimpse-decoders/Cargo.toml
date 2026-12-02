@@ -8,6 +8,15 @@ description = "Built-in zero-UI-dependency file decoders for Glimpse."
 
 [dependencies]
 anyhow.workspace = true
+calamine.workspace = true
 chardetng.workspace = true
+csv.workspace = true
 encoding_rs.workspace = true
+flate2.workspace = true
 glimpse-core.workspace = true
+image.workspace = true
+memmap2.workspace = true
+pulldown-cmark.workspace = true
+syntect.workspace = true
+tar.workspace = true
+zip.workspace = true

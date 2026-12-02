@@ -29,10 +29,33 @@ crates/
 └── glimpse-viewer      # GPUI preview window host (`gpui-kit`)
 ```
 
+## Built-in Decoders (Phase 1)
+
+| Priority | Decoder | Formats |
+| :-: | :--- | :--- |
+| 80 | `builtin.design_thumbnail` | Figma (`.fig`), Sketch (`.sketch`), XMind (`.xmind`), Krita (`.kra`) embedded thumbnails |
+| 60 | `builtin.image` | PNG, JPEG, GIF (animated), WebP (animated), SVG, BMP, ICO, TIFF, PNM |
+| 55 | `builtin.markdown` | CommonMark + GFM tables, task lists, code blocks (native GPUI rendering) |
+| 55 | `builtin.table` | CSV, TSV (UTF-8/GBK auto-detect), Excel (`.xlsx`, `.xls`, `.xlsm`, `.xlsb`, `.ods` multi-sheet) |
+| 50 | `builtin.archive` | ZIP, TAR, TAR.GZ / TGZ, JAR, WHL, EPUB, APK, `.glimpseplugin` (read-only directory tree) |
+| 20 | `builtin.text` | Code & text with `memmap2` bounded reads, UTF-8/UTF-16/GBK detection, pure-Rust `syntect` highlighting |
+| 10 | `builtin.folder` | Cancellable directory listing & summary |
+| 0 | `builtin.hex_fallback` | Universal hex + ASCII binary inspector |
+
+## Keyboard Shortcuts
+
+- `Esc` — Close search bar, or close preview window
+- `←` / `→` — Navigate selected files or adjacent directory siblings (backed by a background LRU Preloader)
+- `Ctrl/Cmd + F` — Live in-preview search & row/entry filtering
+- `Ctrl/Cmd + C` — Copy Anything (copies rendered image on Image view, text/Markdown/TSV/Hex otherwise)
+- `Ctrl/Cmd + I` — Toggle Spotter metadata inspector sidebar
+- `Ctrl/Cmd + P` — Toggle Pin mode
+- `Ctrl/Cmd + =` / `-` / `0` — Image zoom in / zoom out / Fit
+
 ## Quick Start
 
 ```bash
-# Run headless core/decoder/ipc/plugin tests
+# Run core/decoder/ipc/plugin tests
 cargo test --workspace --exclude glimpse-viewer
 
 # Probe any file from CLI
