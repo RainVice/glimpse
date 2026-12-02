@@ -4,6 +4,7 @@ use gpui_kit::*;
 
 use super::contains_ci;
 
+#[allow(clippy::too_many_arguments)]
 pub fn render_archive_view<F>(
     format: &str,
     entries: &[ArchiveEntry],
