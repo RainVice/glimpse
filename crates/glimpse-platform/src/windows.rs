@@ -360,7 +360,7 @@ unsafe extern "system" fn tray_wnd_proc(
             LRESULT(0)
         }
         WM_COMMAND => {
-            let id = (wparam.0 & 0xFFFF) as usize;
+            let id = wparam.0 & 0xFFFF;
             let cmd = match id {
                 MENU_AUTOSTART => Some(TrayCommand::ToggleAutoStart),
                 MENU_OPEN_PLUGINS => Some(TrayCommand::OpenPluginsFolder),
