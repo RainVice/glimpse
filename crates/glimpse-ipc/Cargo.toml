@@ -1,0 +1,13 @@
+[package]
+name = "glimpse-ipc"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Cross-platform local IPC framing and endpoint helpers for Glimpse daemon/viewer communication."
+
+[dependencies]
+glimpse-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

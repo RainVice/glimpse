@@ -1,0 +1,12 @@
+[package]
+name = "glimpse-plugin"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Lazy manifest-first plugin registry and runtime host for Glimpse."
+
+[dependencies]
+anyhow.workspace = true
+glimpse-core.workspace = true
+tracing.workspace = true

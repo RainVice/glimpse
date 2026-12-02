@@ -1,0 +1,11 @@
+[package]
+name = "glimpse-plugin-sdk"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Public plugin contract and JSON-RPC envelopes for building Glimpse Format, Inspector, and Action plugins."
+
+[dependencies]
+glimpse-core.workspace = true
+serde.workspace = true

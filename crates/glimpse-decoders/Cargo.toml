@@ -1,0 +1,13 @@
+[package]
+name = "glimpse-decoders"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Built-in zero-UI-dependency file decoders for Glimpse."
+
+[dependencies]
+anyhow.workspace = true
+chardetng.workspace = true
+encoding_rs.workspace = true
+glimpse-core.workspace = true

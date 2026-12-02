@@ -1,0 +1,6 @@
+# Local build optimizations.
+# On Windows dev machines with LLVM installed, you can uncomment the block below
+# (or set RUSTFLAGS="-C link-arg=-fuse-ld=lld") for noticeably faster incremental links.
+#
+# [target.x86_64-pc-windows-msvc]
+# linker = "lld-link.exe"

@@ -1,0 +1,16 @@
+[package]
+name = "glimpse-daemon"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Ultra-lightweight resident background daemon for Glimpse (strictly zero GPUI dependency)."
+
+[dependencies]
+anyhow.workspace = true
+glimpse-core.workspace = true
+glimpse-ipc.workspace = true
+glimpse-platform.workspace = true
+glimpse-plugin.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

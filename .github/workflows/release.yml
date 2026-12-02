@@ -1,0 +1,118 @@
+name: Release Build
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-windows:
+    name: Windows (x86_64 MSVC)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build release binaries
+        run: cargo build --release -p glimpse-daemon -p glimpse-viewer -p glimpse-cli
+
+      - name: Package Windows portable zip
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist/glimpse-windows-x86_64 | Out-Null
+          Copy-Item target/release/glimpse-daemon.exe dist/glimpse-windows-x86_64/
+          Copy-Item target/release/glimpse-viewer.exe dist/glimpse-windows-x86_64/
+          Copy-Item target/release/glimpse.exe dist/glimpse-windows-x86_64/
+          Copy-Item README.md, LICENSE-MIT, LICENSE-APACHE dist/glimpse-windows-x86_64/
+          Compress-Archive -Path dist/glimpse-windows-x86_64/* -DestinationPath dist/glimpse-windows-x86_64.zip -Force
+          (Get-FileHash dist/glimpse-windows-x86_64.zip -Algorithm SHA256).Hash + "  glimpse-windows-x86_64.zip" | Out-File -Encoding ascii dist/glimpse-windows-x86_64.zip.sha256
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: glimpse-windows-x86_64
+          path: |
+            dist/glimpse-windows-x86_64.zip
+            dist/glimpse-windows-x86_64.zip.sha256
+          retention-days: 14
+
+  build-macos:
+    name: macOS (Apple Silicon)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build release binaries
+        run: cargo build --release -p glimpse-daemon -p glimpse-viewer -p glimpse-cli
+
+      - name: Bundle Glimpse.app and create DMG
+        run: |
+          APP_DIR="dist/Glimpse.app"
+          mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
+          cp target/release/glimpse-viewer "$APP_DIR/Contents/MacOS/"
+          cp target/release/glimpse-daemon "$APP_DIR/Contents/MacOS/"
+          cp target/release/glimpse "$APP_DIR/Contents/MacOS/"
+          cat > "$APP_DIR/Contents/Info.plist" << 'EOF'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleName</key>
+            <string>Glimpse</string>
+            <key>CFBundleDisplayName</key>
+            <string>Glimpse</string>
+            <key>CFBundleIdentifier</key>
+            <string>dev.glimpse.app</string>
+            <key>CFBundleVersion</key>
+            <string>0.1.0</string>
+            <key>CFBundleShortVersionString</key>
+            <string>0.1.0-alpha.1</string>
+            <key>CFBundleExecutable</key>
+            <string>glimpse-viewer</string>
+            <key>CFBundlePackageType</key>
+            <string>APPL</string>
+            <key>LSMinimumSystemVersion</key>
+            <string>14.0</string>
+            <key>NSHighResolutionCapable</key>
+            <true/>
+          </dict>
+          </plist>
+          EOF
+          hdiutil create -volname "Glimpse" -srcfolder "$APP_DIR" -ov -format UDZO dist/Glimpse-macos-arm64.dmg
+          shasum -a 256 dist/Glimpse-macos-arm64.dmg > dist/Glimpse-macos-arm64.dmg.sha256
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: glimpse-macos-arm64
+          path: |
+            dist/Glimpse-macos-arm64.dmg
+            dist/Glimpse-macos-arm64.dmg.sha256
+          retention-days: 14
+
+  publish-release:
+    name: Publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build-windows, build-macos]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            artifacts/*

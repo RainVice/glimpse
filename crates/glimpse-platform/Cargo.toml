@@ -1,0 +1,10 @@
+[package]
+name = "glimpse-platform"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "OS-specific native platform bridges for Windows and macOS in Glimpse."
+
+[dependencies]
+anyhow.workspace = true
