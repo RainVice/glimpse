@@ -240,7 +240,7 @@ impl GlimpseViewer {
             } => {
                 let same_target = self.visible
                     && !self.pinned
-                    && paths.first().is_some()
+                    && !paths.is_empty()
                     && paths.first() == self.current_path();
                 if same_target {
                     self.dismiss_or_hide(window, cx);

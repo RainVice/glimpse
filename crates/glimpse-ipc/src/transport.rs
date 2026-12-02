@@ -142,7 +142,8 @@ mod imp {
                 Self::Client(file) => file.read(buf),
                 Self::ServerPipe(handle) => {
                     let mut read_bytes = 0u32;
-                    let chunk = &mut buf[..buf.len().min(u32::MAX as usize)];
+                    let max_len = buf.len().min(u32::MAX as usize);
+                    let chunk = &mut buf[..max_len];
                     // SAFETY: `handle` is a valid connected named pipe owned by `self`.
                     unsafe {
                         ReadFile(*handle, Some(chunk), Some(&mut read_bytes), None)
