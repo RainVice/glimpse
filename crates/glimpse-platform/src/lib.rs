@@ -80,9 +80,9 @@ mod imp {
 
 #[cfg(not(any(target_os = "windows", target_os = "macos")))]
 mod imp {
-    use std::{path::Path, process::Command};
+    use std::path::Path;
 
-    use anyhow::Result;
+    use anyhow::{Result, bail};
 
     use super::{PlatformBridge, SelectionSnapshot};
 
@@ -90,16 +90,15 @@ mod imp {
 
     impl PlatformBridge for NativePlatform {
         fn platform_name(&self) -> &'static str {
-            "unix-stub"
+            "unsupported"
         }
 
         fn resolve_selection(&self) -> Result<Option<SelectionSnapshot>> {
             Ok(None)
         }
 
-        fn open_with_default(&self, path: &Path) -> Result<()> {
-            Command::new("xdg-open").arg(path).spawn()?;
-            Ok(())
+        fn open_with_default(&self, _path: &Path) -> Result<()> {
+            bail!("Glimpse only supports Windows and macOS")
         }
     }
 }

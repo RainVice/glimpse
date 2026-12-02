@@ -2190,11 +2190,11 @@ dependencies = [
 name = "glimpse-viewer"
 version = "0.1.0-alpha.1"
 dependencies = [
+ "anyhow",
  "glimpse-core",
  "glimpse-decoders",
  "glimpse-platform",
  "gpui-kit",
- "tracing",
  "tracing-subscriber",
 ]
 

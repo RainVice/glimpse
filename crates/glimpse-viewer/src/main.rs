@@ -170,12 +170,7 @@ impl GlimpseViewer {
                 inspected_bytes,
                 total_bytes,
             } => {
-                let dump = lines
-                    .iter()
-                    .take(48)
-                    .cloned()
-                    .collect::<Vec<_>>()
-                    .join("\n");
+                let dump = lines[..lines.len().min(48)].join("\n");
                 content = content
                     .child(
                         div()
@@ -322,7 +317,7 @@ impl Render for GlimpseViewer {
                                     .primary()
                                     .label("Open")
                                     .on_click(move |_, _, _| {
-                                        if let Some(ref p) = open_path {
+                                        if let Some(p) = &open_path {
                                             let _ = native_platform().open_with_default(p);
                                         }
                                     }),
