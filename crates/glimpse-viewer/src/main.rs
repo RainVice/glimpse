@@ -873,22 +873,32 @@ fn decode_with_cache(
 }
 
 fn bind_shortcuts(cx: &mut App) {
-    #[cfg(target_os = "macos")]
-    let mod_prefix = "cmd";
-    #[cfg(not(target_os = "macos"))]
-    let mod_prefix = "ctrl";
-
     cx.bind_keys([
         KeyBinding::new("escape", Dismiss, None),
         KeyBinding::new("left", PrevFile, None),
         KeyBinding::new("right", NextFile, None),
-        KeyBinding::new(&format!("{mod_prefix}-f"), ToggleSearch, None),
-        KeyBinding::new(&format!("{mod_prefix}-c"), CopyCurrent, None),
-        KeyBinding::new(&format!("{mod_prefix}-i"), ToggleSpotter, None),
-        KeyBinding::new(&format!("{mod_prefix}-p"), TogglePin, None),
-        KeyBinding::new(&format!("{mod_prefix}-="), ZoomIn, None),
-        KeyBinding::new(&format!("{mod_prefix}--"), ZoomOut, None),
-        KeyBinding::new(&format!("{mod_prefix}-0"), ZoomReset, None),
+    ]);
+
+    #[cfg(target_os = "macos")]
+    cx.bind_keys([
+        KeyBinding::new("cmd-f", ToggleSearch, None),
+        KeyBinding::new("cmd-c", CopyCurrent, None),
+        KeyBinding::new("cmd-i", ToggleSpotter, None),
+        KeyBinding::new("cmd-p", TogglePin, None),
+        KeyBinding::new("cmd-=", ZoomIn, None),
+        KeyBinding::new("cmd--", ZoomOut, None),
+        KeyBinding::new("cmd-0", ZoomReset, None),
+    ]);
+
+    #[cfg(not(target_os = "macos"))]
+    cx.bind_keys([
+        KeyBinding::new("ctrl-f", ToggleSearch, None),
+        KeyBinding::new("ctrl-c", CopyCurrent, None),
+        KeyBinding::new("ctrl-i", ToggleSpotter, None),
+        KeyBinding::new("ctrl-p", TogglePin, None),
+        KeyBinding::new("ctrl-=", ZoomIn, None),
+        KeyBinding::new("ctrl--", ZoomOut, None),
+        KeyBinding::new("ctrl-0", ZoomReset, None),
     ]);
 }
 
