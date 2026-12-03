@@ -91,7 +91,9 @@ impl Default for PdfSurfaceState {
 pub struct TextSurfaceState {
     pub scroll_handle: ScrollHandle,
     pub last_scroll_y: f32,
-    pub minimap_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    pub last_max_scroll_y: f32,
+    pub last_viewport_h: f32,
+    pub minimap_drag_grab_y: Rc<Cell<Option<f32>>>,
     pub prepared: Option<PreparedTextView>,
 }
 
@@ -100,7 +102,9 @@ impl Default for TextSurfaceState {
         Self {
             scroll_handle: ScrollHandle::new(),
             last_scroll_y: 0.0,
-            minimap_bounds: Rc::new(Cell::new(None)),
+            last_max_scroll_y: 0.0,
+            last_viewport_h: 0.0,
+            minimap_drag_grab_y: Rc::new(Cell::new(None)),
             prepared: None,
         }
     }

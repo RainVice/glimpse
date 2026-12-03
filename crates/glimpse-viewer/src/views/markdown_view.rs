@@ -1,6 +1,8 @@
 use std::{
+    cell::Cell,
     collections::{HashMap, HashSet},
     ops::Range,
+    rc::Rc,
     sync::Arc,
 };
 
@@ -346,54 +348,30 @@ pub struct MarkdownViewProps<'a> {
     pub scroll_handle: &'a ScrollHandle,
     pub text_scroll_handle: &'a ScrollHandle,
     pub selection_handles: &'a [TextSelectionHandle],
-    pub minimap_bounds: Option<Bounds<Pixels>>,
+    pub minimap_drag_grab_y: &'a Rc<Cell<Option<f32>>>,
     pub inline_images: &'a HashMap<String, LoadedInlineImage>,
     pub mermaid_source_blocks: &'a HashSet<usize>,
     pub strings: &'a Strings,
 }
 
-pub struct MarkdownCallbacks<
-    FOpenUrl,
-    FCopyCode,
-    FOpenImage,
-    FToggleMermaid,
-    FMinimapBounds,
-    FMinimapJump,
-> where
+pub struct MarkdownCallbacks<FOpenUrl, FCopyCode, FOpenImage, FToggleMermaid>
+where
     FOpenUrl: Fn(String) + Clone + 'static,
     FCopyCode: Fn(String, &mut Window, &mut App) + Clone + 'static,
     FOpenImage: Fn(String, String, &mut Window, &mut App) + Clone + 'static,
     FToggleMermaid: Fn(usize, &mut Window, &mut App) + Clone + 'static,
-    FMinimapBounds: Fn(Bounds<Pixels>) + Clone + 'static,
-    FMinimapJump: Fn(f32, &mut Window, &mut App) + Clone + 'static,
 {
     pub on_open_url: FOpenUrl,
     pub on_copy_code: FCopyCode,
     pub on_open_image: FOpenImage,
     pub on_toggle_mermaid: FToggleMermaid,
-    pub on_minimap_bounds: FMinimapBounds,
-    pub on_minimap_jump: FMinimapJump,
 }
 
 /// Renders the main Markdown content canvas (or source code view when `source_mode == true`).
 /// The TOC sidebar is rendered separately via [`render_toc_island`] inside the universal Islands dock.
-pub fn render_markdown_view<
-    FOpenUrl,
-    FCopyCode,
-    FOpenImage,
-    FToggleMermaid,
-    FMinimapBounds,
-    FMinimapJump,
->(
+pub fn render_markdown_view<FOpenUrl, FCopyCode, FOpenImage, FToggleMermaid>(
     props: MarkdownViewProps<'_>,
-    callbacks: MarkdownCallbacks<
-        FOpenUrl,
-        FCopyCode,
-        FOpenImage,
-        FToggleMermaid,
-        FMinimapBounds,
-        FMinimapJump,
-    >,
+    callbacks: MarkdownCallbacks<FOpenUrl, FCopyCode, FOpenImage, FToggleMermaid>,
     cx: &App,
 ) -> AnyElement
 where
@@ -401,8 +379,6 @@ where
     FCopyCode: Fn(String, &mut Window, &mut App) + Clone + 'static,
     FOpenImage: Fn(String, String, &mut Window, &mut App) + Clone + 'static,
     FToggleMermaid: Fn(usize, &mut Window, &mut App) + Clone + 'static,
-    FMinimapBounds: Fn(Bounds<Pixels>) + Clone + 'static,
-    FMinimapJump: Fn(f32, &mut Window, &mut App) + Clone + 'static,
 {
     let MarkdownViewProps {
         blocks,
@@ -420,7 +396,7 @@ where
         scroll_handle,
         text_scroll_handle,
         selection_handles,
-        minimap_bounds,
+        minimap_drag_grab_y,
         inline_images,
         mermaid_source_blocks,
         strings,
@@ -430,8 +406,6 @@ where
         on_copy_code,
         on_open_image,
         on_toggle_mermaid,
-        on_minimap_bounds,
-        on_minimap_jump,
     } = callbacks;
 
     if source_mode {
@@ -450,12 +424,8 @@ where
                 show_minimap,
                 scroll_handle: text_scroll_handle,
                 selection_handles,
-                minimap_bounds,
+                minimap_drag_grab_y,
                 strings,
-            },
-            super::text_view::MinimapCallbacks {
-                on_bounds: on_minimap_bounds,
-                on_jump: on_minimap_jump,
             },
             cx,
         );

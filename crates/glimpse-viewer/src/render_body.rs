@@ -40,7 +40,7 @@ use crate::{
         },
         render_file_icon,
         table_view::{TableSort, TableViewProps, render_table_view},
-        text_view::{MinimapCallbacks, TextViewProps, render_text_view},
+        text_view::{TextViewProps, render_text_view},
     },
     webview::NativeWebViewHost,
 };
@@ -62,38 +62,26 @@ impl GlimpseViewer {
                 highlighted_lines,
                 truncated,
                 total_bytes,
-            } => {
-                let bounds_cell = self.surface.text.minimap_bounds.clone();
-                let e_jump = cx.weak_entity();
-                render_text_view(
-                    TextViewProps {
-                        content,
-                        encoding,
-                        language_hint: language_hint.as_deref(),
-                        highlighted_lines: highlighted_lines.as_deref(),
-                        prepared: self.surface.text.prepared.as_ref(),
-                        truncated: *truncated,
-                        total_bytes: *total_bytes,
-                        search: &self.search.matcher,
-                        active_match_line: self.active_search_target_index(),
-                        word_wrap: self.prefs.word_wrap,
-                        show_minimap: self.prefs.show_minimap,
-                        scroll_handle: &self.surface.text.scroll_handle,
-                        selection_handles: &self.surface.selection_handles,
-                        minimap_bounds: self.surface.text.minimap_bounds.get(),
-                        strings: s,
-                    },
-                    MinimapCallbacks {
-                        on_bounds: move |b| bounds_cell.set(Some(b)),
-                        on_jump: move |ratio, _window, cx| {
-                            if let Some(view) = e_jump.upgrade() {
-                                view.update(cx, |this, cx| this.jump_text_minimap(ratio, cx));
-                            }
-                        },
-                    },
-                    cx,
-                )
-            }
+            } => render_text_view(
+                TextViewProps {
+                    content,
+                    encoding,
+                    language_hint: language_hint.as_deref(),
+                    highlighted_lines: highlighted_lines.as_deref(),
+                    prepared: self.surface.text.prepared.as_ref(),
+                    truncated: *truncated,
+                    total_bytes: *total_bytes,
+                    search: &self.search.matcher,
+                    active_match_line: self.active_search_target_index(),
+                    word_wrap: self.prefs.word_wrap,
+                    show_minimap: self.prefs.show_minimap,
+                    scroll_handle: &self.surface.text.scroll_handle,
+                    selection_handles: &self.surface.selection_handles,
+                    minimap_drag_grab_y: &self.surface.text.minimap_drag_grab_y,
+                    strings: s,
+                },
+                cx,
+            ),
             PreviewBody::Image {
                 width,
                 height,
@@ -175,8 +163,6 @@ impl GlimpseViewer {
                 let e_copy = cx.weak_entity();
                 let e_img = cx.weak_entity();
                 let e_mermaid = cx.weak_entity();
-                let e_jump = cx.weak_entity();
-                let bounds_cell = self.surface.text.minimap_bounds.clone();
                 render_markdown_view(
                     MarkdownViewProps {
                         blocks,
@@ -194,7 +180,7 @@ impl GlimpseViewer {
                         scroll_handle: &self.surface.rich.rich_scroll_handle,
                         text_scroll_handle: &self.surface.text.scroll_handle,
                         selection_handles: &self.surface.selection_handles,
-                        minimap_bounds: self.surface.text.minimap_bounds.get(),
+                        minimap_drag_grab_y: &self.surface.text.minimap_drag_grab_y,
                         inline_images: &self.surface.rich.inline_images,
                         mermaid_source_blocks: &self.surface.rich.mermaid_source_blocks,
                         strings: s,
@@ -230,12 +216,6 @@ impl GlimpseViewer {
                                 });
                             }
                         },
-                        on_minimap_bounds: move |b| bounds_cell.set(Some(b)),
-                        on_minimap_jump: move |ratio, _window, cx| {
-                            if let Some(view) = e_jump.upgrade() {
-                                view.update(cx, |this, cx| this.jump_text_minimap(ratio, cx));
-                            }
-                        },
                     },
                     cx,
                 )
@@ -250,8 +230,6 @@ impl GlimpseViewer {
             } => {
                 let e_copy = cx.weak_entity();
                 let e_img = cx.weak_entity();
-                let e_jump = cx.weak_entity();
-                let mm_bounds = self.surface.text.minimap_bounds.clone();
                 let wv_bounds = self.surface.rich.webview_bounds.clone();
                 render_html_view(
                     HtmlViewProps {
@@ -272,7 +250,7 @@ impl GlimpseViewer {
                         scroll_handle: &self.surface.rich.rich_scroll_handle,
                         text_scroll_handle: &self.surface.text.scroll_handle,
                         selection_handles: &self.surface.selection_handles,
-                        minimap_bounds: self.surface.text.minimap_bounds.get(),
+                        minimap_drag_grab_y: &self.surface.text.minimap_drag_grab_y,
                         inline_images: &self.surface.rich.inline_images,
                         strings: s,
                     },
@@ -295,12 +273,6 @@ impl GlimpseViewer {
                                 view.update(cx, |this, cx| {
                                     this.open_inline_image_lightbox(key, caption, cx);
                                 });
-                            }
-                        },
-                        on_minimap_bounds: move |b| mm_bounds.set(Some(b)),
-                        on_minimap_jump: move |ratio, _window, cx| {
-                            if let Some(view) = e_jump.upgrade() {
-                                view.update(cx, |this, cx| this.jump_text_minimap(ratio, cx));
                             }
                         },
                         on_webview_bounds: move |b| wv_bounds.set(Some(b)),

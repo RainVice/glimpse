@@ -566,8 +566,15 @@ impl GlimpseViewer {
 
         if self.prefs.show_minimap && self.active_source_text(&doc).is_some() {
             let cur_y: f32 = (-self.surface.text.scroll_handle.offset().y).into();
-            if (cur_y - self.surface.text.last_scroll_y).abs() > 0.5 {
+            let max_y: f32 = self.surface.text.scroll_handle.max_offset().y.into();
+            let vp_h: f32 = self.surface.text.scroll_handle.bounds().size.height.into();
+            if (cur_y - self.surface.text.last_scroll_y).abs() > 0.5
+                || (max_y - self.surface.text.last_max_scroll_y).abs() > 0.5
+                || (vp_h - self.surface.text.last_viewport_h).abs() > 0.5
+            {
                 self.surface.text.last_scroll_y = cur_y;
+                self.surface.text.last_max_scroll_y = max_y;
+                self.surface.text.last_viewport_h = vp_h;
                 self.last_scroll_activity = Some(Instant::now());
                 cx.notify();
             }

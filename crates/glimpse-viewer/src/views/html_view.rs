@@ -1,4 +1,8 @@
-use std::collections::{HashMap, HashSet};
+use std::{
+    cell::Cell,
+    collections::{HashMap, HashSet},
+    rc::Rc,
+};
 
 use glimpse_core::{MarkdownBlock, Strings, StyledSpan};
 use gpui_kit::{
@@ -45,60 +49,34 @@ pub struct HtmlViewProps<'a> {
     pub scroll_handle: &'a ScrollHandle,
     pub text_scroll_handle: &'a ScrollHandle,
     pub selection_handles: &'a [TextSelectionHandle],
-    pub minimap_bounds: Option<Bounds<Pixels>>,
+    pub minimap_drag_grab_y: &'a Rc<Cell<Option<f32>>>,
     pub inline_images: &'a HashMap<String, LoadedInlineImage>,
     pub strings: &'a Strings,
 }
 
-pub struct HtmlCallbacks<
-    FOpenUrl,
-    FCopyCode,
-    FOpenImage,
-    FMinimapBounds,
-    FMinimapJump,
-    FWebViewBounds,
-> where
+pub struct HtmlCallbacks<FOpenUrl, FCopyCode, FOpenImage, FWebViewBounds>
+where
     FOpenUrl: Fn(String) + Clone + 'static,
     FCopyCode: Fn(String, &mut Window, &mut App) + Clone + 'static,
     FOpenImage: Fn(String, String, &mut Window, &mut App) + Clone + 'static,
-    FMinimapBounds: Fn(Bounds<Pixels>) + Clone + 'static,
-    FMinimapJump: Fn(f32, &mut Window, &mut App) + Clone + 'static,
     FWebViewBounds: Fn(Bounds<Pixels>) + 'static,
 {
     pub on_open_url: FOpenUrl,
     pub on_copy_code: FCopyCode,
     pub on_open_image: FOpenImage,
-    pub on_minimap_bounds: FMinimapBounds,
-    pub on_minimap_jump: FMinimapJump,
     pub on_webview_bounds: FWebViewBounds,
 }
 
 /// Renders HTML / MHTML / `.url` internet shortcut previews in Fast, Native WebView, or Source mode.
-pub fn render_html_view<
-    FOpenUrl,
-    FCopyCode,
-    FOpenImage,
-    FMinimapBounds,
-    FMinimapJump,
-    FWebViewBounds,
->(
+pub fn render_html_view<FOpenUrl, FCopyCode, FOpenImage, FWebViewBounds>(
     props: HtmlViewProps<'_>,
-    callbacks: HtmlCallbacks<
-        FOpenUrl,
-        FCopyCode,
-        FOpenImage,
-        FMinimapBounds,
-        FMinimapJump,
-        FWebViewBounds,
-    >,
+    callbacks: HtmlCallbacks<FOpenUrl, FCopyCode, FOpenImage, FWebViewBounds>,
     cx: &App,
 ) -> AnyElement
 where
     FOpenUrl: Fn(String) + Clone + 'static,
     FCopyCode: Fn(String, &mut Window, &mut App) + Clone + 'static,
     FOpenImage: Fn(String, String, &mut Window, &mut App) + Clone + 'static,
-    FMinimapBounds: Fn(Bounds<Pixels>) + Clone + 'static,
-    FMinimapJump: Fn(f32, &mut Window, &mut App) + Clone + 'static,
     FWebViewBounds: Fn(Bounds<Pixels>) + 'static,
 {
     let HtmlViewProps {
@@ -119,7 +97,7 @@ where
         scroll_handle,
         text_scroll_handle,
         selection_handles,
-        minimap_bounds,
+        minimap_drag_grab_y,
         inline_images,
         strings,
     } = props;
@@ -127,8 +105,6 @@ where
         on_open_url,
         on_copy_code,
         on_open_image,
-        on_minimap_bounds,
-        on_minimap_jump,
         on_webview_bounds,
     } = callbacks;
 
@@ -255,7 +231,7 @@ where
             scroll_handle,
             text_scroll_handle,
             selection_handles,
-            minimap_bounds,
+            minimap_drag_grab_y,
             inline_images,
             mermaid_source_blocks: &empty_mermaid_source,
             strings,
@@ -265,8 +241,6 @@ where
             on_copy_code,
             on_open_image,
             on_toggle_mermaid: |_, _, _| {},
-            on_minimap_bounds,
-            on_minimap_jump,
         },
         cx,
     );

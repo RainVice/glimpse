@@ -225,19 +225,6 @@ impl GlimpseViewer {
         }
     }
 
-    pub fn jump_text_minimap(&mut self, ratio: f32, cx: &mut Context<Self>) {
-        let max_y: f32 = self.surface.text.scroll_handle.max_offset().y.into();
-        if max_y > 0.5 {
-            let cur_x = self.surface.text.scroll_handle.offset().x;
-            self.surface
-                .text
-                .scroll_handle
-                .set_offset(point(cur_x, px(-(ratio.clamp(0.0, 1.0) * max_y))));
-            self.last_scroll_activity = Some(Instant::now());
-            cx.notify();
-        }
-    }
-
     pub fn navigate_delta(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(doc) = self.active_doc()
             && matches!(doc.body, PreviewBody::Pdf { ref pages, .. } if pages.len() > 1)
@@ -535,13 +522,11 @@ impl GlimpseViewer {
                 .unwrap_or_else(|| content.lines().take(MAX_RENDERED_LINES).count());
             let max_off: f32 = self.surface.text.scroll_handle.max_offset().y.into();
             if max_off > 1.0 {
-                let target_y = if self.prefs.word_wrap {
-                    let ratio = (target_idx as f32 / total_lines.max(1) as f32).clamp(0.0, 1.0);
-                    (ratio * max_off).clamp(0.0, max_off)
-                } else {
-                    let vp_h: f32 = self.surface.text.scroll_handle.bounds().size.height.into();
-                    (target_idx as f32 * 21.0 - vp_h * 0.30).clamp(0.0, max_off)
-                };
+                let vp_h: f32 = self.surface.text.scroll_handle.bounds().size.height.into();
+                let doc_h = vp_h + max_off;
+                let approx_y =
+                    ((target_idx as f32 + 0.5) / total_lines.max(1) as f32).clamp(0.0, 1.0) * doc_h;
+                let target_y = (approx_y - vp_h * 0.35).clamp(0.0, max_off);
                 self.surface.text.scroll_handle.set_offset(point(
                     self.surface.text.scroll_handle.offset().x,
                     px(-target_y),
