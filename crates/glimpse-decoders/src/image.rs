@@ -246,16 +246,8 @@ impl Decoder for ImageDecoder {
             },
             properties,
             actions: vec![
-                PreviewAction {
-                    id: "copy_image".to_string(),
-                    label: "Copy Image".to_string(),
-                    shortcut_hint: Some("Ctrl+C".to_string()),
-                },
-                PreviewAction {
-                    id: "zoom_reset".to_string(),
-                    label: "Fit".to_string(),
-                    shortcut_hint: Some("0".to_string()),
-                },
+                PreviewAction::new("copy_image", "Copy Image").with_shortcut("Ctrl+C"),
+                PreviewAction::new("zoom_reset", "Fit").with_shortcut("0"),
             ],
         })
     }

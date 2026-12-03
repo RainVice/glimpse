@@ -54,12 +54,14 @@ pub fn detect_native_syntax(ext: Option<&str>, file_name: &str) -> Option<Native
 
     match ext?.to_ascii_lowercase().as_str() {
         "toml" => Some(NativeSyntax::Toml),
-        "ini" | "cfg" | "conf" | "iss" | "env" | "properties" | "editorconfig" | "reg"
-        | "desktop" | "service" | "socket" | "timer" | "mount" | "cnf" | "inf" | "rc" | "npmrc"
-        | "gitconfig" | "gitignore" | "dockerignore" => Some(NativeSyntax::IniConfIss),
+        "ini" | "dosini" | "cfg" | "conf" | "iss" | "env" | "dotenv" | "properties"
+        | "editorconfig" | "reg" | "desktop" | "service" | "socket" | "timer" | "mount" | "cnf"
+        | "inf" | "rc" | "npmrc" | "gitconfig" | "gitignore" | "dockerignore" => {
+            Some(NativeSyntax::IniConfIss)
+        }
         "jsonl" | "ndjson" | "jsonlines" | "jsonc" => Some(NativeSyntax::Jsonl),
-        "dockerfile" => Some(NativeSyntax::Dockerfile),
-        "ps1" | "psm1" | "psd1" => Some(NativeSyntax::PowerShell),
+        "dockerfile" | "docker" => Some(NativeSyntax::Dockerfile),
+        "ps1" | "psm1" | "psd1" | "powershell" | "pwsh" | "ps" => Some(NativeSyntax::PowerShell),
         "log" => Some(NativeSyntax::Log),
         _ => None,
     }

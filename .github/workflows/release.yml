@@ -15,7 +15,7 @@ env:
 
 jobs:
   build-windows:
-    name: Windows (x86_64 Installer & Portable)
+    name: Windows (x86_64 Installer, Portable & Extensions)
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -25,24 +25,36 @@ jobs:
       - name: Build microkernel binaries (daemon + viewer with zero format decoders)
         run: cargo build --release -p glimpse-daemon -p glimpse-viewer
 
-      - name: Build all 11 official native plugins
+      - name: Build 9 core plugins and 2 optional extensions
         run: cargo build --release --workspace --exclude glimpse-cli --exclude glimpse-daemon --exclude glimpse-viewer
 
-      - name: Stage Windows app layout (single Glimpse.exe + 11 native plugins)
+      - name: Stage Windows app layout (Glimpse.exe + 9 core native plugins)
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force -Path dist/app/bin, dist/app/assets, dist/app/plugins | Out-Null
+          New-Item -ItemType Directory -Force -Path dist/app/bin, dist/app/assets, dist/app/plugins, dist/extensions | Out-Null
           Copy-Item target/release/glimpse-daemon.exe dist/app/Glimpse.exe
           Copy-Item target/release/glimpse-viewer.exe dist/app/bin/glimpse-viewer.exe
           Copy-Item assets/glimpse.ico dist/app/assets/glimpse.ico
           Copy-Item README.md, LICENSE-MIT, LICENSE-APACHE dist/app/
 
-          $plugins = @("folder","text","image","archive","markdown","html","font","pdf","table","audio","design")
-          foreach ($p in $plugins) {
+          $corePlugins = @("folder","text","image","archive","markdown","html","font","pdf","audio")
+          foreach ($p in $corePlugins) {
             $dst = "dist/app/plugins/dev.glimpse.$p"
             New-Item -ItemType Directory -Force -Path $dst | Out-Null
             Copy-Item "plugins/glimpse-plugin-$p/manifest.toml" "$dst/manifest.toml"
             Copy-Item "target/release/glimpse_plugin_$p.dll" "$dst/glimpse_plugin_$p.dll"
+          }
+
+          # Package optional extensions (table, design) as standalone `.glimpseplugin` files
+          $extensions = @("table","design")
+          foreach ($ext in $extensions) {
+            $stage = "dist/ext_stage/$ext"
+            New-Item -ItemType Directory -Force -Path $stage | Out-Null
+            Copy-Item "extensions/glimpse-plugin-$ext/manifest.toml" "$stage/manifest.toml"
+            Copy-Item "target/release/glimpse_plugin_$ext.dll" "$stage/glimpse_plugin_$ext.dll"
+            $pkg = "dist/extensions/glimpse-plugin-$ext-windows-x64.glimpseplugin"
+            Compress-Archive -Path "$stage/*" -DestinationPath "$pkg.zip" -Force
+            Move-Item -Force "$pkg.zip" $pkg
           }
 
       - name: Build Windows Installer (Glimpse-Setup-x64.exe)
@@ -73,8 +85,15 @@ jobs:
             dist/Glimpse-Portable-x64.zip.sha256
           retention-days: 14
 
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Glimpse-Extensions-Windows-x64
+          path: |
+            dist/extensions/*.glimpseplugin
+          retention-days: 14
+
   build-macos:
-    name: macOS (Apple Silicon DMG)
+    name: macOS (Apple Silicon DMG & Extensions)
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
@@ -84,21 +103,29 @@ jobs:
       - name: Build microkernel binaries (daemon + viewer with zero format decoders)
         run: cargo build --release -p glimpse-daemon -p glimpse-viewer
 
-      - name: Build all 11 official native plugins
+      - name: Build 9 core plugins and 2 optional extensions
         run: cargo build --release --workspace --exclude glimpse-cli --exclude glimpse-daemon --exclude glimpse-viewer
 
-      - name: Bundle Glimpse.app (with 11 official native plugins) and create DMG
+      - name: Bundle Glimpse.app (9 core plugins), create DMG, and package optional extensions
         run: |
           APP_DIR="dist/dmg_root/Glimpse.app"
-          mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources/plugins"
+          mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources/plugins" dist/extensions
           cp target/release/glimpse-viewer "$APP_DIR/Contents/MacOS/glimpse-viewer"
           cp target/release/glimpse-daemon "$APP_DIR/Contents/MacOS/glimpse-daemon"
 
-          for p in folder text image archive markdown html font pdf table audio design; do
+          for p in folder text image archive markdown html font pdf audio; do
             DST="$APP_DIR/Contents/Resources/plugins/dev.glimpse.$p"
             mkdir -p "$DST"
             cp "plugins/glimpse-plugin-$p/manifest.toml" "$DST/manifest.toml"
             cp "target/release/libglimpse_plugin_$p.dylib" "$DST/libglimpse_plugin_$p.dylib"
+          done
+
+          for ext in table design; do
+            STAGE="dist/ext_stage/$ext"
+            mkdir -p "$STAGE"
+            cp "extensions/glimpse-plugin-$ext/manifest.toml" "$STAGE/manifest.toml"
+            cp "target/release/libglimpse_plugin_$ext.dylib" "$STAGE/libglimpse_plugin_$ext.dylib"
+            (cd "$STAGE" && zip -q -r "../../../dist/extensions/glimpse-plugin-$ext-macos-arm64.glimpseplugin" .)
           done
 
           # Generate native macOS .icns from assets/glimpse-256.png
@@ -152,6 +179,13 @@ jobs:
           path: |
             dist/Glimpse-macos-arm64.dmg
             dist/Glimpse-macos-arm64.dmg.sha256
+          retention-days: 14
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Glimpse-Extensions-macOS-arm64
+          path: |
+            dist/extensions/*.glimpseplugin
           retention-days: 14
 
   publish-release:

@@ -16,12 +16,44 @@ impl PropertyItem {
     }
 }
 
-/// Optional control-bar action contributed by a built-in decoder or Action plugin.
+/// Where a plugin-contributed [`PreviewAction`] is exposed in the viewer UI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActionPlacement {
+    Toolbar,
+    ContextMenu,
+    Both,
+}
+
+/// Interactive action contributed by a core decoder or Format/Action plugin.
+/// Exposed automatically in the toolbar and/or right-click context menu.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PreviewAction {
     pub id: String,
     pub label: String,
     pub shortcut_hint: Option<String>,
+    pub placement: ActionPlacement,
+}
+
+impl PreviewAction {
+    pub fn new(id: impl Into<String>, label: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            label: label.into(),
+            shortcut_hint: None,
+            placement: ActionPlacement::Both,
+        }
+    }
+
+    pub fn with_shortcut(mut self, hint: impl Into<String>) -> Self {
+        self.shortcut_hint = Some(hint.into());
+        self
+    }
+
+    pub fn with_placement(mut self, placement: ActionPlacement) -> Self {
+        self.placement = placement;
+        self
+    }
 }
 
 /// Entry inside a folder listing.
@@ -97,6 +129,15 @@ impl InlineSpan {
     }
 }
 
+/// Concatenates plain text from a slice of [`InlineSpan`] items.
+pub fn spans_plain_text(spans: &[InlineSpan]) -> String {
+    let mut out = String::new();
+    for s in spans {
+        out.push_str(s.text());
+    }
+    out
+}
+
 /// Structured block produced by Markdown and HTML decoders for native GPUI rendering.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -106,27 +147,20 @@ pub enum MarkdownBlock {
         text: String,
     },
     Paragraph {
-        text: String,
-        #[serde(default)]
         spans: Vec<InlineSpan>,
     },
     CodeBlock {
         language: Option<String>,
         code: String,
-        #[serde(default)]
         highlighted_lines: Option<Vec<Vec<StyledSpan>>>,
     },
     ListItem {
         ordered: bool,
         index: Option<u64>,
         checked: Option<bool>,
-        text: String,
-        #[serde(default)]
         spans: Vec<InlineSpan>,
     },
     BlockQuote {
-        text: String,
-        #[serde(default)]
         spans: Vec<InlineSpan>,
     },
     Table {
@@ -136,11 +170,41 @@ pub enum MarkdownBlock {
     Image {
         alt: String,
         src: String,
-        /// Optional resolved local filesystem path for inline rendering in GPUI.
-        #[serde(default)]
+        /// Optional resolved local filesystem path for immediate inline rendering in GPUI.
         resolved_path: Option<String>,
     },
     Rule,
+}
+
+impl MarkdownBlock {
+    /// Extracts plain searchable/copyable text from this block.
+    pub fn plain_text(&self) -> String {
+        match self {
+            Self::Heading { text, .. } => text.clone(),
+            Self::Paragraph { spans }
+            | Self::ListItem { spans, .. }
+            | Self::BlockQuote { spans } => spans_plain_text(spans),
+            Self::CodeBlock { code, .. } => code.clone(),
+            Self::Table { headers, rows } => {
+                let mut out = headers.join("\t");
+                for row in rows {
+                    if !out.is_empty() {
+                        out.push('\n');
+                    }
+                    out.push_str(&row.join("\t"));
+                }
+                out
+            }
+            Self::Image { alt, src, .. } => {
+                if alt.is_empty() {
+                    src.clone()
+                } else {
+                    format!("{alt} ({src})")
+                }
+            }
+            Self::Rule => String::new(),
+        }
+    }
 }
 
 /// Single entry inside a compressed archive central directory.
@@ -169,6 +233,16 @@ pub struct PdfPagePreview {
     pub height: u32,
     /// PNG-encoded raster image for zero-cost GPUI display and clipboard copy.
     pub png_bytes: Vec<u8>,
+}
+
+/// Bookmark / table-of-contents entry inside a PDF document.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PdfOutlineItem {
+    pub title: String,
+    /// 1-based page number when resolved.
+    pub page_number: usize,
+    /// Nesting depth (0 = top-level bookmark).
+    pub level: u8,
 }
 
 /// Unified, UI-agnostic intermediate representation (IR) produced by both
@@ -205,18 +279,17 @@ pub enum PreviewBody {
     Markdown {
         blocks: Vec<MarkdownBlock>,
         raw_markdown: String,
-        #[serde(default)]
         source_highlighted_lines: Option<Vec<Vec<StyledSpan>>>,
         truncated: bool,
     },
     Html {
         blocks: Vec<MarkdownBlock>,
         raw_html: String,
-        #[serde(default)]
         source_highlighted_lines: Option<Vec<Vec<StyledSpan>>>,
-        /// Optional URL (for `.url` internet shortcuts or canonical links).
-        #[serde(default)]
+        /// Optional external URL (for `.url` internet shortcuts or canonical links).
         link_url: Option<String>,
+        /// Optional local filesystem path of the HTML file for native WebView2 / WKWebView loading.
+        source_path: Option<String>,
         truncated: bool,
     },
     Archive {
@@ -235,6 +308,7 @@ pub enum PreviewBody {
     Pdf {
         page_count: usize,
         pages: Vec<PdfPagePreview>,
+        outlines: Vec<PdfOutlineItem>,
         truncated: bool,
     },
     Font {
@@ -249,7 +323,6 @@ pub enum PreviewBody {
         has_cjk: bool,
         /// Optional raw TTF/OTF/TTC font bytes registered directly into GPUI's
         /// text system so specimen samples render with the target font's real glyphs.
-        #[serde(default)]
         font_bytes: Option<Vec<u8>>,
     },
     Audio {
@@ -276,7 +349,6 @@ pub enum PreviewBody {
     /// (used by `.lnk` Windows shortcuts to transparently preview their target).
     Redirect {
         target_path: String,
-        #[serde(default)]
         label: Option<String>,
     },
     PropertyCard {
@@ -299,13 +371,13 @@ pub fn format_bytes(bytes: u64) -> String {
     if bytes < 1024 {
         return format!("{bytes} B");
     }
-    let mut size = bytes as f64;
-    let mut unit = 0;
-    while size >= 1024.0 && unit + 1 < UNITS.len() {
-        size /= 1024.0;
-        unit += 1;
+    let mut value = bytes as f64;
+    let mut unit_idx = 0;
+    while value >= 1024.0 && unit_idx < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit_idx += 1;
     }
-    format!("{size:.1} {}", UNITS[unit])
+    format!("{value:.1} {}", UNITS[unit_idx])
 }
 
 #[cfg(test)]
@@ -316,7 +388,7 @@ mod tests {
     fn formats_byte_sizes_readably() {
         assert_eq!(format_bytes(0), "0 B");
         assert_eq!(format_bytes(512), "512 B");
-        assert_eq!(format_bytes(1024), "1.0 KiB");
-        assert_eq!(format_bytes(1024 * 1024 * 5), "5.0 MiB");
+        assert_eq!(format_bytes(1536), "1.5 KiB");
+        assert_eq!(format_bytes(5 * 1024 * 1024), "5.0 MiB");
     }
 }

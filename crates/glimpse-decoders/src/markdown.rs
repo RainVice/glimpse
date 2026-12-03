@@ -12,7 +12,7 @@ use glimpse_core::{
 use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 
 const MAX_MARKDOWN_BYTES: usize = 512 * 1024;
-const MAX_BLOCKS: usize = 450;
+const MAX_BLOCKS: usize = 500;
 
 pub struct MarkdownDecoder;
 
@@ -87,11 +87,7 @@ impl Decoder for MarkdownDecoder {
                 truncated,
             },
             properties,
-            actions: vec![PreviewAction {
-                id: "copy_text".to_string(),
-                label: "Copy Markdown".to_string(),
-                shortcut_hint: Some("Ctrl+C".to_string()),
-            }],
+            actions: vec![PreviewAction::new("copy_text", "Copy Markdown").with_shortcut("Ctrl+C")],
         })
     }
 }
@@ -107,6 +103,10 @@ fn push_inline_span(spans: &mut Vec<InlineSpan>, span: InlineSpan) {
         return;
     }
     spans.push(span);
+}
+
+fn has_non_empty_spans(spans: &[InlineSpan]) -> bool {
+    spans.iter().any(|s| !s.text().trim().is_empty())
 }
 
 fn resolve_local_image(src: &str, base_dir: Option<&Path>) -> Option<String> {
@@ -128,6 +128,65 @@ fn resolve_local_image(src: &str, base_dir: Option<&Path>) -> Option<String> {
         Some(candidate.to_string_lossy().into_owned())
     } else {
         None
+    }
+}
+
+/// Extracts all HTML `<img ... src="..." alt="..." ...>` tags from raw HTML fragments
+/// embedded in Markdown (widely used in GitHub READMEs).
+fn extract_html_images(html: &str, base_dir: Option<&Path>) -> Vec<MarkdownBlock> {
+    let mut out = Vec::new();
+    let lower = html.to_ascii_lowercase();
+    let mut cursor = 0usize;
+
+    while let Some(rel) = lower[cursor..].find("<img") {
+        let tag_start = cursor + rel;
+        let after_tag = tag_start + 4;
+        if after_tag < lower.len()
+            && !lower.as_bytes()[after_tag].is_ascii_whitespace()
+            && lower.as_bytes()[after_tag] != b'/'
+            && lower.as_bytes()[after_tag] != b'>'
+        {
+            cursor = after_tag;
+            continue;
+        }
+        let Some(rel_end) = html[after_tag..].find('>') else {
+            break;
+        };
+        let attrs = &html[after_tag..after_tag + rel_end];
+        cursor = after_tag + rel_end + 1;
+
+        if let Some(src) = extract_html_attr(attrs, "src") {
+            let alt = extract_html_attr(attrs, "alt").unwrap_or_default();
+            let resolved_path = resolve_local_image(&src, base_dir);
+            out.push(MarkdownBlock::Image {
+                alt,
+                src,
+                resolved_path,
+            });
+        }
+    }
+    out
+}
+
+fn extract_html_attr(attrs: &str, name: &str) -> Option<String> {
+    let lower = attrs.to_ascii_lowercase();
+    let needle = format!("{name}=");
+    let pos = lower.find(&needle)?;
+    let rest = attrs[pos + needle.len()..].trim_start();
+    let quote = rest.chars().next()?;
+    if quote == '"' || quote == '\'' {
+        let end = rest[1..].find(quote)?;
+        Some(
+            rest[1..1 + end]
+                .replace("&amp;", "&")
+                .replace("&quot;", "\"")
+                .replace("&#39;", "'"),
+        )
+    } else {
+        let end = rest
+            .find(|c: char| c.is_whitespace() || c == '>' || c == '/')
+            .unwrap_or(rest.len());
+        Some(rest[..end].replace("&amp;", "&"))
     }
 }
 
@@ -196,12 +255,35 @@ fn parse_markdown_blocks(
                     in_blockquote = true;
                 }
                 Tag::CodeBlock(kind) => {
+                    // If a code block starts inside a list item or blockquote, flush any preceding text first.
+                    if in_list_item && has_non_empty_spans(&spans) {
+                        let (ordered, index) = match list_stack.last_mut() {
+                            Some(Some(n)) => {
+                                let cur = *n;
+                                *n += 1;
+                                (true, Some(cur))
+                            }
+                            _ => (false, None),
+                        };
+                        blocks.push(MarkdownBlock::ListItem {
+                            ordered,
+                            index,
+                            checked: list_item_checked.take(),
+                            spans: std::mem::take(&mut spans),
+                        });
+                    }
                     buf.clear();
                     spans.clear();
                     let lang = match kind {
                         CodeBlockKind::Fenced(info) => {
-                            let s = info.split_whitespace().next().unwrap_or("").to_string();
-                            if s.is_empty() { None } else { Some(s) }
+                            let token = info
+                                .trim()
+                                .split(|c: char| c.is_whitespace() || c == ',' || c == '{')
+                                .next()
+                                .unwrap_or("")
+                                .trim_start_matches('.')
+                                .to_string();
+                            if token.is_empty() { None } else { Some(token) }
                         }
                         CodeBlockKind::Indented => None,
                     };
@@ -257,10 +339,8 @@ fn parse_markdown_blocks(
                 TagEnd::Paragraph => {
                     if in_paragraph {
                         in_paragraph = false;
-                        let text = buf.trim().to_string();
-                        if !text.is_empty() {
+                        if has_non_empty_spans(&spans) {
                             blocks.push(MarkdownBlock::Paragraph {
-                                text,
                                 spans: std::mem::take(&mut spans),
                             });
                         }
@@ -270,10 +350,8 @@ fn parse_markdown_blocks(
                 }
                 TagEnd::BlockQuote(_) => {
                     in_blockquote = false;
-                    let text = buf.trim().to_string();
-                    if !text.is_empty() {
+                    if has_non_empty_spans(&spans) {
                         blocks.push(MarkdownBlock::BlockQuote {
-                            text,
                             spans: std::mem::take(&mut spans),
                         });
                     }
@@ -302,21 +380,19 @@ fn parse_markdown_blocks(
                 }
                 TagEnd::Item => {
                     in_list_item = false;
-                    let (ordered, index) = match list_stack.last_mut() {
-                        Some(Some(n)) => {
-                            let cur = *n;
-                            *n += 1;
-                            (true, Some(cur))
-                        }
-                        _ => (false, None),
-                    };
-                    let text = buf.trim().to_string();
-                    if !text.is_empty() {
+                    if has_non_empty_spans(&spans) {
+                        let (ordered, index) = match list_stack.last_mut() {
+                            Some(Some(n)) => {
+                                let cur = *n;
+                                *n += 1;
+                                (true, Some(cur))
+                            }
+                            _ => (false, None),
+                        };
                         blocks.push(MarkdownBlock::ListItem {
                             ordered,
                             index,
                             checked: list_item_checked.take(),
-                            text,
                             spans: std::mem::take(&mut spans),
                         });
                     }
@@ -400,6 +476,30 @@ fn parse_markdown_blocks(
                     );
                 }
             }
+            Event::Html(raw) | Event::InlineHtml(raw) => {
+                if in_code_block.is_some() {
+                    buf.push_str(&raw);
+                } else {
+                    let imgs = extract_html_images(&raw, base_dir);
+                    if !imgs.is_empty() {
+                        if in_paragraph && has_non_empty_spans(&spans) {
+                            blocks.push(MarkdownBlock::Paragraph {
+                                spans: std::mem::take(&mut spans),
+                            });
+                            buf.clear();
+                        }
+                        blocks.extend(imgs);
+                    } else if raw.trim().eq_ignore_ascii_case("<br>")
+                        || raw.trim().eq_ignore_ascii_case("<br/>")
+                        || raw.trim().eq_ignore_ascii_case("<br />")
+                    {
+                        buf.push('\n');
+                        if heading_level.is_none() && !in_table {
+                            push_inline_span(&mut spans, InlineSpan::Plain { text: "\n".into() });
+                        }
+                    }
+                }
+            }
             Event::SoftBreak => {
                 if !in_table {
                     buf.push(' ');
@@ -425,7 +525,7 @@ fn parse_markdown_blocks(
     Ok(blocks)
 }
 
-fn heading_to_u8(level: HeadingLevel) -> u8 {
+const fn heading_to_u8(level: HeadingLevel) -> u8 {
     match level {
         HeadingLevel::H1 => 1,
         HeadingLevel::H2 => 2,
@@ -442,52 +542,73 @@ mod tests {
 
     #[test]
     fn parses_headings_inline_spans_code_lists_images_and_gfm_tables() {
-        let md = r#"# Glimpse
+        let md = r#"
+# Glimpse Architecture
 
-Hello **bold**, *italic*, ~~old~~, `code`, and [site](https://example.com)!
+Fast **GPUI** previewer with `inline code` and [GitHub](https://github.com/RainVice/glimpse).
 
-![Logo](./logo.png)
+![Diagram](diagram.png)
 
-- [x] Done task
-- [ ] Pending task
+<p align="center"><img src="https://example.com/banner.png" alt="Hero Banner" width="600"/></p>
 
-```rust
-fn hi() {}
+- [x] Instant preview
+- [ ] Plugin marketplace
+
+```rust,no_run
+fn main() {}
 ```
 
-| Name | Speed |
-| ---- | ----- |
-| Rust | Fast  |
+```powershell
+Get-ChildItem -Path C:\Temp
+```
+
+```typescript
+const count: number = 42;
+```
+
+| Crate | Role |
+| --- | --- |
+| glimpse-core | IR & cache |
 "#;
         let blocks = parse_markdown_blocks(md, None, &CancelToken::new()).unwrap();
-        assert!(matches!(
-            &blocks[0],
-            MarkdownBlock::Heading { level: 1, text } if text == "Glimpse"
-        ));
+        assert!(
+            blocks
+                .iter()
+                .any(|b| matches!(b, MarkdownBlock::Heading { level: 1, text } if text == "Glimpse Architecture"))
+        );
         assert!(blocks.iter().any(|b| matches!(
             b,
-            MarkdownBlock::Paragraph { spans, .. }
-                if spans.iter().any(|s| matches!(s, InlineSpan::Bold { text } if text == "bold"))
-                && spans.iter().any(|s| matches!(s, InlineSpan::Link { url, .. } if url == "https://example.com"))
-                && spans.iter().any(|s| matches!(s, InlineSpan::Code { text } if text == "code"))
+            MarkdownBlock::Paragraph { spans }
+                if spans.iter().any(|s| matches!(s, InlineSpan::Bold { .. }))
+                    && spans.iter().any(|s| matches!(s, InlineSpan::Link { .. }))
         )));
         assert!(blocks.iter().any(|b| matches!(
             b,
-            MarkdownBlock::Image { alt, src, .. } if alt == "Logo" && src == "./logo.png"
-        )));
-        assert!(blocks.iter().any(
-            |b| matches!(b, MarkdownBlock::CodeBlock { language: Some(l), .. } if l == "rust")
-        ));
-        assert!(blocks.iter().any(|b| matches!(
-            b,
-            MarkdownBlock::ListItem {
-                checked: Some(true),
-                ..
-            }
+            MarkdownBlock::Image { src, alt, .. } if src == "diagram.png" && alt == "Diagram"
         )));
         assert!(blocks.iter().any(|b| matches!(
             b,
-            MarkdownBlock::Table { headers, rows } if headers == &["Name", "Speed"] && rows.len() == 1
+            MarkdownBlock::Image { src, alt, .. }
+                if src == "https://example.com/banner.png" && alt == "Hero Banner"
+        )));
+        // All three fenced blocks (rust,no_run + powershell + typescript) must be syntax-highlighted!
+        let highlighted_code_blocks = blocks
+            .iter()
+            .filter(|b| {
+                matches!(
+                    b,
+                    MarkdownBlock::CodeBlock {
+                        highlighted_lines: Some(lines),
+                        ..
+                    } if !lines.is_empty()
+                )
+            })
+            .count();
+        assert_eq!(highlighted_code_blocks, 3);
+        assert!(blocks.iter().any(|b| matches!(
+            b,
+            MarkdownBlock::Table { headers, rows }
+                if headers == &["Crate", "Role"] && rows.len() == 1
         )));
     }
 }

@@ -18,9 +18,9 @@ members = [
     "plugins/glimpse-plugin-html",
     "plugins/glimpse-plugin-font",
     "plugins/glimpse-plugin-pdf",
-    "plugins/glimpse-plugin-table",
     "plugins/glimpse-plugin-audio",
-    "plugins/glimpse-plugin-design",
+    "extensions/glimpse-plugin-table",
+    "extensions/glimpse-plugin-design",
 ]
 
 [workspace.package]
@@ -66,6 +66,7 @@ wasmi = "0.40"
 hayro = { version = "0.9", features = ["embed-fonts"] }
 ttf-parser = "0.25"
 raw-window-handle = "0.6"
+wry = { version = "0.55", default-features = false }
 windows = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",

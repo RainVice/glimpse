@@ -279,7 +279,6 @@ fn decode_url_shortcut(probe: &FileProbe) -> Result<PreviewDocument> {
             text: probe.file_name.clone(),
         },
         MarkdownBlock::Paragraph {
-            text: url.clone(),
             spans: if url.is_empty() {
                 Vec::new()
             } else {
@@ -304,6 +303,7 @@ fn decode_url_shortcut(probe: &FileProbe) -> Result<PreviewDocument> {
             } else {
                 Some(url.clone())
             },
+            source_path: None,
             truncated: false,
         },
         properties: vec![
@@ -410,14 +410,11 @@ fn build_html_doc(
             raw_html: html.to_string(),
             source_highlighted_lines,
             link_url: None,
+            source_path: Some(probe.path.to_string_lossy().into_owned()),
             truncated,
         },
         properties,
-        actions: vec![PreviewAction {
-            id: "copy_text".to_string(),
-            label: "Copy HTML".to_string(),
-            shortcut_hint: Some("Ctrl+C".to_string()),
-        }],
+        actions: vec![PreviewAction::new("copy_text", "Copy HTML").with_shortcut("Ctrl+C")],
     })
 }
 
@@ -462,7 +459,6 @@ fn parse_html_to_blocks(
             let trimmed = collapse_ws(buf);
             if !trimmed.is_empty() && blocks.len() < MAX_BLOCKS {
                 blocks.push(MarkdownBlock::Paragraph {
-                    text: trimmed,
                     spans: std::mem::take(sp),
                 });
             }
@@ -602,7 +598,6 @@ fn parse_html_to_blocks(
                         let t = collapse_ws(&text_buf);
                         if !t.is_empty() {
                             blocks.push(MarkdownBlock::BlockQuote {
-                                text: t,
                                 spans: std::mem::take(&mut spans),
                             });
                         }
@@ -622,7 +617,6 @@ fn parse_html_to_blocks(
                                 ordered: false,
                                 index: None,
                                 checked: None,
-                                text: t,
                                 spans: std::mem::take(&mut spans),
                             });
                         }

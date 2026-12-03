@@ -90,11 +90,26 @@ impl DocumentBuilder {
         label: impl Into<String>,
         shortcut_hint: Option<String>,
     ) -> Self {
-        self.doc.actions.push(PreviewAction {
-            id: id.into(),
-            label: label.into(),
-            shortcut_hint,
-        });
+        let mut act = PreviewAction::new(id, label);
+        if let Some(hint) = shortcut_hint {
+            act = act.with_shortcut(hint);
+        }
+        self.doc.actions.push(act);
+        self
+    }
+
+    pub fn context_menu_action(
+        mut self,
+        id: impl Into<String>,
+        label: impl Into<String>,
+        shortcut_hint: Option<String>,
+    ) -> Self {
+        let mut act = PreviewAction::new(id, label)
+            .with_placement(glimpse_core::ActionPlacement::ContextMenu);
+        if let Some(hint) = shortcut_hint {
+            act = act.with_shortcut(hint);
+        }
+        self.doc.actions.push(act);
         self
     }
 

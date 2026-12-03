@@ -2,10 +2,12 @@ use std::{path::PathBuf, process::Command};
 
 use anyhow::{Context, Result, bail};
 use clap::Parser;
-use glimpse_core::{AppConfig, CancelToken, FileProbe, RequestId, format_bytes};
-use glimpse_decoders::default_registry;
+use glimpse_core::{CancelToken, FileProbe, RequestId, format_bytes};
+use glimpse_decoders::core_registry;
 use glimpse_ipc::{DaemonCommand, daemon_endpoint, send_message, viewer_endpoint};
-use glimpse_plugin::{PluginHost, PluginRegistry, default_plugins_dir, install_package};
+use glimpse_plugin::{
+    PluginHost, PluginRegistry, bundled_plugins_dirs, default_plugins_dir, install_package,
+};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -22,7 +24,7 @@ struct Cli {
     #[arg(long)]
     json: bool,
 
-    /// List installed plugins from the user plugins directory (manifest-only, zero execution).
+    /// List installed plugins from bundled and user plugin directories (manifest-only, zero execution).
     #[arg(long)]
     list_plugins: bool,
 
@@ -64,9 +66,17 @@ fn resolve_viewer_binary() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(viewer_name))
 }
 
+fn load_plugins() -> PluginRegistry {
+    let mut registry = PluginRegistry::new();
+    for dir in bundled_plugins_dirs() {
+        let _ = registry.scan_dir(&dir);
+    }
+    let _ = registry.scan_dir(default_plugins_dir());
+    registry
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
-    let config = AppConfig::default();
 
     if let Some(pkg_path) = &cli.install_plugin {
         let plugins_dir = default_plugins_dir();
@@ -83,16 +93,15 @@ fn main() -> Result<()> {
 
     if cli.list_plugins {
         let plugins_dir = default_plugins_dir();
-        let mut registry = PluginRegistry::new();
-        let _ = registry.scan_dir(&plugins_dir);
+        let registry = load_plugins();
         if cli.json {
-            let manifests: Vec<_> = registry.all().iter().map(|p| &p.manifest).collect();
+            let manifests: Vec<_> = registry.list().iter().map(|p| &p.manifest).collect();
             println!("{}", serde_json::to_string_pretty(&manifests)?);
-        } else if registry.all().is_empty() {
+        } else if registry.list().is_empty() {
             println!("No plugins installed in {}", plugins_dir.display());
         } else {
-            println!("Plugins directory: {}", plugins_dir.display());
-            for plugin in registry.all() {
+            println!("User plugins directory: {}", plugins_dir.display());
+            for plugin in registry.list() {
                 let m = &plugin.manifest;
                 println!(
                     "  {} v{} [{:?}/{:?}] prio={} exts=[{}]",
@@ -124,21 +133,20 @@ fn main() -> Result<()> {
     }
 
     if cli.probe {
-        let registry = default_registry(&config);
-        let mut plugins = PluginRegistry::new();
-        let _ = plugins.scan_dir(default_plugins_dir());
+        let registry = core_registry();
+        let plugins = load_plugins();
         let host = PluginHost::new();
 
         for path in &cli.paths {
             let probe = FileProbe::from_path(path)?;
             let cancel = CancelToken::new();
-            let builtin_prio = registry
+            let core_prio = registry
                 .match_decoder(&probe)
                 .map(|d| d.priority())
                 .unwrap_or(i32::MIN);
 
             let mut doc = if let Some(plugin_doc) =
-                plugins.try_render_format(&host, &probe, builtin_prio + 1, &cancel)
+                plugins.try_render_format(&host, &probe, core_prio.saturating_add(1), &cancel)
             {
                 plugin_doc
             } else {
@@ -160,6 +168,7 @@ fn main() -> Result<()> {
                         .unwrap_or("unknown (text/plain or custom)")
                 );
                 println!("Decoder: {}", doc.decoder_id);
+                println!("Title:   {}", doc.title);
                 if let Some(sub) = &doc.subtitle {
                     println!("Summary: {sub}");
                 }
@@ -176,23 +185,17 @@ fn main() -> Result<()> {
         only_if_visible: false,
     };
 
-    // Fast path 1: hot-switch an already-warm `glimpse-viewer --serve`.
     if send_message(&viewer_endpoint(), &cmd).is_ok() {
         return Ok(());
     }
-
-    // Fast path 2: forward through resident `glimpse-daemon`.
     if send_message(&daemon_endpoint(), &cmd).is_ok() {
         return Ok(());
     }
 
-    // Cold path: launch sibling `glimpse-viewer --serve <paths...>` directly.
-    let viewer_bin = resolve_viewer_binary();
-    Command::new(&viewer_bin)
-        .arg("--serve")
+    let viewer = resolve_viewer_binary();
+    Command::new(&viewer)
         .args(&abs_paths)
         .spawn()
-        .with_context(|| format!("failed to launch viewer binary: {}", viewer_bin.display()))?;
-
+        .with_context(|| format!("failed to launch viewer binary: {}", viewer.display()))?;
     Ok(())
 }

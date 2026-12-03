@@ -83,3 +83,131 @@ pub fn render_file_icon(name: &str, is_dir: bool, is_expanded: bool, cx: &App) -
         .text_color(color)
         .flex_shrink_0()
 }
+
+/// Sniffs GPUI [`ImageFormat`] and natural pixel dimensions `(width, height)` from raw image bytes
+/// in pure Rust without pulling the heavy `image` crate into the `glimpse-viewer` microkernel.
+pub fn sniff_image_format_and_dims(bytes: &[u8]) -> Option<(ImageFormat, u32, u32)> {
+    // PNG
+    if bytes.len() >= 24 && bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+        let w = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+        let h = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+        return Some((ImageFormat::Png, w.max(1), h.max(1)));
+    }
+    // GIF
+    if bytes.len() >= 10 && (bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a")) {
+        let w = u32::from(u16::from_le_bytes([bytes[6], bytes[7]]));
+        let h = u32::from(u16::from_le_bytes([bytes[8], bytes[9]]));
+        return Some((ImageFormat::Gif, w.max(1), h.max(1)));
+    }
+    // WebP (RIFF....WEBP)
+    if bytes.len() >= 30 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        let chunk = &bytes[12..16];
+        if chunk == b"VP8X" {
+            let w = 1
+                + (u32::from(bytes[24])
+                    | (u32::from(bytes[25]) << 8)
+                    | (u32::from(bytes[26]) << 16));
+            let h = 1
+                + (u32::from(bytes[27])
+                    | (u32::from(bytes[28]) << 8)
+                    | (u32::from(bytes[29]) << 16));
+            return Some((ImageFormat::Webp, w, h));
+        }
+        if chunk == b"VP8 " && bytes.len() >= 30 {
+            let w = u32::from(u16::from_le_bytes([bytes[26], bytes[27]]) & 0x3FFF);
+            let h = u32::from(u16::from_le_bytes([bytes[28], bytes[29]]) & 0x3FFF);
+            return Some((ImageFormat::Webp, w.max(1), h.max(1)));
+        }
+        if chunk == b"VP8L" && bytes.len() >= 25 {
+            let bits = u32::from_le_bytes([bytes[21], bytes[22], bytes[23], bytes[24]]);
+            let w = (bits & 0x3FFF) + 1;
+            let h = ((bits >> 14) & 0x3FFF) + 1;
+            return Some((ImageFormat::Webp, w, h));
+        }
+        return Some((ImageFormat::Webp, 640, 360));
+    }
+    // JPEG SOF0..SOF2
+    if bytes.len() >= 4 && bytes[0] == 0xFF && bytes[1] == 0xD8 {
+        let mut i = 2usize;
+        while i + 4 <= bytes.len() {
+            if bytes[i] != 0xFF {
+                break;
+            }
+            while i < bytes.len() && bytes[i] == 0xFF {
+                i += 1;
+            }
+            if i >= bytes.len() {
+                break;
+            }
+            let marker = bytes[i];
+            i += 1;
+            if marker == 0xD9 || marker == 0xDA {
+                break;
+            }
+            if i + 2 > bytes.len() {
+                break;
+            }
+            let seg_len = u16::from_be_bytes([bytes[i], bytes[i + 1]]) as usize;
+            if seg_len < 2 || i + seg_len > bytes.len() {
+                break;
+            }
+            if matches!(marker, 0xC0..=0xC3) && seg_len >= 7 {
+                let h = u32::from(u16::from_be_bytes([bytes[i + 3], bytes[i + 4]]));
+                let w = u32::from(u16::from_be_bytes([bytes[i + 5], bytes[i + 6]]));
+                return Some((ImageFormat::Jpeg, w.max(1), h.max(1)));
+            }
+            i += seg_len;
+        }
+        return Some((ImageFormat::Jpeg, 640, 400));
+    }
+    // BMP
+    if bytes.len() >= 26 && bytes.starts_with(b"BM") {
+        let w = i32::from_le_bytes([bytes[18], bytes[19], bytes[20], bytes[21]]).unsigned_abs();
+        let h = i32::from_le_bytes([bytes[22], bytes[23], bytes[24], bytes[25]]).unsigned_abs();
+        return Some((ImageFormat::Bmp, w.max(1), h.max(1)));
+    }
+    // SVG
+    let head = std::str::from_utf8(&bytes[..bytes.len().min(2048)]).unwrap_or("");
+    let trimmed = head.trim_start();
+    if trimmed.contains("<svg") {
+        let (w, h) = parse_svg_dims_fast(trimmed).unwrap_or((320, 80));
+        return Some((ImageFormat::Svg, w, h));
+    }
+    None
+}
+
+fn parse_svg_dims_fast(head: &str) -> Option<(u32, u32)> {
+    if let Some(pos) = head.find("viewBox=") {
+        let rest = &head[pos + 8..];
+        let q = rest.chars().next()?;
+        if (q == '"' || q == '\'')
+            && let Some(end) = rest[1..].find(q)
+        {
+            let nums: Vec<f32> = rest[1..1 + end]
+                .split(|c: char| c.is_ascii_whitespace() || c == ',')
+                .filter(|s| !s.is_empty())
+                .filter_map(|s| s.parse::<f32>().ok())
+                .collect();
+            if nums.len() == 4 && nums[2] > 0.0 && nums[3] > 0.0 {
+                return Some((nums[2].round() as u32, nums[3].round() as u32));
+            }
+        }
+    }
+    let parse_attr = |name: &str| -> Option<u32> {
+        let needle = format!("{name}=");
+        let pos = head.find(&needle)?;
+        let rest = head[pos + needle.len()..].trim_start();
+        let q = rest.chars().next()?;
+        if q == '"' || q == '\'' {
+            let end = rest[1..].find(q)?;
+            let val = rest[1..1 + end].trim().trim_end_matches("px");
+            val.parse::<f32>().ok().map(|v| v.round().max(1.0) as u32)
+        } else {
+            None
+        }
+    };
+    if let (Some(w), Some(h)) = (parse_attr("width"), parse_attr("height")) {
+        return Some((w, h));
+    }
+    None
+}

@@ -1,134 +1,425 @@
+use std::ops::Range;
+
 use glimpse_core::{Strings, StyledSpan, format_bytes};
 use gpui_kit::{
-    component::{ActiveTheme, scroll::ScrollableElement},
+    base::{Scrollbar, TextSelectionHandle},
+    component::ActiveTheme,
     *,
 };
 
 use super::contains_ci;
+use crate::selectable_text::SelectableText;
 
-const MAX_RENDERED_LINES: usize = 400;
+pub const MAX_RENDERED_LINES: usize = 600;
+const MINIMAP_MAX_BARS: usize = 160;
+const MINIMAP_WIDTH_PX: f32 = 72.0;
 
+/// Computes visual column width of a line (tabs = 4, wide CJK/emoji chars = 2).
+fn visual_line_cols(text: &str) -> usize {
+    let mut cols = 0usize;
+    for ch in text.chars() {
+        cols += match ch {
+            '\t' => 4,
+            c if c as u32 > 0x2E7F => 2,
+            _ => 1,
+        };
+    }
+    cols
+}
+
+fn leading_whitespace_cols(text: &str) -> usize {
+    let mut cols = 0usize;
+    for ch in text.chars() {
+        match ch {
+            ' ' => cols += 1,
+            '\t' => cols += 4,
+            _ => break,
+        }
+    }
+    cols
+}
+
+/// Renders a bug-free, selectable, syntax-highlighted text/code view with:
+/// - Explicit `ScrollHandle` + native `Scrollbar` (no `.overflow_scrollbar()` layout conflicts)
+/// - Toggleable Word Wrap (vertical-only scroll when wrapped; exact longest-line 2D scroll when unwrapped)
+/// - Optional VS Code-style syntax-colored Code Minimap with click & drag viewport scrubbing
 #[allow(clippy::too_many_arguments)]
-pub fn render_text_view(
+pub fn render_text_view<FMinimapJump, FMinimapBounds>(
     content: &str,
     encoding: &str,
     highlighted_lines: Option<&[Vec<StyledSpan>]>,
     truncated: bool,
     total_bytes: u64,
     search_query: &str,
+    word_wrap: bool,
+    show_minimap: bool,
+    scroll_handle: &ScrollHandle,
+    selection_handles: &[TextSelectionHandle],
+    minimap_bounds: Option<Bounds<Pixels>>,
     strings: &Strings,
+    on_minimap_bounds: FMinimapBounds,
+    on_minimap_jump: FMinimapJump,
     cx: &App,
-) -> AnyElement {
+) -> AnyElement
+where
+    FMinimapBounds: Fn(Bounds<Pixels>) + Clone + 'static,
+    FMinimapJump: Fn(f32, &mut Window, &mut App) + Clone + 'static,
+{
     let mono_font = cx.theme().mono_font_family.clone();
     let gutter_fg = cx.theme().muted_foreground.opacity(0.55);
     let gutter_border = cx.theme().border.opacity(0.28);
     let note_muted = cx.theme().muted_foreground;
     let highlight_bg = cx.theme().accent.opacity(0.24);
-    let surface_bg = cx.theme().background.opacity(0.78);
+    let fg_default = cx.theme().foreground;
+    let border = cx.theme().border.opacity(0.35);
+
+    // Prepare flat line tuples: (plain_text, highlights, minimap_segments)
+    struct PreparedLine {
+        plain: String,
+        highlights: Vec<(Range<usize>, HighlightStyle)>,
+        indent_cols: usize,
+        minimap_segs: Vec<(usize, u32)>,
+        cols: usize,
+    }
+
+    let mut prepared: Vec<PreparedLine> = Vec::new();
+    let mut max_cols = 40usize;
+    let mut match_count = 0usize;
+
+    if let Some(hl_lines) = highlighted_lines {
+        for spans in hl_lines.iter().take(MAX_RENDERED_LINES) {
+            let mut plain = String::new();
+            let mut highlights = Vec::new();
+            let mut minimap_segs = Vec::new();
+            for span in spans {
+                let start = plain.len();
+                plain.push_str(&span.text);
+                let end = plain.len();
+                if start < end {
+                    highlights.push((
+                        start..end,
+                        HighlightStyle {
+                            color: Some(Hsla::from(rgb(span.rgb))),
+                            ..Default::default()
+                        },
+                    ));
+                    let trimmed = span.text.trim();
+                    if !trimmed.is_empty() && minimap_segs.len() < 4 {
+                        minimap_segs.push((trimmed.chars().count(), span.rgb));
+                    }
+                }
+            }
+            if contains_ci(&plain, search_query) {
+                match_count += 1;
+            }
+            let cols = visual_line_cols(&plain);
+            if cols > max_cols {
+                max_cols = cols;
+            }
+            let indent_cols = leading_whitespace_cols(&plain);
+            prepared.push(PreparedLine {
+                plain,
+                highlights,
+                indent_cols,
+                minimap_segs,
+                cols,
+            });
+        }
+    } else {
+        for line in content.lines().take(MAX_RENDERED_LINES) {
+            if contains_ci(line, search_query) {
+                match_count += 1;
+            }
+            let cols = visual_line_cols(line);
+            if cols > max_cols {
+                max_cols = cols;
+            }
+            let indent_cols = leading_whitespace_cols(line);
+            let trimmed_len = line.trim().chars().count();
+            let minimap_segs = if trimmed_len > 0 {
+                vec![(trimmed_len, 0x6B7280)]
+            } else {
+                Vec::new()
+            };
+            prepared.push(PreparedLine {
+                plain: line.to_string(),
+                highlights: Vec::new(),
+                indent_cols,
+                minimap_segs,
+                cols,
+            });
+        }
+    }
+
+    let total_lines = prepared.len();
+    let exact_content_width = (max_cols as f32 * 8.2 + 88.0).max(320.0);
 
     let mut rows = div()
         .flex()
         .flex_col()
-        .w_full()
         .py_2()
         .font_family(mono_font)
         .text_sm()
+        .text_color(fg_default)
         .gap_0();
 
-    let mut match_count = 0usize;
+    rows = if word_wrap {
+        rows.w_full()
+    } else {
+        rows.w(px(exact_content_width)).min_w_full()
+    };
 
-    if let Some(hl_lines) = highlighted_lines {
-        for (idx, spans) in hl_lines.iter().take(MAX_RENDERED_LINES).enumerate() {
-            let line_plain: String = spans.iter().map(|s| s.text.as_str()).collect();
-            let is_match = contains_ci(&line_plain, search_query);
-            if is_match {
-                match_count += 1;
-            }
+    for (idx, line) in prepared.iter().enumerate() {
+        let is_match = contains_ci(&line.plain, search_query);
+        let mut line_el = div()
+            .flex()
+            .flex_row()
+            .w_full()
+            .flex_shrink_0()
+            .px_3()
+            .py(px(1.5))
+            .gap_3();
+        if is_match {
+            line_el = line_el.bg(highlight_bg);
+        }
 
-            let mut line_el = div().flex().flex_row().w_full().px_3().py(px(1.5)).gap_3();
-            if is_match {
-                line_el = line_el.bg(highlight_bg);
-            }
+        let gutter = div()
+            .w(px(42.0))
+            .pr_2()
+            .flex_shrink_0()
+            .border_r_1()
+            .border_color(gutter_border)
+            .text_right()
+            .text_xs()
+            .text_color(gutter_fg)
+            .child(format!("{}", idx + 1));
 
-            line_el = line_el.child(
-                div()
-                    .w(px(40.0))
-                    .pr_2()
-                    .flex_shrink_0()
-                    .border_r_1()
-                    .border_color(gutter_border)
-                    .text_right()
-                    .text_xs()
-                    .text_color(gutter_fg)
-                    .child(format!("{}", idx + 1)),
-            );
+        let display_text = if line.plain.is_empty() {
+            " ".to_string()
+        } else {
+            line.plain.clone()
+        };
 
-            let mut code_row = div().flex().flex_row().flex_1().whitespace_nowrap();
-            if spans.is_empty() {
-                code_row = code_row.child(" ");
+        let text_el: AnyElement = if let Some(handle) = selection_handles.get(idx) {
+            SelectableText::new(
+                handle.clone(),
+                display_text,
+                line.highlights.clone(),
+                idx as u64,
+            )
+            .into_any_element()
+        } else if line.highlights.is_empty() {
+            div().child(display_text).into_any_element()
+        } else {
+            StyledText::new(display_text)
+                .with_highlights(line.highlights.clone())
+                .into_any_element()
+        };
+
+        let mut code_cell = div().flex_1().min_w(px(0.0));
+        if !word_wrap {
+            code_cell = code_cell.whitespace_nowrap();
+        }
+        code_cell = code_cell.child(text_el);
+
+        rows = rows.child(line_el.child(gutter).child(code_cell));
+    }
+
+    // Native GPUI scrollable viewport — guarantees reliable vertical wheel scroll & accurate 2D scrollbars!
+    let mut viewport = div()
+        .id("text-preview-viewport")
+        .flex()
+        .flex_col()
+        .flex_1()
+        .w_full()
+        .min_w(px(0.0))
+        .min_h(px(0.0))
+        .h_full()
+        .track_scroll(scroll_handle);
+
+    viewport = if word_wrap {
+        viewport.overflow_y_scroll()
+    } else {
+        viewport.overflow_scroll()
+    };
+
+    let mut scroll_layer = div()
+        .relative()
+        .flex()
+        .flex_1()
+        .min_w(px(0.0))
+        .min_h(px(0.0))
+        .h_full()
+        .overflow_hidden()
+        .child(viewport.child(rows))
+        .child(Scrollbar::vertical(scroll_handle));
+
+    if !word_wrap {
+        scroll_layer = scroll_layer.child(Scrollbar::horizontal(scroll_handle));
+    }
+
+    // Optional VS Code-style Code Minimap rail
+    let mut workspace_row = div()
+        .flex()
+        .flex_row()
+        .flex_1()
+        .w_full()
+        .min_w(px(0.0))
+        .min_h(px(0.0))
+        .overflow_hidden()
+        .child(scroll_layer);
+
+    if show_minimap && total_lines > 0 {
+        let step = total_lines.div_ceil(MINIMAP_MAX_BARS).max(1);
+        let mut bars = div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .px(px(6.0))
+            .py(px(6.0))
+            .gap(px(1.5));
+
+        for line in prepared.iter().step_by(step) {
+            let indent = (line.indent_cols as f32 * 0.7).min(22.0);
+            let mut row_bar = div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .h(px(2.5))
+                .w_full()
+                .flex_shrink_0()
+                .gap(px(1.5))
+                .pl(px(indent));
+
+            if line.minimap_segs.is_empty() {
+                let w = ((line.cols as f32) * 0.5).clamp(0.0, 48.0);
+                if w > 0.5 {
+                    row_bar = row_bar.child(
+                        div()
+                            .h(px(2.0))
+                            .w(px(w))
+                            .rounded(px(1.0))
+                            .bg(cx.theme().muted_foreground.opacity(0.28)),
+                    );
+                }
             } else {
-                for span in spans {
-                    code_row =
-                        code_row.child(div().text_color(rgb(span.rgb)).child(span.text.clone()));
+                let mut used = indent;
+                let max_bar = MINIMAP_WIDTH_PX - 14.0;
+                for &(chars, color_rgb) in &line.minimap_segs {
+                    let remaining = (max_bar - used).max(0.0);
+                    if remaining < 2.0 {
+                        break;
+                    }
+                    let seg_w = (chars as f32 * 0.65).clamp(3.0, remaining);
+                    used += seg_w + 1.5;
+                    row_bar = row_bar.child(
+                        div()
+                            .h(px(2.0))
+                            .w(px(seg_w))
+                            .flex_shrink_0()
+                            .rounded(px(1.0))
+                            .bg(Hsla::from(rgb(color_rgb)).opacity(0.68)),
+                    );
                 }
             }
-            rows = rows.child(line_el.child(code_row));
+            bars = bars.child(row_bar);
         }
-    } else {
-        for (idx, line) in content.lines().take(MAX_RENDERED_LINES).enumerate() {
-            let is_match = contains_ci(line, search_query);
-            if is_match {
-                match_count += 1;
-            }
-            let mut line_el = div().flex().flex_row().w_full().px_3().py(px(1.5)).gap_3();
-            if is_match {
-                line_el = line_el.bg(highlight_bg);
-            }
-            line_el = line_el
-                .child(
-                    div()
-                        .w(px(40.0))
-                        .pr_2()
-                        .flex_shrink_0()
-                        .border_r_1()
-                        .border_color(gutter_border)
-                        .text_right()
-                        .text_xs()
-                        .text_color(gutter_fg)
-                        .child(format!("{}", idx + 1)),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .whitespace_nowrap()
-                        .child(if line.is_empty() {
-                            " ".to_string()
-                        } else {
-                            line.to_string()
-                        }),
-                );
-            rows = rows.child(line_el);
-        }
+
+        // Compute viewport highlight indicator rect inside the minimap rail
+        let vp_h: f32 = scroll_handle.bounds().size.height.into();
+        let max_off: f32 = scroll_handle.max_offset().y.into();
+        let cur_off: f32 = (-scroll_handle.offset().y).into();
+        let rail_h: f32 = minimap_bounds
+            .map(|b| {
+                let h: f32 = b.size.height.into();
+                h
+            })
+            .unwrap_or(vp_h)
+            .max(120.0);
+        let content_h = (vp_h + max_off).max(1.0);
+        let thumb_ratio = (vp_h / content_h).clamp(0.08, 1.0);
+        let thumb_h = (rail_h * thumb_ratio).clamp(24.0, rail_h);
+        let scroll_ratio = if max_off > 1.0 {
+            (cur_off / max_off).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let thumb_top = scroll_ratio * (rail_h - thumb_h).max(0.0);
+
+        let jump_down = on_minimap_jump.clone();
+        let jump_move = on_minimap_jump;
+        let bounds_for_down = minimap_bounds;
+        let bounds_for_move = minimap_bounds;
+
+        let measure_canvas = canvas(
+            move |bounds, _window, _cx| {
+                on_minimap_bounds(bounds);
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .inset_0();
+
+        let minimap_rail = div()
+            .id("code-minimap-rail")
+            .relative()
+            .w(px(MINIMAP_WIDTH_PX))
+            .h_full()
+            .flex_shrink_0()
+            .border_l_1()
+            .border_color(border)
+            .bg(cx.theme().secondary.opacity(0.32))
+            .overflow_hidden()
+            .cursor_pointer()
+            .child(measure_canvas)
+            .child(bars)
+            .child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .top(px(thumb_top))
+                    .h(px(thumb_h))
+                    .bg(cx.theme().primary.opacity(0.16))
+                    .border_t_1()
+                    .border_b_1()
+                    .border_color(cx.theme().primary.opacity(0.38)),
+            )
+            .on_mouse_down(MouseButton::Left, move |ev: &MouseDownEvent, window, cx| {
+                if let Some(b) = bounds_for_down {
+                    let top: f32 = b.origin.y.into();
+                    let h: f32 = b.size.height.into();
+                    let py: f32 = ev.position.y.into();
+                    if h > 1.0 {
+                        jump_down(((py - top) / h).clamp(0.0, 1.0), window, cx);
+                    }
+                }
+            })
+            .on_mouse_move(move |ev: &MouseMoveEvent, window, cx| {
+                if ev.pressed_button == Some(MouseButton::Left)
+                    && let Some(b) = bounds_for_move
+                {
+                    let top: f32 = b.origin.y.into();
+                    let h: f32 = b.size.height.into();
+                    let py: f32 = ev.position.y.into();
+                    if h > 1.0 {
+                        jump_move(((py - top) / h).clamp(0.0, 1.0), window, cx);
+                    }
+                }
+            });
+
+        workspace_row = workspace_row.child(minimap_rail);
     }
 
     let mut container = div()
         .flex()
         .flex_col()
         .flex_1()
+        .w_full()
         .min_w(px(0.0))
         .min_h(px(0.0))
         .h_full()
-        .bg(surface_bg)
-        .child(
-            div()
-                .flex_1()
-                .w_full()
-                .min_w(px(0.0))
-                .min_h(px(0.0))
-                .child(rows)
-                .overflow_scrollbar()
-                .id("text-preview-scroll"),
-        );
+        .child(workspace_row);
 
     let mut notes = Vec::new();
     if !search_query.is_empty() {
@@ -151,7 +442,7 @@ pub fn render_text_view(
                 .px_3()
                 .py(px(5.0))
                 .border_t_1()
-                .border_color(cx.theme().border.opacity(0.35))
+                .border_color(border)
                 .text_xs()
                 .text_color(note_muted)
                 .child(notes.join(" · ")),

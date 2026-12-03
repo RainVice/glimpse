@@ -230,11 +230,7 @@ impl Decoder for TextDecoder {
                 total_bytes: probe.file_size,
             },
             properties,
-            actions: vec![PreviewAction {
-                id: "copy_text".to_string(),
-                label: "Copy".to_string(),
-                shortcut_hint: Some("Ctrl+C".to_string()),
-            }],
+            actions: vec![PreviewAction::new("copy_text", "Copy").with_shortcut("Ctrl+C")],
         })
     }
 }
@@ -346,18 +342,27 @@ pub fn highlight_source(
 
 fn map_extension_alias(ext: &str) -> &str {
     match ext {
-        "ts" | "tsx" | "mts" | "cts" | "jsx" | "mjs" | "cjs" => "js",
+        "ts" | "tsx" | "mts" | "cts" | "jsx" | "mjs" | "cjs" | "typescript" | "javascript"
+        | "js" | "node" => "js",
         "json5" | "arb" | "webmanifest" => "json",
-        "vue" | "svelte" | "astro" => "html",
+        "vue" | "svelte" | "astro" | "htm" | "xhtml" => "html",
         "xaml" | "csproj" | "plist" | "svg" => "xml",
         "kts" | "gradle" => "groovy",
-        "kt" => "java",
-        "zsh" | "fish" | "bashrc" | "profile" => "sh",
-        "hpp" | "hxx" | "cc" | "cxx" => "cpp",
-        "mdx" | "mdown" | "mkd" => "md",
-        "pyi" => "py",
+        "kt" | "kotlin" => "java",
+        "sh" | "bash" | "zsh" | "fish" | "shell" | "shellscript" | "console" | "shellsession"
+        | "bashrc" | "profile" => "sh",
+        "bat" | "cmd" | "batch" | "dos" => "bat",
+        "c++" | "cpp" | "cc" | "cxx" | "hpp" | "hxx" => "cpp",
+        "c#" | "csharp" | "cs" => "cs",
+        "rust" | "rs" => "rs",
+        "python" | "python3" | "py3" | "pyi" | "py" => "py",
+        "golang" | "go" => "go",
+        "ruby" | "rb" => "rb",
+        "yml" | "yaml" => "yaml",
+        "markdown" | "mdx" | "mdown" | "mkd" | "md" => "md",
         "scss" | "sass" | "less" => "css",
         "hcl" | "tf" => "rb",
+        "makefile" | "mk" => "Makefile",
         _ => ext,
     }
 }

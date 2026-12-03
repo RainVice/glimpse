@@ -1,5 +1,6 @@
 ; Glimpse Windows Installer (Inno Setup 6)
-; Per-user installer (no UAC required), clean Glimpse.exe entry point, and selectable official native plugins.
+; Per-user installer (no UAC required), clean Glimpse.exe entry point, and 9 selectable core native plugins.
+; Optional extension plugins (Spreadsheet/Table, Design/XMind) are distributed separately as `.glimpseplugin` packages.
 
 #ifndef AppVersion
   #define AppVersion "0.1.0-alpha.1"
@@ -38,24 +39,22 @@ ChangesAssociations=yes
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Types]
-Name: "full"; Description: "Full installation (Core + all 11 official plugins)"
+Name: "full"; Description: "Full installation (Core + all 9 core official plugins)"
 Name: "compact"; Description: "Minimal core installation (Core + Text & Image)"
 Name: "custom"; Description: "Custom installation (choose official plugins)"; Flags: iscustom
 
 [Components]
-Name: "core"; Description: "Glimpse Core (Tray Service, Floating Overlay, Plugin Installer, Hex Fallback)"; Types: full compact custom; Flags: fixed
-Name: "plugins"; Description: "Official Preinstalled Native Plugins (can also be added/removed anytime)"; Types: full
+Name: "core"; Description: "Glimpse Core (Tray Service, Islands UI Overlay, Plugin Installer, Hex Fallback)"; Types: full compact custom; Flags: fixed
+Name: "plugins"; Description: "Core Official Native Plugins (optional extensions like Table/Design install via .glimpseplugin)"; Types: full
 Name: "plugins\folder"; Description: "Folder Viewer (IDE lazy-loading directory tree + split preview)"; Types: full
-Name: "plugins\text"; Description: "Text & Code Viewer (70+ languages, TOML/CONF/ISS/JSONL, auto charset)"; Types: full compact
-Name: "plugins\image"; Description: "Image Viewer (EXIF orientation, wheel zoom, pan, rotate, PSD/SVG/GIF/WebP)"; Types: full compact
+Name: "plugins\text"; Description: "Text & Code Viewer (70+ languages, word wrap, minimap, auto charset)"; Types: full compact
+Name: "plugins\image"; Description: "Image Viewer (EXIF orientation, cursor zoom, pan, rotate, PSD/SVG/GIF/WebP)"; Types: full compact
 Name: "plugins\archive"; Description: "Archive Viewer (ZIP, 7Z, TAR, GZ, BZ2, XZ, ZST, RAR tree + inner preview)"; Types: full
-Name: "plugins\markdown"; Description: "Markdown Viewer (rich inline styles, local images, TOC outline, source toggle)"; Types: full
-Name: "plugins\html"; Description: "HTML & Shortcut Viewer (HTML/MHTML preview & source, .url, .lnk passthrough)"; Types: full
-Name: "plugins\font"; Description: "Font Viewer (TTF/OTF/TTC live native glyph waterfall rendering)"; Types: full
-Name: "plugins\pdf"; Description: "PDF Viewer (pure-Rust multi-page PDF document preview)"; Types: full
-Name: "plugins\table"; Description: "Spreadsheet Viewer (CSV, TSV, Excel .xlsx/.xls/.xlsm, ODS)"; Types: full
+Name: "plugins\markdown"; Description: "Markdown Viewer (code highlighting, inline images & lightbox, TOC, source)"; Types: full
+Name: "plugins\html"; Description: "HTML & Shortcut Viewer (Fast preview / WebView2 / Source, .url, .lnk passthrough)"; Types: full
+Name: "plugins\font"; Description: "Font Viewer (TTF/OTF/TTC live native glyph waterfall + custom sample input)"; Types: full
+Name: "plugins\pdf"; Description: "PDF Viewer (continuous scroll + thumbnails & PDF bookmarks sidebar)"; Types: full
 Name: "plugins\audio"; Description: "Audio Viewer (WAV/FLAC/MP3 metadata, album cover, WAV waveform)"; Types: full
-Name: "plugins\design"; Description: "Design Thumbnail Viewer (Figma .fig, Sketch, XMind, Krita)"; Types: full
 
 [Tasks]
 Name: "autostart"; Description: "Start Glimpse automatically with Windows (recommended)"; GroupDescription: "Startup:"; Flags: checkedonce
@@ -70,7 +69,7 @@ Source: "..\..\dist\app\README.md"; DestDir: "{app}"; Components: core; Flags: i
 Source: "..\..\dist\app\LICENSE-MIT"; DestDir: "{app}"; Components: core; Flags: ignoreversion
 Source: "..\..\dist\app\LICENSE-APACHE"; DestDir: "{app}"; Components: core; Flags: ignoreversion
 
-; Selectable Official Native Plugins (.dll + manifest.toml)
+; Selectable Core Official Native Plugins (.dll + manifest.toml)
 Source: "..\..\dist\app\plugins\dev.glimpse.folder\*"; DestDir: "{app}\plugins\dev.glimpse.folder"; Components: plugins\folder; Flags: ignoreversion recursesubdirs
 Source: "..\..\dist\app\plugins\dev.glimpse.text\*"; DestDir: "{app}\plugins\dev.glimpse.text"; Components: plugins\text; Flags: ignoreversion recursesubdirs
 Source: "..\..\dist\app\plugins\dev.glimpse.image\*"; DestDir: "{app}\plugins\dev.glimpse.image"; Components: plugins\image; Flags: ignoreversion recursesubdirs
@@ -79,9 +78,7 @@ Source: "..\..\dist\app\plugins\dev.glimpse.markdown\*"; DestDir: "{app}\plugins
 Source: "..\..\dist\app\plugins\dev.glimpse.html\*"; DestDir: "{app}\plugins\dev.glimpse.html"; Components: plugins\html; Flags: ignoreversion recursesubdirs
 Source: "..\..\dist\app\plugins\dev.glimpse.font\*"; DestDir: "{app}\plugins\dev.glimpse.font"; Components: plugins\font; Flags: ignoreversion recursesubdirs
 Source: "..\..\dist\app\plugins\dev.glimpse.pdf\*"; DestDir: "{app}\plugins\dev.glimpse.pdf"; Components: plugins\pdf; Flags: ignoreversion recursesubdirs
-Source: "..\..\dist\app\plugins\dev.glimpse.table\*"; DestDir: "{app}\plugins\dev.glimpse.table"; Components: plugins\table; Flags: ignoreversion recursesubdirs
 Source: "..\..\dist\app\plugins\dev.glimpse.audio\*"; DestDir: "{app}\plugins\dev.glimpse.audio"; Components: plugins\audio; Flags: ignoreversion recursesubdirs
-Source: "..\..\dist\app\plugins\dev.glimpse.design\*"; DestDir: "{app}\plugins\dev.glimpse.design"; Components: plugins\design; Flags: ignoreversion recursesubdirs
 
 [Icons]
 Name: "{group}\Glimpse"; Filename: "{app}\Glimpse.exe"; IconFilename: "{app}\assets\glimpse.ico"; Comment: "Instant file previewer — press Space in File Explorer"

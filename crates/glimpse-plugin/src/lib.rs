@@ -311,10 +311,6 @@ impl PluginRegistry {
     pub fn list(&self) -> &[InstalledPlugin] {
         &self.plugins
     }
-
-    pub fn all(&self) -> &[InstalledPlugin] {
-        &self.plugins
-    }
 }
 
 #[cfg(test)]

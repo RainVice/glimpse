@@ -57,7 +57,7 @@ impl Decoder for FontDecoder {
 
         let glyph_count = face.number_of_glyphs();
         let weight = face.weight().to_number();
-        let is_italic = face.is_italic();
+        let is_italic = face.is_italic() || face.is_oblique();
         let is_monospace = face.is_monospaced();
         let has_cjk = face.glyph_index('中').is_some() || face.glyph_index('永').is_some();
 

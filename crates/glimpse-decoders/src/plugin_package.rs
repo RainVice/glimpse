@@ -96,11 +96,7 @@ impl Decoder for PluginPackageDecoder {
                 summary: Some(summary),
             },
             properties,
-            actions: vec![PreviewAction {
-                id: "install_plugin".to_string(),
-                label: "Install Plugin".to_string(),
-                shortcut_hint: None,
-            }],
+            actions: vec![PreviewAction::new("install_plugin", "Install Plugin")],
         })
     }
 }

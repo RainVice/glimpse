@@ -140,11 +140,6 @@ pub fn viewer_endpoint() -> String {
     named_endpoint("viewer")
 }
 
-/// Alias retained for backwards compatibility with Phase 0 callers.
-pub fn default_endpoint() -> String {
-    daemon_endpoint()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

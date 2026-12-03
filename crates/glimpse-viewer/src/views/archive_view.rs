@@ -241,11 +241,6 @@ where
     let hover_bg = cx.theme().accent.opacity(0.16);
     let active_bg = primary.opacity(0.15);
     let match_bg = primary.opacity(0.11);
-    let surface_bg = if compact_sidebar {
-        cx.theme().secondary.opacity(0.54)
-    } else {
-        cx.theme().background.opacity(0.74)
-    };
     let head_bg = cx.theme().table_head.opacity(0.65);
 
     let mut root = ArchiveTreeNode {
@@ -477,22 +472,14 @@ where
         summary.push_str(&format!(" · {}", strings.archive_truncated));
     }
 
-    let mut container = div()
+    let container = div()
         .flex()
         .flex_col()
+        .flex_1()
+        .w_full()
         .h_full()
-        .min_h(px(0.0))
-        .bg(surface_bg);
-
-    if compact_sidebar {
-        container = container
-            .w(px(256.0))
-            .flex_shrink_0()
-            .border_r_1()
-            .border_color(border);
-    } else {
-        container = container.flex_1().min_w(px(0.0));
-    }
+        .min_w(px(0.0))
+        .min_h(px(0.0));
 
     container
         .child(header)
