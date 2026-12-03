@@ -44,11 +44,24 @@ pub struct SelectionSnapshot {
 /// Platform-specific native integration boundary.
 pub trait PlatformBridge: Send + Sync {
     fn platform_name(&self) -> &'static str;
+    /// Fast, zero-COM check for whether the foreground window is an OS file manager
+    /// (Explorer or Desktop) regardless of whether a child text control has focus.
+    fn is_foreground_file_manager(&self) -> bool {
+        false
+    }
     /// Returns `true` only when the OS file manager (Explorer/Desktop/Finder) is the active
     /// foreground window and NOT focused inside a text input / rename / IME control.
     fn is_file_manager_ready(&self) -> bool {
         false
     }
+    /// Starts an event-driven OS foreground window watcher (zero polling) that emits `true`
+    /// when the user enters Explorer/Desktop and `false` when they switch to another app.
+    fn start_foreground_watcher(&self) -> Result<Option<Receiver<bool>>> {
+        Ok(None)
+    }
+    /// Advises the OS virtual memory manager to trim standby pages from this process's
+    /// working set (used immediately after hiding or hidden pre-warming).
+    fn trim_working_set(&self) {}
     fn resolve_selection(&self) -> Result<Option<SelectionSnapshot>>;
     fn open_with_default(&self, path: &Path) -> Result<()>;
     fn is_autostart_enabled(&self) -> bool;

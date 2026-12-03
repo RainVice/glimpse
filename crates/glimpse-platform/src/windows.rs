@@ -6,6 +6,7 @@ use std::{
     process::Command,
     sync::{
         Mutex, OnceLock,
+        atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, SyncSender},
     },
 };
@@ -25,13 +26,14 @@ use windows::Win32::{
             HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_SZ, RegCloseKey,
             RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
         },
-        Threading::CreateMutexW,
+        Threading::{CreateMutexW, GetCurrentProcess, SetProcessWorkingSetSize},
         Variant::VARIANT,
     },
     UI::{
         Accessibility::{
-            CUIAutomation, IUIAutomation, UIA_ComboBoxControlTypeId, UIA_DocumentControlTypeId,
-            UIA_EditControlTypeId,
+            CUIAutomation, HWINEVENTHOOK, IUIAutomation, SetWinEventHook,
+            UIA_ComboBoxControlTypeId, UIA_DocumentControlTypeId, UIA_EditControlTypeId,
+            UnhookWinEvent,
         },
         Input::KeyboardAndMouse::{
             GetAsyncKeyState, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_LWIN, VK_MENU, VK_RETURN,
@@ -46,8 +48,8 @@ use windows::Win32::{
         WindowsAndMessaging::{
             AppendMenuW, CallNextHookEx, CreateIconFromResourceEx, CreatePopupMenu,
             CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu, DispatchMessageW,
-            FindWindowExW, GUITHREADINFO, GWL_EXSTYLE, GetClassNameW, GetCursorPos,
-            GetForegroundWindow, GetGUIThreadInfo, GetMessageW, GetWindowLongPtrW,
+            EVENT_SYSTEM_FOREGROUND, FindWindowExW, GUITHREADINFO, GWL_EXSTYLE, GetClassNameW,
+            GetCursorPos, GetForegroundWindow, GetGUIThreadInfo, GetMessageW, GetWindowLongPtrW,
             GetWindowThreadProcessId, HHOOK, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST,
             IDI_APPLICATION, KBDLLHOOKSTRUCT, LR_DEFAULTCOLOR, LWA_ALPHA, LoadIconW, MF_CHECKED,
             MF_DISABLED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG,
@@ -56,8 +58,8 @@ use windows::Win32::{
             SetForegroundWindow, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos,
             SetWindowsHookExW, ShowWindowAsync, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TrackPopupMenu,
             TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL, WINDOW_EX_STYLE, WINDOW_STYLE,
-            WM_APP, WM_COMMAND, WM_DESTROY, WM_KEYDOWN, WM_RBUTTONUP, WNDCLASSW, WS_EX_APPWINDOW,
-            WS_EX_LAYERED, WS_EX_TOOLWINDOW,
+            WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_COMMAND, WM_DESTROY,
+            WM_KEYDOWN, WM_RBUTTONUP, WNDCLASSW, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
         },
     },
 };
@@ -82,6 +84,8 @@ const MENU_LANG_JA: usize = 1013;
 const MENU_LANG_EN: usize = 1014;
 
 static HOOK_SENDER: OnceLock<SyncSender<HookKey>> = OnceLock::new();
+static FG_SENDER: OnceLock<SyncSender<bool>> = OnceLock::new();
+static FG_LAST_IN_FILE_MANAGER: AtomicBool = AtomicBool::new(false);
 type TrayCallback = Box<dyn Fn(TrayCommand) + Send + 'static>;
 static TRAY_HANDLER: OnceLock<Mutex<TrayCallback>> = OnceLock::new();
 
@@ -154,8 +158,70 @@ impl PlatformBridge for WindowsPlatform {
         "windows"
     }
 
+    fn is_foreground_file_manager(&self) -> bool {
+        // SAFETY: Non-mutating query of current foreground HWND.
+        is_file_manager_hwnd(unsafe { GetForegroundWindow() })
+    }
+
     fn is_file_manager_ready(&self) -> bool {
         with_thread_com(|com| foreground_file_manager(com).is_some())
+    }
+
+    fn start_foreground_watcher(&self) -> Result<Option<Receiver<bool>>> {
+        let (tx, rx) = mpsc::sync_channel::<bool>(16);
+        if FG_SENDER.set(tx).is_err() {
+            warn!("foreground watcher sender already initialized");
+        }
+
+        std::thread::Builder::new()
+            .name("glimpse-fg-watch".to_string())
+            .spawn(|| {
+                // SAFETY: Event-driven OS foreground hook (zero polling, out-of-context).
+                let hook = unsafe {
+                    SetWinEventHook(
+                        EVENT_SYSTEM_FOREGROUND,
+                        EVENT_SYSTEM_FOREGROUND,
+                        None,
+                        Some(fg_event_proc),
+                        0,
+                        0,
+                        WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+                    )
+                };
+                if hook.is_invalid() {
+                    warn!("failed to install EVENT_SYSTEM_FOREGROUND hook");
+                    return;
+                }
+
+                // Emit initial foreground state once so daemon reacts if launched inside Explorer.
+                let initial = is_file_manager_hwnd(unsafe { GetForegroundWindow() });
+                FG_LAST_IN_FILE_MANAGER.store(initial, Ordering::Relaxed);
+                if initial && let Some(tx) = FG_SENDER.get() {
+                    let _ = tx.try_send(true);
+                }
+
+                let mut msg = MSG::default();
+                while unsafe { GetMessageW(&mut msg, None, 0, 0) }.as_bool() {
+                    unsafe {
+                        let _ = TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
+                }
+
+                unsafe {
+                    let _ = UnhookWinEvent(hook);
+                }
+            })?;
+
+        Ok(Some(rx))
+    }
+
+    fn trim_working_set(&self) {
+        // SAFETY: Passing (usize::MAX, usize::MAX) asks Windows to trim standby pages
+        // from this process's working set cleanly without breaking mapped code or GPU state.
+        unsafe {
+            let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+        }
     }
 
     fn resolve_selection(&self) -> Result<Option<SelectionSnapshot>> {
@@ -761,6 +827,38 @@ fn has_child_class(parent: HWND, class_name: PCWSTR) -> bool {
     // SAFETY: Non-mutating lookup of child window class.
     unsafe { FindWindowExW(Some(parent), None, class_name, PCWSTR::null()) }
         .is_ok_and(|h| !h.is_invalid())
+}
+
+/// Fast, zero-COM check for whether `hwnd` belongs to Windows File Explorer or the Desktop.
+fn is_file_manager_hwnd(hwnd: HWND) -> bool {
+    if hwnd.is_invalid() {
+        return false;
+    }
+    let class_name = window_class_name(hwnd);
+    if class_name == "CabinetWClass" || class_name == "ExploreWClass" {
+        return true;
+    }
+    (class_name == "WorkerW" || class_name == "Progman")
+        && has_child_class(hwnd, w!("SHELLDLL_DefView"))
+}
+
+/// Out-of-context WinEvent callback fired by Windows whenever foreground focus changes.
+unsafe extern "system" fn fg_event_proc(
+    _hook: HWINEVENTHOOK,
+    _event: u32,
+    hwnd: HWND,
+    _id_object: i32,
+    _id_child: i32,
+    _id_event_thread: u32,
+    _dwms_event_time: u32,
+) {
+    let in_fm = is_file_manager_hwnd(hwnd);
+    let prev = FG_LAST_IN_FILE_MANAGER.swap(in_fm, Ordering::Relaxed);
+    if in_fm != prev
+        && let Some(tx) = FG_SENDER.get()
+    {
+        let _ = tx.try_send(in_fm);
+    }
 }
 
 fn foreground_file_manager(com: &mut ThreadComContext) -> Option<(HWND, bool)> {

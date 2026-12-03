@@ -28,17 +28,19 @@ use tracing::{debug, info, warn};
 
 const ARROW_DEBOUNCE: Duration = Duration::from_millis(35);
 const SPACE_DEBOUNCE: Duration = Duration::from_millis(90);
+const FOREGROUND_PREWARM_DEBOUNCE: Duration = Duration::from_millis(120);
+const VIEWER_SPAWN_COOLDOWN: Duration = Duration::from_millis(1500);
 
 struct ViewerSupervisor {
     viewer_ep: String,
-    spawn_lock: Mutex<()>,
+    spawn_state: Mutex<Option<Instant>>,
 }
 
 impl ViewerSupervisor {
     fn new(viewer_ep: String) -> Self {
         Self {
             viewer_ep,
-            spawn_lock: Mutex::new(()),
+            spawn_state: Mutex::new(None),
         }
     }
 
@@ -66,7 +68,7 @@ impl ViewerSupervisor {
             return Ok(());
         }
 
-        let _guard = self.spawn_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut last_spawn = self.spawn_state.lock().unwrap_or_else(|e| e.into_inner());
 
         // Re-check after acquiring lock in case a concurrent event just spawned the viewer.
         if send_message(&self.viewer_ep, cmd).is_ok() {
@@ -80,27 +82,36 @@ impl ViewerSupervisor {
             .args(initial_paths)
             .spawn()
             .with_context(|| format!("failed to spawn viewer binary: {}", viewer_bin.display()))?;
+        *last_spawn = Some(Instant::now());
 
         Ok(())
     }
 
-    /// Pre-warms `glimpse-viewer --serve --hidden` in the background so GPU/GPUI, fonts,
-    /// plugin manifests, and IPC pipe are already hot before the first Spacebar press.
+    /// Pre-warms `glimpse-viewer --serve --hidden` in the background when the user enters
+    /// File Explorer or Desktop so Spacebar popup hits a hot GPU/GPUI window (<40ms).
     fn prewarm(&self) {
         if self.is_running() {
             return;
         }
-        let _guard = self.spawn_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut last_spawn = self.spawn_state.lock().unwrap_or_else(|e| e.into_inner());
         if self.is_running() {
             return;
         }
+        if last_spawn.is_some_and(|t| t.elapsed() < VIEWER_SPAWN_COOLDOWN) {
+            return;
+        }
         let viewer_bin = resolve_viewer_binary();
-        info!(viewer = %viewer_bin.display(), "pre-warming glimpse-viewer in background");
-        if let Err(err) = Command::new(&viewer_bin)
+        info!(viewer = %viewer_bin.display(), "pre-warming glimpse-viewer for file manager session");
+        match Command::new(&viewer_bin)
             .args(["--serve", "--hidden"])
             .spawn()
         {
-            warn!(error = %err, viewer = %viewer_bin.display(), "failed to pre-warm glimpse-viewer");
+            Ok(_) => {
+                *last_spawn = Some(Instant::now());
+            }
+            Err(err) => {
+                warn!(error = %err, viewer = %viewer_bin.display(), "failed to pre-warm glimpse-viewer");
+            }
         }
     }
 }
@@ -269,6 +280,48 @@ fn spawn_keyboard_worker(
     Ok(())
 }
 
+fn spawn_foreground_worker(
+    rx: Receiver<bool>,
+    supervisor: Arc<ViewerSupervisor>,
+    shutdown: Arc<AtomicBool>,
+) -> Result<()> {
+    std::thread::Builder::new()
+        .name("glimpse-fg-worker".to_string())
+        .spawn(move || {
+            while !shutdown.load(Ordering::Relaxed) {
+                let Ok(mut in_file_manager) = rx.recv() else {
+                    break;
+                };
+                // Drain queued transitions so we act on the latest foreground context.
+                while let Ok(newer) = rx.try_recv() {
+                    in_file_manager = newer;
+                }
+
+                if in_file_manager {
+                    if supervisor.is_running() {
+                        let _ = supervisor.send_if_running(&DaemonCommand::SetForegroundContext {
+                            in_file_manager: true,
+                        });
+                    } else {
+                        // Brief Alt+Tab debounce: only pre-warm if user actually stays in Explorer/Desktop.
+                        std::thread::sleep(FOREGROUND_PREWARM_DEBOUNCE);
+                        while let Ok(newer) = rx.try_recv() {
+                            in_file_manager = newer;
+                        }
+                        if in_file_manager && !shutdown.load(Ordering::Relaxed) {
+                            supervisor.prewarm();
+                        }
+                    }
+                } else {
+                    let _ = supervisor.send_if_running(&DaemonCommand::SetForegroundContext {
+                        in_file_manager: false,
+                    });
+                }
+            }
+        })?;
+    Ok(())
+}
+
 fn dispatch_direct_files(paths: Vec<PathBuf>) -> Result<()> {
     let abs_paths: Vec<PathBuf> = paths.into_iter().map(absolutize).collect();
     let cmd = DaemonCommand::Preview {
@@ -351,19 +404,12 @@ fn main() -> Result<()> {
         info!("native global keyboard hook active");
     }
 
-    // Background pre-warm: launch hidden viewer shortly after daemon starts so the very first
-    // Spacebar press hits an already-initialized GPU/GPUI/plugin process (<40ms popup).
-    {
-        let prewarm_sup = supervisor.clone();
-        let prewarm_shutdown = shutdown.clone();
-        let _ = std::thread::Builder::new()
-            .name("glimpse-prewarm".to_string())
-            .spawn(move || {
-                std::thread::sleep(Duration::from_millis(450));
-                if !prewarm_shutdown.load(Ordering::Relaxed) {
-                    prewarm_sup.prewarm();
-                }
-            });
+    // Event-driven context-aware pre-warm: keep ONLY the ~4 MB daemon resident outside
+    // Explorer/Desktop; pre-warm the hidden viewer when entering Explorer/Desktop and
+    // reclaim 100% of GPU/UI memory after leaving.
+    if let Some(fg_rx) = platform.start_foreground_watcher()? {
+        spawn_foreground_worker(fg_rx, supervisor.clone(), shutdown.clone())?;
+        info!("context-aware foreground watcher active");
     }
 
     let tray_supervisor = supervisor.clone();

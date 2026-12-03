@@ -38,8 +38,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
 
-      - name: Build microkernel binaries (daemon + viewer with zero format decoders)
-        run: cargo build --release -p glimpse-daemon -p glimpse-viewer
+      - name: Build microkernel binaries (daemon + viewer + disposable worker)
+        run: cargo build --release -p glimpse-daemon -p glimpse-viewer -p glimpse-worker
 
       - name: Build bundled plugins from ${{ steps.bundled.outputs.repo }}@${{ steps.bundled.outputs.ref }}
         shell: pwsh
@@ -59,6 +59,7 @@ jobs:
           New-Item -ItemType Directory -Force -Path dist/app/bin, dist/app/assets, dist/app/plugins | Out-Null
           Copy-Item target/release/glimpse-daemon.exe dist/app/Glimpse.exe
           Copy-Item target/release/glimpse-viewer.exe dist/app/bin/glimpse-viewer.exe
+          Copy-Item target/release/glimpse-worker.exe dist/app/bin/glimpse-worker.exe
           Copy-Item assets/glimpse.ico dist/app/assets/glimpse.ico
           Copy-Item README.md, LICENSE-MIT, LICENSE-APACHE dist/app/
 
@@ -120,8 +121,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
 
-      - name: Build microkernel binaries (daemon + viewer with zero format decoders)
-        run: cargo build --release -p glimpse-daemon -p glimpse-viewer
+      - name: Build microkernel binaries (daemon + viewer + disposable worker)
+        run: cargo build --release -p glimpse-daemon -p glimpse-viewer -p glimpse-worker
 
       - name: Build bundled plugins from ${{ steps.bundled.outputs.repo }}@${{ steps.bundled.outputs.ref }}
         run: |
@@ -137,6 +138,7 @@ jobs:
           mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources/plugins"
           cp target/release/glimpse-viewer "$APP_DIR/Contents/MacOS/glimpse-viewer"
           cp target/release/glimpse-daemon "$APP_DIR/Contents/MacOS/glimpse-daemon"
+          cp target/release/glimpse-worker "$APP_DIR/Contents/MacOS/glimpse-worker"
 
           jq -r '.bundled[] | "\(.id)\t\(.dir)\t\(.lib)"' bundled-plugins.json | while IFS=$'\t' read -r pid pdir plib; do
             DST="$APP_DIR/Contents/Resources/plugins/$pid"

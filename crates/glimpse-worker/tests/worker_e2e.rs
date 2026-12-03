@@ -1,0 +1,86 @@
+use std::{
+    fs,
+    io::{BufReader, BufWriter},
+    process::{Command, Stdio},
+    time::{Duration, Instant},
+};
+
+use glimpse_core::PreviewBody;
+use glimpse_ipc::{WorkerRequest, WorkerResponse, read_worker_response, write_worker_request};
+
+#[test]
+fn worker_decodes_reloads_and_exits_cleanly_on_shutdown() {
+    let dir = std::env::temp_dir().join(format!("glimpse-worker-e2e-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let sample = dir.join("sample.bin");
+    fs::write(&sample, [0x00, 0x01, 0x02, 0xFF, b'G', b'L', b'M']).unwrap();
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_glimpse-worker"))
+        .args(["--idle-secs", "15"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn glimpse-worker");
+
+    let mut stdin = BufWriter::new(child.stdin.take().unwrap());
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+
+    write_worker_request(
+        &mut stdin,
+        &WorkerRequest::Decode {
+            path: sample.clone(),
+            max_redirects: 2,
+        },
+    )
+    .unwrap();
+    match read_worker_response(&mut stdout).unwrap() {
+        WorkerResponse::Document { document } => {
+            assert_eq!(document.title, "sample.bin");
+            assert!(matches!(document.body, PreviewBody::Hex { .. }));
+        }
+        other => panic!("expected Document response, got {other:?}"),
+    }
+
+    write_worker_request(&mut stdin, &WorkerRequest::ReloadPlugins).unwrap();
+    assert!(matches!(
+        read_worker_response(&mut stdout).unwrap(),
+        WorkerResponse::Ok
+    ));
+
+    write_worker_request(&mut stdin, &WorkerRequest::Shutdown).unwrap();
+    assert!(matches!(
+        read_worker_response(&mut stdout).unwrap(),
+        WorkerResponse::Ok
+    ));
+
+    let status = child.wait().unwrap();
+    assert!(status.success());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn worker_self_exits_after_idle_timeout() {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_glimpse-worker"))
+        .args(["--idle-secs", "1"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn glimpse-worker");
+
+    // Keep stdin open so exit MUST happen via idle timeout (not EOF).
+    let _stdin = child.stdin.take().unwrap();
+    let started = Instant::now();
+    let status = loop {
+        if let Some(st) = child.try_wait().unwrap() {
+            break st;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(6),
+            "glimpse-worker did not auto-exit after 1s idle timeout"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert!(status.success());
+}

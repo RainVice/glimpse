@@ -152,6 +152,7 @@ fn main() -> Result<()> {
             } else {
                 registry.decode(&probe, &cancel)?
             };
+            glimpse_highlight::enrich_document_highlights(&mut doc, &probe, &cancel);
             let extra_props = plugins.collect_inspector_properties(&host, &probe, &cancel);
             doc.properties.extend(extra_props);
 

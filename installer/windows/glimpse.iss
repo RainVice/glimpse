@@ -64,6 +64,7 @@ Name: "desktopicon"; Description: "Create a Desktop shortcut"; GroupDescription:
 ; Core microkernel binaries
 Source: "..\..\dist\app\Glimpse.exe"; DestDir: "{app}"; Components: core; Flags: ignoreversion
 Source: "..\..\dist\app\bin\glimpse-viewer.exe"; DestDir: "{app}\bin"; Components: core; Flags: ignoreversion
+Source: "..\..\dist\app\bin\glimpse-worker.exe"; DestDir: "{app}\bin"; Components: core; Flags: ignoreversion
 Source: "..\..\dist\app\assets\glimpse.ico"; DestDir: "{app}\assets"; Components: core; Flags: ignoreversion
 Source: "..\..\dist\app\README.md"; DestDir: "{app}"; Components: core; Flags: ignoreversion
 Source: "..\..\dist\app\LICENSE-MIT"; DestDir: "{app}"; Components: core; Flags: ignoreversion

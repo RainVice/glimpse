@@ -1,4 +1,5 @@
 pub mod transport;
+pub mod worker;
 
 use std::{
     io::{Read, Write},
@@ -13,6 +14,10 @@ pub use transport::{
     IpcServer, IpcStream, is_endpoint_alive, read_message, request_reply, send_message,
     write_message,
 };
+pub use worker::{
+    WorkerRequest, WorkerResponse, read_worker_request, read_worker_response, write_worker_request,
+    write_worker_response,
+};
 
 /// Defensive upper bound for a single IPC message frame (16 MiB).
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
@@ -21,6 +26,8 @@ pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 pub enum IpcError {
     #[error("IPC frame size {0} exceeds maximum allowed ({MAX_FRAME_BYTES})")]
     FrameTooLarge(usize),
+    #[error("IPC protocol error: {0}")]
+    Protocol(String),
     #[error("IPC I/O error: {0}")]
     Io(#[from] std::io::Error),
     #[error("IPC JSON codec error: {0}")]
@@ -57,6 +64,11 @@ pub enum DaemonCommand {
     SetLocale {
         #[serde(default)]
         tag: Option<String>,
+    },
+    /// Updates whether the user is currently inside an OS file manager (Explorer/Desktop)
+    /// so the hidden warm viewer stays ready in Explorer and auto-exits after leaving.
+    SetForegroundContext {
+        in_file_manager: bool,
     },
     Quit,
 }

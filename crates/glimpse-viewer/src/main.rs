@@ -4,18 +4,20 @@ mod islands;
 mod selectable_text;
 mod views;
 mod webview;
+mod worker_client;
 
 use std::{
     borrow::Cow,
     cell::Cell,
     collections::{HashMap, HashSet, VecDeque},
     fs,
-    io::ErrorKind,
+    io::{ErrorKind, Read},
     path::{Path, PathBuf},
     process::Command,
     rc::Rc,
     sync::{
-        Arc, Mutex, RwLock,
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
         mpsc::{self, Receiver, Sender},
     },
     task::{Poll, Waker},
@@ -23,17 +25,14 @@ use std::{
 };
 
 use glimpse_core::{
-    ActionPlacement, AppConfig, CacheKey, CancelToken, DecoderRegistry, DirectoryEntry, FileProbe,
-    Locale, MarkdownBlock, PreviewBody, PreviewCache, PreviewDocument, RequestId,
+    ActionPlacement, AppConfig, CacheKey, DirectoryEntry, FileProbe, Locale, MarkdownBlock,
+    PreviewBody, PreviewCache, PreviewDocument, PropertyItem, RequestId, format_bytes,
 };
-use glimpse_decoders::core_registry;
 use glimpse_ipc::{
     DaemonCommand, IpcError, IpcServer, read_message, send_message, viewer_endpoint,
 };
 use glimpse_platform::{PlatformBridge, native_platform};
-use glimpse_plugin::{
-    PluginHost, PluginRegistry, bundled_plugins_dirs, default_plugins_dir, install_package,
-};
+use glimpse_plugin::{default_plugins_dir, install_package};
 use gpui_kit::{
     assets::{Assets, IconName, icon_assets},
     base::{Disableable as _, Scrollbar, TextSelection, TextSelectionHandle},
@@ -79,6 +78,7 @@ use crate::{
         text_view::{MAX_RENDERED_LINES, render_text_view},
     },
     webview::{NativeWebViewHost, WebViewTarget},
+    worker_client::WorkerClient,
 };
 
 // Bundle extra Lucide SVG icons not pre-embedded in gpui_kit's default `Assets`.
@@ -154,8 +154,9 @@ const PANE_ARCHIVE_TREE: &str = "archive-tree";
 const PANE_MD_TOC: &str = "md-toc";
 const PANE_PDF_NAV: &str = "pdf-nav";
 const PANE_INSPECTOR: &str = "inspector";
-
-type SharedPluginRegistry = Arc<RwLock<Arc<PluginRegistry>>>;
+const FAST_TEXT_PREVIEW_BYTES: usize = 32 * 1024;
+const PRIMARY_WORKER_IDLE_SECS: u64 = 15;
+const PRELOADER_WORKER_IDLE_SECS: u64 = 8;
 
 struct LightboxState {
     image: Arc<Image>,
@@ -167,34 +168,6 @@ struct LightboxState {
     dragging: bool,
     drag_origin: (f32, f32),
     pan_start: (f32, f32),
-}
-
-/// Loads official bundled plugins first, then user-installed plugins (user plugins override).
-fn load_plugin_registry() -> Arc<PluginRegistry> {
-    let mut reg = PluginRegistry::new();
-    for dir in bundled_plugins_dirs() {
-        match reg.scan_dir(&dir) {
-            Ok(count) if count > 0 => {
-                info!(count, dir = %dir.display(), "loaded bundled official plugin manifests");
-            }
-            Ok(_) => {}
-            Err(err) => {
-                warn!(error = %err, dir = %dir.display(), "failed to scan bundled plugins directory");
-            }
-        }
-    }
-
-    let user_dir = default_plugins_dir();
-    match reg.scan_dir(&user_dir) {
-        Ok(count) if count > 0 => {
-            info!(count, dir = %user_dir.display(), "loaded user plugin manifests lazily");
-        }
-        Ok(_) => {}
-        Err(err) => {
-            warn!(error = %err, dir = %user_dir.display(), "failed to scan user plugins directory");
-        }
-    }
-    Arc::new(reg)
 }
 
 fn extract_raw_window_handle(window: &Window) -> isize {
@@ -388,13 +361,16 @@ struct GlimpseViewer {
     focus_handle: FocusHandle,
     raw_hwnd: isize,
     locale: Locale,
-    registry: Arc<DecoderRegistry>,
-    plugins: SharedPluginRegistry,
-    plugin_host: Arc<PluginHost>,
+    worker: Arc<WorkerClient>,
+    preloader_worker: Arc<WorkerClient>,
     cache: Arc<PreviewCache>,
     serve_mode: bool,
     visible: bool,
+    in_file_manager: bool,
     reveal_generation: u64,
+    decode_generation: u64,
+    split_decode_generation: u64,
+    preload_generation: Arc<AtomicU64>,
     pending_reveal_gen: Option<u64>,
     pending_hide_gen: Option<u64>,
     topmost: bool,
@@ -405,6 +381,12 @@ struct GlimpseViewer {
 
     /// Primary document for the currently selected Explorer/Finder path.
     document: Option<Arc<PreviewDocument>>,
+    /// Lightweight loading placeholder `(file_name, file_size, is_dir)` shown on Frame 1
+    /// during an asynchronous cold-worker decode for non-text files.
+    loading_target: Option<(String, u64, bool)>,
+    /// Tracks whether `document` is currently a synchronous <=32 KiB plain-text first frame
+    /// waiting to upgrade smoothly to the full syntax-highlighted worker document.
+    fast_preview_path: Option<PathBuf>,
     /// IDE split-pane right preview document when a file is clicked inside a Folder or Archive tree.
     split_doc: Option<Arc<PreviewDocument>>,
     split_selected_file: Option<PathBuf>,
@@ -515,13 +497,13 @@ impl GlimpseViewer {
         let config = AppConfig::load();
         let locale = Locale::from_config_or_system(&config);
         let s = locale.strings();
-        let registry = Arc::new(core_registry());
-        let plugins: SharedPluginRegistry = Arc::new(RwLock::new(load_plugin_registry()));
-        let plugin_host = Arc::new(PluginHost::new());
+        let worker = Arc::new(WorkerClient::new(PRIMARY_WORKER_IDLE_SECS));
+        let preloader_worker = Arc::new(WorkerClient::new(PRELOADER_WORKER_IDLE_SECS));
         let cache = Arc::new(PreviewCache::new(config.preloader_capacity));
         let focus_handle = cx.focus_handle();
         let raw_hwnd = extract_raw_window_handle(window);
         let topmost = true;
+        let in_file_manager = native_platform().is_foreground_file_manager();
 
         if hidden_mode {
             native_platform().configure_floating_overlay_hidden(raw_hwnd, topmost);
@@ -580,17 +562,20 @@ impl GlimpseViewer {
             focus_handle,
             raw_hwnd,
             locale,
-            registry,
-            plugins,
-            plugin_host,
+            worker,
+            preloader_worker,
             cache,
             serve_mode,
             visible: !hidden_mode,
+            in_file_manager,
             reveal_generation: 0,
+            decode_generation: 0,
+            split_decode_generation: 0,
+            preload_generation: Arc::new(AtomicU64::new(0)),
             pending_reveal_gen: None,
             pending_hide_gen: None,
             topmost,
-            idle_since: if hidden_mode {
+            idle_since: if hidden_mode && !in_file_manager {
                 Some(Instant::now())
             } else {
                 None
@@ -599,6 +584,8 @@ impl GlimpseViewer {
             paths,
             current_index,
             document: None,
+            loading_target: None,
+            fast_preview_path: None,
             split_doc: None,
             split_selected_file: None,
             split_selected_archive_entry: None,
@@ -677,6 +664,21 @@ impl GlimpseViewer {
 
         if !hidden_mode && !viewer.paths.is_empty() {
             viewer.load_current(window, cx);
+        }
+
+        // Trim cold initialization working set right after hidden pre-warm settles.
+        if hidden_mode {
+            cx.spawn_in(window, async move |weak_self, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(250))
+                    .await;
+                let _ = weak_self.update(cx, |this, _cx| {
+                    if !this.visible {
+                        native_platform().trim_working_set();
+                    }
+                });
+            })
+            .detach();
         }
 
         // 1. Zero-latency IPC receiver: wakes GPUI in <0.1ms on Spacebar with 0% idle CPU.
@@ -877,7 +879,20 @@ impl GlimpseViewer {
                 cx.notify();
                 true
             }
+            DaemonCommand::SetForegroundContext { in_file_manager } => {
+                self.in_file_manager = in_file_manager;
+                if !self.visible && !self.pinned {
+                    if in_file_manager {
+                        self.idle_since = None;
+                    } else if self.idle_since.is_none() {
+                        self.idle_since = Some(Instant::now());
+                    }
+                }
+                true
+            }
             DaemonCommand::Quit => {
+                self.worker.shutdown();
+                self.preloader_worker.shutdown();
                 self.webview.destroy();
                 self.clear_split_preview();
                 cx.quit();
@@ -890,13 +905,24 @@ impl GlimpseViewer {
         if !self.serve_mode || self.visible || self.pinned || self.idle_exit_secs == 0 {
             return true;
         }
-        if let Some(since) = self.idle_since
-            && since.elapsed() >= Duration::from_secs(self.idle_exit_secs)
-        {
+        // Self-healing check while hidden (once per 500ms, zero-COM): if focus already left
+        // Explorer/Desktop without a daemon transition, begin the idle reclaim countdown.
+        if self.in_file_manager && !native_platform().is_foreground_file_manager() {
+            self.in_file_manager = false;
+            self.idle_since = Some(Instant::now());
+        }
+        if self.in_file_manager {
+            self.idle_since = None;
+            return true;
+        }
+        let since = *self.idle_since.get_or_insert_with(Instant::now);
+        if since.elapsed() >= Duration::from_secs(self.idle_exit_secs) {
             info!(
                 idle_secs = self.idle_exit_secs,
-                "warm viewer idle timeout reached; releasing GPU/UI memory"
+                "warm viewer idle timeout reached outside file manager; releasing GPU/UI memory"
             );
+            self.worker.shutdown();
+            self.preloader_worker.shutdown();
             self.webview.destroy();
             self.clear_split_preview();
             self.cache.clear();
@@ -956,11 +982,16 @@ impl GlimpseViewer {
 
     fn dismiss_or_hide(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.reveal_generation = self.reveal_generation.wrapping_add(1);
+        self.decode_generation = self.decode_generation.wrapping_add(1);
+        self.split_decode_generation = self.split_decode_generation.wrapping_add(1);
+        self.preload_generation.fetch_add(1, Ordering::Relaxed);
         let reveal_gen = self.reveal_generation;
         self.pending_reveal_gen = None;
 
         self.webview.hide();
         self.lightbox = None;
+        self.loading_target = None;
+        self.fast_preview_path = None;
         self.clear_split_preview();
         self.folder_children_cache.clear();
         self.expanded_folder_dirs.clear();
@@ -978,19 +1009,26 @@ impl GlimpseViewer {
             self.error_message = None;
             self.status_notice = None;
             self.visible = false;
-            self.idle_since = Some(Instant::now());
+            self.idle_since = if self.in_file_manager {
+                None
+            } else {
+                Some(Instant::now())
+            };
             self.pending_hide_gen = Some(reveal_gen);
             // Hide pixels immediately (alpha=0); `Render::render` paints 1 spotless blank frame
             // and arms `hide_overlay` right after present so DWM holds zero stale pixels.
             native_platform().hide_overlay_prepare(self.raw_hwnd);
             cx.notify();
         } else {
+            self.worker.shutdown();
+            self.preloader_worker.shutdown();
             self.webview.destroy();
             cx.quit();
         }
     }
 
     fn clear_split_preview(&mut self) {
+        self.split_decode_generation = self.split_decode_generation.wrapping_add(1);
         self.webview.hide();
         self.lightbox = None;
         self.split_doc = None;
@@ -1039,13 +1077,6 @@ impl GlimpseViewer {
             self.document.as_ref().map(|d| &d.body),
             Some(PreviewBody::Folder { .. } | PreviewBody::Archive { .. })
         )
-    }
-
-    fn plugin_snapshot(&self) -> Arc<PluginRegistry> {
-        self.plugins
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
     }
 
     /// Rebuilds stable `TextSelectionHandle` instances for every selectable line/block/table-cell
@@ -1225,12 +1256,11 @@ impl GlimpseViewer {
     /// Progressively loads Markdown/HTML inline images and pre-rendered Mermaid SVG diagrams:
     /// 0) Pre-rendered Mermaid SVG (`MarkdownBlock::CodeBlock { rendered_svg: Some(..) }`) -> immediate;
     /// 1) Local filesystem path -> immediate;
-    /// 2) Archive-relative path (when viewing a Markdown/HTML extracted from ZIP/7Z/TAR) -> extract via archive plugin;
+    /// 2) Archive-relative path (when viewing a Markdown/HTML extracted from ZIP/7Z/TAR) -> extract via archive worker;
     /// 3) Remote `http(s)://` URL -> async background fetch (graceful wrapped fallback if unreachable).
     fn load_inline_images(&mut self, blocks: &[MarkdownBlock]) {
         let gen_id = self.remote_image_gen;
         let mut remote_dispatched = 0usize;
-        let plugins = self.plugin_snapshot();
         let archive_ctx = self
             .current_path()
             .cloned()
@@ -1288,12 +1318,9 @@ impl GlimpseViewer {
             // 2. Relative image inside an open archive
             if let Some((archive_path, entry_path)) = &archive_ctx
                 && let Some(target_entry) = resolve_archive_relative_path(entry_path, src)
-                && let Ok(tmp_img) = plugins.try_extract_archive_entry(
-                    &self.plugin_host,
-                    archive_path,
-                    &target_entry,
-                    &CancelToken::new(),
-                )
+                && let Ok(tmp_img) = self
+                    .worker
+                    .extract_archive_entry(archive_path, &target_entry)
             {
                 let loaded = fs::read(&tmp_img).ok();
                 let _ = fs::remove_file(&tmp_img);
@@ -1322,7 +1349,36 @@ impl GlimpseViewer {
         }
     }
 
+    fn apply_loaded_document(
+        &mut self,
+        doc: Arc<PreviewDocument>,
+        path: &Path,
+        preserve_text_scroll: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let saved_text_offset = if preserve_text_scroll {
+            Some(self.text_scroll_handle.offset())
+        } else {
+            None
+        };
+        window.set_window_title(&format!("Glimpse — {}", doc.title));
+        if let PreviewBody::Archive { entries, .. } = &doc.body {
+            self.expanded_archive_dirs = default_expanded_archive_dirs(entries);
+        }
+        self.prepare_document_surfaces(&doc, Some(path), window, cx);
+        if let Some(offset) = saved_text_offset {
+            self.text_scroll_handle.set_offset(offset);
+            self.last_text_scroll_y = (-offset.y).into();
+        }
+        self.document = Some(doc);
+        self.refresh_search_matches();
+    }
+
     fn load_current(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.decode_generation = self.decode_generation.wrapping_add(1);
+        let gen_id = self.decode_generation;
+
         self.clear_split_preview();
         self.folder_children_cache.clear();
         self.expanded_folder_dirs.clear();
@@ -1330,39 +1386,81 @@ impl GlimpseViewer {
         self.show_tree_sidebar = true;
         self.error_message = None;
         self.status_notice = None;
+        self.loading_target = None;
+        self.fast_preview_path = None;
 
         let Some(path) = self.current_path().cloned() else {
             self.document = None;
             return;
         };
 
-        let plugins = self.plugin_snapshot();
-        match decode_with_redirects(
-            &path,
-            &self.registry,
-            &plugins,
-            &self.plugin_host,
-            &self.cache,
-            3,
-        ) {
-            Ok(doc) => {
-                window.set_window_title(&format!("Glimpse — {}", doc.title));
-                if let PreviewBody::Archive { entries, .. } = &doc.body {
-                    self.expanded_archive_dirs = default_expanded_archive_dirs(entries);
-                }
-                self.prepare_document_surfaces(&doc, Some(&path), window, cx);
-                self.document = Some(doc);
-                self.refresh_search_matches();
-                self.spawn_preloader();
-            }
+        let probe = match FileProbe::from_path(&path) {
+            Ok(p) => p,
             Err(err) => {
                 self.document = None;
                 self.error_message = Some(err.to_string());
+                return;
             }
+        };
+
+        let cache_key = CacheKey::from_probe(&probe);
+        if let Some(hit) = self.cache.get(&cache_key) {
+            self.apply_loaded_document(hit, &path, false, window, cx);
+            self.spawn_preloader();
+            return;
         }
+
+        // Progressive First Frame: render readable plain text (<32 KiB) or a crisp loading card
+        // synchronously in <15ms while disposable `glimpse-worker` runs full plugin/syntax decode.
+        if let Some(fast_doc) = try_build_fast_text_preview(&probe) {
+            self.fast_preview_path = Some(path.clone());
+            self.apply_loaded_document(Arc::new(fast_doc), &path, false, window, cx);
+        } else {
+            self.document = None;
+            self.loading_target = Some((probe.file_name.clone(), probe.file_size, probe.is_dir));
+            window.set_window_title(&format!("Glimpse — {}", probe.file_name));
+        }
+
+        let worker = self.worker.clone();
+        let cache = self.cache.clone();
+        let path_bg = path.clone();
+
+        cx.spawn_in(window, async move |weak_self, cx| {
+            let decoded = cx
+                .background_executor()
+                .spawn(async move {
+                    let doc = worker.decode(&path_bg, 3)?;
+                    let arc = Arc::new(doc);
+                    cache.insert(cache_key, arc.clone());
+                    Ok::<Arc<PreviewDocument>, anyhow::Error>(arc)
+                })
+                .await;
+
+            let _ = weak_self.update_in(cx, |this, window, cx| {
+                if this.decode_generation != gen_id || !this.visible {
+                    return;
+                }
+                this.loading_target = None;
+                match decoded {
+                    Ok(doc) => {
+                        let preserve_scroll =
+                            this.fast_preview_path.take().as_deref() == Some(path.as_path());
+                        this.apply_loaded_document(doc, &path, preserve_scroll, window, cx);
+                        this.spawn_preloader();
+                    }
+                    Err(err) => {
+                        this.document = None;
+                        this.fast_preview_path = None;
+                        this.error_message = Some(err.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
-    /// Toggles a subdirectory inside the IDE Folder tree, lazily loading children via the Folder plugin.
+    /// Toggles a subdirectory inside the IDE Folder tree, lazily loading children via `glimpse-worker`.
     fn toggle_folder_dir(&mut self, dir_path: PathBuf, cx: &mut Context<Self>) {
         if self.expanded_folder_dirs.contains(&dir_path) {
             self.expanded_folder_dirs.remove(&dir_path);
@@ -1370,20 +1468,12 @@ impl GlimpseViewer {
             return;
         }
 
-        if !self.folder_children_cache.contains_key(&dir_path) {
-            let plugins = self.plugin_snapshot();
-            if let Ok(doc) = decode_with_redirects(
-                &dir_path,
-                &self.registry,
-                &plugins,
-                &self.plugin_host,
-                &self.cache,
-                1,
-            ) && let PreviewBody::Folder { entries, .. } = &doc.body
-            {
-                self.folder_children_cache
-                    .insert(dir_path.clone(), entries.clone());
-            }
+        if !self.folder_children_cache.contains_key(&dir_path)
+            && let Ok(doc) = decode_via_worker_cached(&dir_path, &self.worker, &self.cache, 1)
+            && let PreviewBody::Folder { entries, .. } = &doc.body
+        {
+            self.folder_children_cache
+                .insert(dir_path.clone(), entries.clone());
         }
         self.expanded_folder_dirs.insert(dir_path);
         cx.notify();
@@ -1398,31 +1488,58 @@ impl GlimpseViewer {
     ) {
         self.clear_split_preview();
         self.status_notice = None;
-        let plugins = self.plugin_snapshot();
-        match decode_with_redirects(
-            &file_path,
-            &self.registry,
-            &plugins,
-            &self.plugin_host,
-            &self.cache,
-            3,
-        ) {
-            Ok(doc) => {
-                window.set_window_title(&format!("Glimpse — {}", doc.title));
+        let split_gen = self.split_decode_generation;
+
+        if let Ok(probe) = FileProbe::from_path(&file_path) {
+            let key = CacheKey::from_probe(&probe);
+            if let Some(hit) = self.cache.get(&key) {
+                window.set_window_title(&format!("Glimpse — {}", hit.title));
                 self.split_selected_file = Some(file_path.clone());
-                self.prepare_document_surfaces(&doc, Some(&file_path), window, cx);
-                self.split_doc = Some(doc);
+                self.prepare_document_surfaces(&hit, Some(&file_path), window, cx);
+                self.split_doc = Some(hit);
                 self.refresh_search_matches();
-            }
-            Err(err) => {
-                self.status_notice = Some(err.to_string());
+                cx.notify();
+                return;
             }
         }
+
+        self.split_selected_file = Some(file_path.clone());
+        let worker = self.worker.clone();
+        let cache = self.cache.clone();
+        let path_bg = file_path.clone();
+
+        cx.spawn_in(window, async move |weak_self, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { decode_via_worker_cached(&path_bg, &worker, &cache, 3) })
+                .await;
+
+            let _ = weak_self.update_in(cx, |this, window, cx| {
+                if this.split_decode_generation != split_gen || !this.visible {
+                    return;
+                }
+                match result {
+                    Ok(doc) => {
+                        window.set_window_title(&format!("Glimpse — {}", doc.title));
+                        this.split_selected_file = Some(file_path.clone());
+                        this.prepare_document_surfaces(&doc, Some(&file_path), window, cx);
+                        this.split_doc = Some(doc);
+                        this.refresh_search_matches();
+                    }
+                    Err(err) => {
+                        this.split_selected_file = None;
+                        this.status_notice = Some(err.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
         cx.notify();
     }
 
-    /// Extracts an inner archive file via the Archive plugin's `ExtractEntry` C-ABI and opens it
-    /// in the right-hand IDE split preview pane via the unified plugin pipeline.
+    /// Extracts an inner archive file via the Archive plugin in `glimpse-worker` and opens it
+    /// in the right-hand IDE split preview pane.
     fn open_archive_entry_in_split(
         &mut self,
         entry_path: String,
@@ -1432,26 +1549,39 @@ impl GlimpseViewer {
         let Some(archive_path) = self.current_path().cloned() else {
             return;
         };
-        let plugins = self.plugin_snapshot();
-        let cancel = CancelToken::new();
+        self.clear_split_preview();
+        self.status_notice = None;
+        let split_gen = self.split_decode_generation;
+        self.split_selected_archive_entry = Some(entry_path.clone());
 
-        match plugins.try_extract_archive_entry(
-            &self.plugin_host,
-            &archive_path,
-            &entry_path,
-            &cancel,
-        ) {
-            Ok(temp_file) => {
-                self.clear_split_preview();
-                match decode_with_redirects(
-                    &temp_file,
-                    &self.registry,
-                    &plugins,
-                    &self.plugin_host,
-                    &self.cache,
-                    2,
-                ) {
-                    Ok(mut doc) => {
+        let worker = self.worker.clone();
+        let cache = self.cache.clone();
+        let entry_bg = entry_path.clone();
+
+        cx.spawn_in(window, async move |weak_self, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let temp_file = worker.extract_archive_entry(&archive_path, &entry_bg)?;
+                    match decode_via_worker_cached(&temp_file, &worker, &cache, 2) {
+                        Ok(doc) => Ok((temp_file, doc)),
+                        Err(err) => {
+                            let _ = fs::remove_file(&temp_file);
+                            Err(err)
+                        }
+                    }
+                })
+                .await;
+
+            let _ = weak_self.update_in(cx, |this, window, cx| {
+                if this.split_decode_generation != split_gen || !this.visible {
+                    if let Ok((tmp, _)) = result {
+                        let _ = fs::remove_file(tmp);
+                    }
+                    return;
+                }
+                match result {
+                    Ok((temp_file, mut doc)) => {
                         let clean_name = entry_path
                             .rsplit(['/', '\\'])
                             .next()
@@ -1459,28 +1589,24 @@ impl GlimpseViewer {
                             .to_string();
                         Arc::make_mut(&mut doc).title = clean_name.clone();
                         window.set_window_title(&format!("Glimpse — {clean_name}"));
-                        self.split_selected_archive_entry = Some(entry_path);
-                        self.split_temp_file = Some(temp_file.clone());
-                        self.prepare_document_surfaces(&doc, Some(&temp_file), window, cx);
-                        self.split_doc = Some(doc);
-                        self.refresh_search_matches();
+                        this.split_selected_archive_entry = Some(entry_path);
+                        this.split_temp_file = Some(temp_file.clone());
+                        this.prepare_document_surfaces(&doc, Some(&temp_file), window, cx);
+                        this.split_doc = Some(doc);
+                        this.refresh_search_matches();
                     }
                     Err(err) => {
-                        let _ = fs::remove_file(&temp_file);
-                        self.status_notice = Some(format!(
+                        this.split_selected_archive_entry = None;
+                        this.status_notice = Some(format!(
                             "{}: {err}",
-                            self.locale.strings().toast_archive_error
+                            this.locale.strings().toast_archive_error
                         ));
                     }
                 }
-            }
-            Err(err) => {
-                self.status_notice = Some(format!(
-                    "{}: {err}",
-                    self.locale.strings().toast_archive_error
-                ));
-            }
-        }
+                cx.notify();
+            });
+        })
+        .detach();
         cx.notify();
     }
 
@@ -1516,13 +1642,7 @@ impl GlimpseViewer {
             3 => "rotate_270",
             _ => "rotate_0",
         };
-        let Ok(probe) = FileProbe::from_path(&target_path) else {
-            return;
-        };
-        let plugins = self.plugin_snapshot();
-        if let Some(rotated_doc) =
-            plugins.try_run_format_action(&self.plugin_host, &probe, action_id, &CancelToken::new())
-        {
+        if let Ok(rotated_doc) = self.worker.run_action(&target_path, action_id) {
             self.image_rotation_quarters = next_q;
             self.image_pan = (0.0, 0.0);
             if let PreviewBody::Image {
@@ -1554,13 +1674,7 @@ impl GlimpseViewer {
         let Some(path) = self.active_display_path() else {
             return;
         };
-        let Ok(probe) = FileProbe::from_path(&path) else {
-            return;
-        };
-        let plugins = self.plugin_snapshot();
-        if let Some(updated_doc) =
-            plugins.try_run_format_action(&self.plugin_host, &probe, action_id, &CancelToken::new())
-        {
+        if let Ok(updated_doc) = self.worker.run_action(&path, action_id) {
             window.set_window_title(&format!("Glimpse — {}", updated_doc.title));
             self.prepare_document_surfaces(&updated_doc, Some(&path), window, cx);
             let arc_doc = Arc::new(updated_doc);
@@ -1938,17 +2052,19 @@ impl GlimpseViewer {
         if neighbors.is_empty() {
             return;
         }
-        let registry = self.registry.clone();
-        let plugins = self.plugin_snapshot();
-        let plugin_host = self.plugin_host.clone();
+        let gen_id = self.preload_generation.fetch_add(1, Ordering::Relaxed) + 1;
+        let preload_gen = self.preload_generation.clone();
+        let worker = self.preloader_worker.clone();
         let cache = self.cache.clone();
 
         let _ = std::thread::Builder::new()
             .name("glimpse-preloader".to_string())
             .spawn(move || {
                 for path in neighbors.into_iter().take(2) {
-                    let _ =
-                        decode_with_redirects(&path, &registry, &plugins, &plugin_host, &cache, 2);
+                    if preload_gen.load(Ordering::Relaxed) != gen_id {
+                        break;
+                    }
+                    let _ = decode_via_worker_cached(&path, &worker, &cache, 2);
                 }
             });
     }
@@ -1961,10 +2077,9 @@ impl GlimpseViewer {
         let s = self.locale.strings();
         match install_package(&pkg_path, &plugins_dir) {
             Ok(installed) => {
-                let fresh = load_plugin_registry();
-                if let Ok(mut guard) = self.plugins.write() {
-                    *guard = fresh;
-                }
+                self.cache.clear();
+                self.worker.reload_plugins();
+                self.preloader_worker.reload_plugins();
                 self.status_notice = Some(format!(
                     "{} ({} v{})",
                     s.toast_plugin_installed, installed.manifest.name, installed.manifest.version
@@ -3410,6 +3525,48 @@ impl GlimpseViewer {
         }
 
         let Some(doc) = &self.document else {
+            if let Some((name, size, is_dir)) = &self.loading_target {
+                let mut loading_card = div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .w_full()
+                    .h_full()
+                    .items_center()
+                    .justify_center()
+                    .p_6()
+                    .gap_2()
+                    .child(render_file_icon(name, *is_dir, false, cx))
+                    .child(
+                        div()
+                            .text_base()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(name.clone()),
+                    );
+                if !is_dir {
+                    loading_card = loading_card.child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(format!("{} · {}", format_bytes(*size), s.loading_preview)),
+                    );
+                } else {
+                    loading_card = loading_card.child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(s.loading_preview),
+                    );
+                }
+                return self.mount_islands(
+                    vec![IslandPane::center(
+                        "loading",
+                        loading_card.into_any_element(),
+                    )],
+                    cx,
+                );
+            }
+
             let empty_card = div()
                 .flex()
                 .flex_col()
@@ -3939,6 +4096,7 @@ impl Render for GlimpseViewer {
                 cx.on_next_frame(window, move |this, _window, cx| {
                     if this.reveal_generation == hide_gen && !this.visible {
                         native_platform().hide_overlay(this.raw_hwnd);
+                        native_platform().trim_working_set();
                         #[cfg(target_os = "macos")]
                         cx.hide();
                         let _ = cx;
@@ -3966,12 +4124,18 @@ impl Render for GlimpseViewer {
         let active_doc = self.active_doc();
         let title = active_doc
             .map(|d| d.title.clone())
+            .or_else(|| self.loading_target.as_ref().map(|(n, _, _)| n.clone()))
             .unwrap_or_else(|| "Glimpse".to_string());
-        let subtitle = active_doc.and_then(|d| d.subtitle.clone());
-        let is_dir_title = matches!(
-            active_doc.map(|d| &d.body),
-            Some(PreviewBody::Folder { .. })
-        );
+        let subtitle = active_doc.and_then(|d| d.subtitle.clone()).or_else(|| {
+            self.loading_target
+                .as_ref()
+                .and_then(|(_, size, is_dir)| (!is_dir).then(|| format_bytes(*size)))
+        });
+        let is_dir_title = match active_doc.map(|d| &d.body) {
+            Some(PreviewBody::Folder { .. }) => true,
+            Some(_) => false,
+            None => self.loading_target.as_ref().is_some_and(|(_, _, d)| *d),
+        };
 
         let is_image = matches!(active_doc.map(|d| &d.body), Some(PreviewBody::Image { .. }));
         let is_pdf = matches!(active_doc.map(|d| &d.body), Some(PreviewBody::Pdf { .. }));
@@ -4922,37 +5086,12 @@ fn resolve_navigation_list(initial_paths: Vec<PathBuf>) -> (Vec<PathBuf>, usize)
     }
 }
 
-/// Decodes a path through the unified plugin pipeline, following `PreviewBody::Redirect`
-/// (e.g. `.lnk` Windows shortcuts) up to `max_redirects` hops.
-fn decode_with_redirects(
+/// Decodes a path through the disposable `glimpse-worker` subprocess with `PreviewCache` reuse.
+fn decode_via_worker_cached(
     path: &Path,
-    registry: &DecoderRegistry,
-    plugins: &PluginRegistry,
-    plugin_host: &PluginHost,
+    worker: &WorkerClient,
     cache: &PreviewCache,
     max_redirects: u8,
-) -> anyhow::Result<Arc<PreviewDocument>> {
-    let mut current_path = path.to_path_buf();
-    for _ in 0..=max_redirects {
-        let doc = decode_with_cache(&current_path, registry, plugins, plugin_host, cache)?;
-        if let PreviewBody::Redirect { target_path, .. } = &doc.body {
-            let next = PathBuf::from(target_path);
-            if next.exists() && next != current_path {
-                current_path = next;
-                continue;
-            }
-        }
-        return Ok(doc);
-    }
-    decode_with_cache(&current_path, registry, plugins, plugin_host, cache)
-}
-
-fn decode_with_cache(
-    path: &Path,
-    registry: &DecoderRegistry,
-    plugins: &PluginRegistry,
-    plugin_host: &PluginHost,
-    cache: &PreviewCache,
 ) -> anyhow::Result<Arc<PreviewDocument>> {
     let probe = FileProbe::from_path(path)?;
     let key = CacheKey::from_probe(&probe);
@@ -4960,28 +5099,85 @@ fn decode_with_cache(
         return Ok(hit);
     }
 
-    let cancel = CancelToken::new();
-    let core_prio = registry
-        .match_decoder(&probe)
-        .map(|d| d.priority())
-        .unwrap_or(i32::MIN);
-
-    let mut doc = if let Some(plugin_doc) =
-        plugins.try_render_format(plugin_host, &probe, core_prio.saturating_add(1), &cancel)
-    {
-        plugin_doc
-    } else {
-        registry.decode(&probe, &cancel)?
-    };
-
-    let extra_props = plugins.collect_inspector_properties(plugin_host, &probe, &cancel);
-    if !extra_props.is_empty() {
-        doc.properties.extend(extra_props);
-    }
-
-    let doc = Arc::new(doc);
+    let doc = Arc::new(worker.decode(path, max_redirects)?);
     cache.insert(key, doc.clone());
     Ok(doc)
+}
+
+/// Returns `true` for code/config/plain-text files that benefit from an instant <=32 KiB
+/// synchronous Frame 1 preview while `glimpse-worker` computes full charset/syntax highlights.
+/// Rich document formats (Markdown, HTML, SVG, CSV, shortcuts, packages) skip the plain-text
+/// pass and display the lightweight loading card until their structured render arrives.
+fn is_fast_plain_text_candidate(probe: &FileProbe) -> bool {
+    if probe.is_dir || probe.looks_binary() {
+        return false;
+    }
+    // Skip files with a detected binary/rich MIME (e.g., images, archives, PDFs, audio, fonts).
+    if let Some(mime) = probe.mime.as_deref()
+        && !mime.starts_with("text/")
+        && mime != "application/json"
+        && mime != "application/xml"
+    {
+        return false;
+    }
+
+    match probe.extension.as_deref() {
+        None => true,
+        Some(
+            "md" | "markdown" | "mdx" | "mdown" | "mkd" | "html" | "htm" | "xhtml" | "mhtml"
+            | "mht" | "url" | "lnk" | "svg" | "csv" | "tsv" | "glimpseplugin" | "pdf" | "png"
+            | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "ico" | "tif" | "tiff" | "psd" | "zip"
+            | "7z" | "tar" | "gz" | "bz2" | "xz" | "zst" | "rar" | "ttf" | "otf" | "ttc" | "woff"
+            | "woff2" | "wav" | "flac" | "mp3" | "ogg" | "m4a" | "xlsx" | "xls" | "ods" | "xmind",
+        ) => false,
+        Some(_) => true,
+    }
+}
+
+fn try_build_fast_text_preview(probe: &FileProbe) -> Option<PreviewDocument> {
+    if !is_fast_plain_text_candidate(probe) {
+        return None;
+    }
+    // UTF-16 BOM files are decoded accurately by the text plugin's charset detector.
+    if probe.header_bytes.starts_with(&[0xFF, 0xFE])
+        || probe.header_bytes.starts_with(&[0xFE, 0xFF])
+    {
+        return None;
+    }
+
+    let mut buf = Vec::new();
+    let file = fs::File::open(&probe.path).ok()?;
+    file.take(FAST_TEXT_PREVIEW_BYTES as u64)
+        .read_to_end(&mut buf)
+        .ok()?;
+
+    let truncated = probe.file_size > FAST_TEXT_PREVIEW_BYTES as u64;
+    if truncated && let Some(last_nl) = buf.iter().rposition(|&b| b == b'\n') {
+        buf.truncate(last_nl);
+    }
+
+    let raw = std::str::from_utf8(&buf).ok()?;
+    let content = raw.strip_prefix('\u{FEFF}').unwrap_or(raw).to_string();
+    let subtitle = format!("{} · UTF-8", format_bytes(probe.file_size));
+
+    Some(PreviewDocument {
+        title: probe.file_name.clone(),
+        subtitle: Some(subtitle),
+        decoder_id: "fast-text".to_string(),
+        body: PreviewBody::Text {
+            content,
+            encoding: "UTF-8".to_string(),
+            language_hint: probe.extension.clone(),
+            highlighted_lines: None,
+            truncated,
+            total_bytes: probe.file_size,
+        },
+        properties: vec![
+            PropertyItem::new("Size", format_bytes(probe.file_size)),
+            PropertyItem::new("Encoding", "UTF-8"),
+        ],
+        actions: Vec::new(),
+    })
 }
 
 fn spawn_viewer_ipc_listener(server: IpcServer) -> Arc<AsyncIpcQueue> {
