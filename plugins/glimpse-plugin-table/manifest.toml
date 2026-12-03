@@ -1,0 +1,16 @@
+id = "dev.glimpse.table"
+name = "Spreadsheet & CSV Viewer"
+version = "0.1.0"
+description = "Multi-sheet table preview for CSV, TSV, Excel (.xlsx/.xls/.xlsm), and ODS"
+kind = "format"
+priority = 52
+runtime = "native"
+entry_windows = "glimpse_plugin_table.dll"
+entry_macos = "libglimpse_plugin_table.dylib"
+entry_linux = "libglimpse_plugin_table.so"
+extensions = ["csv", "tsv", "xlsx", "xls", "xlsm", "xlsb", "ods"]
+mime_prefixes = []
+match_directories = false
+match_extensionless = false
+supports_archive_extract = false
+permissions = ["read_target_file"]

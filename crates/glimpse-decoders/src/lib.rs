@@ -1,51 +1,100 @@
+#[cfg(feature = "archive")]
 pub mod archive;
+#[cfg(feature = "audio")]
 pub mod audio;
 pub mod fallback;
+#[cfg(feature = "folder")]
 pub mod folder;
+#[cfg(feature = "font")]
 pub mod font;
+#[cfg(feature = "text")]
 pub mod highlight;
+#[cfg(feature = "html")]
+pub mod html;
+#[cfg(feature = "image")]
 pub mod image;
+#[cfg(feature = "markdown")]
 pub mod markdown;
+#[cfg(feature = "pdf")]
 pub mod pdf;
 pub mod plugin_package;
+#[cfg(feature = "table")]
 pub mod table;
+#[cfg(feature = "text")]
 pub mod text;
+#[cfg(feature = "design")]
 pub mod thumbnail;
 
 use glimpse_core::{AppConfig, DecoderRegistry};
 
+#[cfg(feature = "archive")]
 pub use archive::{ArchiveDecoder, extract_archive_entry_to_temp};
+#[cfg(feature = "audio")]
 pub use audio::AudioDecoder;
 pub use fallback::HexFallbackDecoder;
+#[cfg(feature = "folder")]
 pub use folder::FolderDecoder;
+#[cfg(feature = "font")]
 pub use font::FontDecoder;
-pub use image::ImageDecoder;
+#[cfg(feature = "html")]
+pub use html::HtmlDecoder;
+#[cfg(feature = "image")]
+pub use image::{ImageDecoder, decode_rotated_image};
+#[cfg(feature = "markdown")]
 pub use markdown::MarkdownDecoder;
+#[cfg(feature = "pdf")]
 pub use pdf::PdfDecoder;
 pub use plugin_package::PluginPackageDecoder;
+#[cfg(feature = "table")]
 pub use table::TableDecoder;
+#[cfg(feature = "text")]
 pub use text::TextDecoder;
+#[cfg(feature = "design")]
 pub use thumbnail::DesignThumbnailDecoder;
 
-/// Builds the default registry of built-in Glimpse decoders ordered by priority.
-pub fn default_registry(config: &AppConfig) -> DecoderRegistry {
+/// Minimal microkernel core registry bundled inside `glimpse-viewer`:
+/// contains ONLY `.glimpseplugin` package installation preview and the
+/// unknown-file Hex/Info fallback. All 11 format viewers run as independent
+/// native `.dll`/`.dylib` plugins discovered at runtime.
+pub fn core_registry() -> DecoderRegistry {
     let mut registry = DecoderRegistry::new();
     registry.register(PluginPackageDecoder);
-    registry.register(DesignThumbnailDecoder);
-    registry.register(PdfDecoder);
-    registry.register(FontDecoder);
-    registry.register(AudioDecoder);
-    registry.register(ImageDecoder);
-    registry.register(MarkdownDecoder);
-    registry.register(TableDecoder);
-    registry.register(ArchiveDecoder);
-    registry.register(TextDecoder::new(config.max_text_preview_bytes));
-    registry.register(FolderDecoder);
     registry.register(HexFallbackDecoder);
     registry
 }
 
-#[cfg(test)]
+/// Builds a registry containing all enabled decoders (used for tests and CLI fallback).
+pub fn default_registry(config: &AppConfig) -> DecoderRegistry {
+    let mut registry = core_registry();
+    let _ = config;
+
+    #[cfg(feature = "design")]
+    registry.register(DesignThumbnailDecoder);
+    #[cfg(feature = "pdf")]
+    registry.register(PdfDecoder);
+    #[cfg(feature = "font")]
+    registry.register(FontDecoder);
+    #[cfg(feature = "audio")]
+    registry.register(AudioDecoder);
+    #[cfg(feature = "image")]
+    registry.register(ImageDecoder);
+    #[cfg(feature = "html")]
+    registry.register(HtmlDecoder);
+    #[cfg(feature = "markdown")]
+    registry.register(MarkdownDecoder);
+    #[cfg(feature = "table")]
+    registry.register(TableDecoder);
+    #[cfg(feature = "archive")]
+    registry.register(ArchiveDecoder);
+    #[cfg(feature = "text")]
+    registry.register(TextDecoder::new(config.max_text_preview_bytes));
+    #[cfg(feature = "folder")]
+    registry.register(FolderDecoder);
+
+    registry
+}
+
+#[cfg(all(test, feature = "all"))]
 mod tests {
     use super::*;
     use glimpse_core::{CancelToken, FileProbe, PreviewBody};

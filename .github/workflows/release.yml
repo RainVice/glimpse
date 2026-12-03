@@ -22,17 +22,28 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
 
-      - name: Build release binaries
+      - name: Build microkernel binaries (daemon + viewer with zero format decoders)
         run: cargo build --release -p glimpse-daemon -p glimpse-viewer
 
-      - name: Stage Windows app layout (single Glimpse.exe entry)
+      - name: Build all 11 official native plugins
+        run: cargo build --release --workspace --exclude glimpse-cli --exclude glimpse-daemon --exclude glimpse-viewer
+
+      - name: Stage Windows app layout (single Glimpse.exe + 11 native plugins)
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force -Path dist/app/bin, dist/app/assets | Out-Null
+          New-Item -ItemType Directory -Force -Path dist/app/bin, dist/app/assets, dist/app/plugins | Out-Null
           Copy-Item target/release/glimpse-daemon.exe dist/app/Glimpse.exe
           Copy-Item target/release/glimpse-viewer.exe dist/app/bin/glimpse-viewer.exe
           Copy-Item assets/glimpse.ico dist/app/assets/glimpse.ico
           Copy-Item README.md, LICENSE-MIT, LICENSE-APACHE dist/app/
+
+          $plugins = @("folder","text","image","archive","markdown","html","font","pdf","table","audio","design")
+          foreach ($p in $plugins) {
+            $dst = "dist/app/plugins/dev.glimpse.$p"
+            New-Item -ItemType Directory -Force -Path $dst | Out-Null
+            Copy-Item "plugins/glimpse-plugin-$p/manifest.toml" "$dst/manifest.toml"
+            Copy-Item "target/release/glimpse_plugin_$p.dll" "$dst/glimpse_plugin_$p.dll"
+          }
 
       - name: Build Windows Installer (Glimpse-Setup-x64.exe)
         shell: pwsh
@@ -70,15 +81,25 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
 
-      - name: Build release binaries
+      - name: Build microkernel binaries (daemon + viewer with zero format decoders)
         run: cargo build --release -p glimpse-daemon -p glimpse-viewer
 
-      - name: Bundle Glimpse.app and create drag-to-Applications DMG
+      - name: Build all 11 official native plugins
+        run: cargo build --release --workspace --exclude glimpse-cli --exclude glimpse-daemon --exclude glimpse-viewer
+
+      - name: Bundle Glimpse.app (with 11 official native plugins) and create DMG
         run: |
           APP_DIR="dist/dmg_root/Glimpse.app"
-          mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
+          mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources/plugins"
           cp target/release/glimpse-viewer "$APP_DIR/Contents/MacOS/glimpse-viewer"
           cp target/release/glimpse-daemon "$APP_DIR/Contents/MacOS/glimpse-daemon"
+
+          for p in folder text image archive markdown html font pdf table audio design; do
+            DST="$APP_DIR/Contents/Resources/plugins/dev.glimpse.$p"
+            mkdir -p "$DST"
+            cp "plugins/glimpse-plugin-$p/manifest.toml" "$DST/manifest.toml"
+            cp "target/release/libglimpse_plugin_$p.dylib" "$DST/libglimpse_plugin_$p.dylib"
+          done
 
           # Generate native macOS .icns from assets/glimpse-256.png
           ICONSET="dist/Glimpse.iconset"

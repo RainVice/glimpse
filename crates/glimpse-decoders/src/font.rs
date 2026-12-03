@@ -99,6 +99,13 @@ impl Decoder for FontDecoder {
             format_bytes(probe.file_size)
         );
 
+        const MAX_EMBED_FONT_BYTES: usize = 24 * 1024 * 1024;
+        let font_bytes = if data.len() <= MAX_EMBED_FONT_BYTES {
+            Some(data)
+        } else {
+            None
+        };
+
         Ok(PreviewDocument {
             title: full_name.clone(),
             subtitle: Some(subtitle),
@@ -113,6 +120,7 @@ impl Decoder for FontDecoder {
                 is_italic,
                 is_monospace,
                 has_cjk,
+                font_bytes,
             },
             properties,
             actions: Vec::new(),

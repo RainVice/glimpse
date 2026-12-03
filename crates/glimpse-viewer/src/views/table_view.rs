@@ -96,8 +96,9 @@ pub fn render_table_view(
         .flex()
         .flex_col()
         .flex_1()
-        .size_full()
+        .min_w(px(0.0))
         .min_h(px(0.0))
+        .h_full()
         .bg(surface_bg);
 
     if let Some(tabs) = sheet_tabs {
@@ -125,7 +126,8 @@ pub fn render_table_view(
         .child(
             div()
                 .flex_1()
-                .size_full()
+                .w_full()
+                .min_w(px(0.0))
                 .min_h(px(0.0))
                 .child(table)
                 .overflow_scrollbar()

@@ -24,6 +24,9 @@ pub fn render_pdf_view(
         return div()
             .flex()
             .flex_1()
+            .min_w(px(0.0))
+            .min_h(px(0.0))
+            .h_full()
             .items_center()
             .justify_center()
             .text_sm()
@@ -36,6 +39,9 @@ pub fn render_pdf_view(
         return div()
             .flex()
             .flex_1()
+            .min_w(px(0.0))
+            .min_h(px(0.0))
+            .h_full()
             .items_center()
             .justify_center()
             .text_sm()
@@ -51,7 +57,8 @@ pub fn render_pdf_view(
             let scaled_h = (page_meta.height as f32 * scale * 0.65).max(160.0);
             div()
                 .flex_1()
-                .size_full()
+                .w_full()
+                .min_w(px(0.0))
                 .min_h(px(0.0))
                 .p_4()
                 .child(
@@ -75,19 +82,24 @@ pub fn render_pdf_view(
         None => div()
             .flex()
             .flex_1()
-            .size_full()
+            .w_full()
+            .min_w(px(0.0))
+            .min_h(px(0.0))
             .items_center()
             .justify_center()
             .p_3()
             .overflow_hidden()
             .child(
                 div()
-                    .size_full()
+                    .w_full()
+                    .h_full()
                     .flex()
                     .items_center()
                     .justify_center()
                     .child(
                         img(image.clone())
+                            .max_w_full()
+                            .max_h_full()
                             .size_full()
                             .object_fit(ObjectFit::Contain),
                     ),
@@ -113,8 +125,10 @@ pub fn render_pdf_view(
         .flex()
         .flex_col()
         .flex_1()
-        .size_full()
+        .min_w(px(0.0))
         .min_h(px(0.0))
+        .h_full()
+        .overflow_hidden()
         .child(sheet_canvas)
         .child(
             div().flex().flex_row().justify_center().pb_2().child(

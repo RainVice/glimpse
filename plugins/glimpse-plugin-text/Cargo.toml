@@ -1,0 +1,15 @@
+[package]
+name = "glimpse-plugin-text"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Syntax highlighting for 70+ code & config formats (TOML, CONF, ISS, JSONL, Rust, TS, etc.) with auto charset detection"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+glimpse-core.workspace = true
+glimpse-decoders = { workspace = true, default-features = false, features = ["text"] }
+glimpse-plugin-sdk.workspace = true

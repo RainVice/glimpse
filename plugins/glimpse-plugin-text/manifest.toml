@@ -1,0 +1,16 @@
+id = "dev.glimpse.text"
+name = "Text & Code Viewer"
+version = "0.1.0"
+description = "Syntax highlighting for 70+ code & config formats (TOML, CONF, ISS, JSONL, Rust, TS, etc.) with auto charset detection"
+kind = "format"
+priority = 20
+runtime = "native"
+entry_windows = "glimpse_plugin_text.dll"
+entry_macos = "libglimpse_plugin_text.dylib"
+entry_linux = "libglimpse_plugin_text.so"
+extensions = ["txt", "rs", "toml", "lock", "json", "jsonc", "jsonl", "ndjson", "jsonlines", "yaml", "yml", "xml", "plist", "xaml", "csproj", "css", "scss", "sass", "less", "js", "jsx", "mjs", "cjs", "ts", "tsx", "mts", "cts", "vue", "svelte", "astro", "py", "pyi", "go", "c", "h", "cpp", "cc", "cxx", "hpp", "hxx", "cs", "java", "kt", "kts", "gradle", "swift", "zig", "lua", "rb", "php", "pl", "pm", "r", "dart", "scala", "groovy", "ex", "exs", "erl", "hs", "nix", "tf", "hcl", "proto", "graphql", "gql", "prisma", "sh", "bash", "zsh", "fish", "ps1", "psm1", "psd1", "bat", "cmd", "vbs", "sql", "ini", "cfg", "conf", "cnf", "inf", "iss", "env", "properties", "editorconfig", "reg", "desktop", "service", "log", "diff", "patch", "cmake", "gitignore", "dockerignore", "gitconfig", "npmrc", "dockerfile", "makefile"]
+mime_prefixes = ["text/"]
+match_directories = false
+match_extensionless = true
+supports_archive_extract = false
+permissions = ["read_target_file"]

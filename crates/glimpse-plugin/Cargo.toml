@@ -10,6 +10,7 @@ description = "Lazy manifest-first plugin registry, .glimpseplugin installer, an
 anyhow.workspace = true
 glimpse-core.workspace = true
 glimpse-plugin-sdk.workspace = true
+libloading.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
 wasmi.workspace = true

@@ -58,6 +58,26 @@ impl Locale {
         }
     }
 
+    /// Resolves active locale from persisted config override (or OS display language when `None`).
+    pub fn from_config_or_system(config: &crate::AppConfig) -> Self {
+        if let Some(tag) = config.language.as_deref()
+            && let Some(locale) = Self::from_tag(tag)
+        {
+            return locale;
+        }
+        Self::detect_system()
+    }
+
+    /// Canonical BCP-47 tag saved into `config.toml`.
+    pub const fn to_config_tag(self) -> &'static str {
+        match self {
+            Self::ZhCn => "zh-CN",
+            Self::ZhTw => "zh-TW",
+            Self::Ja => "ja",
+            Self::En => "en",
+        }
+    }
+
     /// Short display code shown in tooltips/badges.
     pub const fn short_code(self) -> &'static str {
         match self {
@@ -186,10 +206,19 @@ pub struct Strings {
     pub tip_open_default: &'static str,
     pub tip_language: &'static str,
     pub tip_fullscreen: &'static str,
+    pub tip_exit_fullscreen: &'static str,
     pub tip_close: &'static str,
     pub tip_close_search: &'static str,
     pub tip_expand_all: &'static str,
     pub tip_collapse_all: &'static str,
+    pub tip_copy_path: &'static str,
+    pub tip_rotate: &'static str,
+    pub tip_checkerboard: &'static str,
+    pub tip_toggle_tree_hide: &'static str,
+    pub tip_toggle_tree_show: &'static str,
+    pub tip_html_rendered: &'static str,
+    pub tip_html_source: &'static str,
+    pub tip_open_browser: &'static str,
 
     // General labels & placeholders
     pub search_placeholder: &'static str,
@@ -204,8 +233,12 @@ pub struct Strings {
     pub md_rendered: &'static str,
     pub md_source: &'static str,
     pub md_truncated: &'static str,
+    pub html_rendered: &'static str,
+    pub html_source: &'static str,
+    pub open_in_browser: &'static str,
     pub expand_all: &'static str,
     pub collapse_all: &'static str,
+    pub split_folder_hint: &'static str,
 
     // Column headers & view labels
     pub col_name: &'static str,
@@ -295,6 +328,8 @@ pub struct Strings {
     pub tray_ready_body: &'static str,
     pub tray_autostart: &'static str,
     pub tray_plugins: &'static str,
+    pub tray_language: &'static str,
+    pub tray_lang_system: &'static str,
     pub tray_quit: &'static str,
 }
 
@@ -355,11 +390,20 @@ const ZH_CN: Strings = Strings {
     tip_inspector: "文件详情面板 (Ctrl+I)",
     tip_open_default: "用系统默认程序打开 (Enter)",
     tip_language: "切换界面语言（默认跟随系统）",
-    tip_fullscreen: "全屏 / 还原窗口",
+    tip_fullscreen: "全屏显示",
+    tip_exit_fullscreen: "退出全屏",
     tip_close: "关闭预览 (Space / Esc)",
     tip_close_search: "关闭查找栏 (Esc)",
     tip_expand_all: "展开全部文件夹",
     tip_collapse_all: "折叠全部文件夹",
+    tip_copy_path: "复制完整路径",
+    tip_rotate: "顺时针旋转 90°",
+    tip_checkerboard: "切换透明棋盘格背景",
+    tip_toggle_tree_hide: "收起左侧文件树",
+    tip_toggle_tree_show: "显示左侧文件树",
+    tip_html_rendered: "切换到网页排版预览",
+    tip_html_source: "切换到 HTML 源码视图",
+    tip_open_browser: "在默认浏览器中打开",
 
     search_placeholder: "在预览中搜索... (按 Esc 退出)",
     zoom_fit: "适应",
@@ -373,11 +417,15 @@ const ZH_CN: Strings = Strings {
     md_rendered: "渲染",
     md_source: "源码",
     md_truncated: "大文件 Markdown 预览已截断显示前部内容",
+    html_rendered: "预览",
+    html_source: "源码",
+    open_in_browser: "浏览器打开",
     expand_all: "全部展开",
     collapse_all: "全部折叠",
+    split_folder_hint: "文件夹目录树（点击文件夹展开，点击文件右侧预览）",
 
     col_name: "名称",
-    col_archive_hint: "压缩包目录树（点击文件夹展开，点击文件预览）",
+    col_archive_hint: "压缩包目录树（点击文件夹展开，点击文件右侧预览）",
     col_size: "大小",
     col_packed: "压缩后",
     unit_folders: "个文件夹",
@@ -460,6 +508,8 @@ const ZH_CN: Strings = Strings {
     tray_ready_body: "在文件资源管理器或桌面选中任意文件，按空格键即可瞬间预览。",
     tray_autostart: "开机自动启动",
     tray_plugins: "打开插件目录",
+    tray_language: "界面语言 (Language)",
+    tray_lang_system: "跟随系统",
     tray_quit: "退出 Glimpse",
 };
 
@@ -484,11 +534,20 @@ const ZH_TW: Strings = Strings {
     tip_inspector: "檔案詳情面板 (Ctrl+I)",
     tip_open_default: "以預設程式開啟 (Enter)",
     tip_language: "切換介面語言（預設跟隨系統）",
-    tip_fullscreen: "全螢幕 / 還原視窗",
+    tip_fullscreen: "全螢幕顯示",
+    tip_exit_fullscreen: "退出全螢幕",
     tip_close: "關閉預覽 (Space / Esc)",
     tip_close_search: "關閉搜尋列 (Esc)",
     tip_expand_all: "展開全部資料夾",
     tip_collapse_all: "摺疊全部資料夾",
+    tip_copy_path: "複製完整路徑",
+    tip_rotate: "順時針旋轉 90°",
+    tip_checkerboard: "切換透明棋盤格背景",
+    tip_toggle_tree_hide: "收起左側檔案樹",
+    tip_toggle_tree_show: "顯示左側檔案樹",
+    tip_html_rendered: "切換至網頁排版預覽",
+    tip_html_source: "切換至 HTML 原始碼檢視",
+    tip_open_browser: "於預設瀏覽器開啟",
 
     search_placeholder: "在預覽中搜尋... (按 Esc 離開)",
     zoom_fit: "適應",
@@ -502,11 +561,15 @@ const ZH_TW: Strings = Strings {
     md_rendered: "渲染",
     md_source: "原始碼",
     md_truncated: "大型 Markdown 檔案已截斷顯示前段內容",
+    html_rendered: "預覽",
+    html_source: "原始碼",
+    open_in_browser: "瀏覽器開啟",
     expand_all: "全部展開",
     collapse_all: "全部摺疊",
+    split_folder_hint: "資料夾目錄樹（點擊資料夾展開，點擊檔案右側預覽）",
 
     col_name: "名稱",
-    col_archive_hint: "壓縮檔目錄樹（點擊資料夾展開，點擊檔案預覽）",
+    col_archive_hint: "壓縮檔目錄樹（點擊資料夾展開，點擊檔案右側預覽）",
     col_size: "大小",
     col_packed: "壓縮後",
     unit_folders: "個資料夾",
@@ -589,6 +652,8 @@ const ZH_TW: Strings = Strings {
     tray_ready_body: "在檔案總管或桌面選取任意檔案，按空白鍵即可瞬間預覽。",
     tray_autostart: "開機自動啟動",
     tray_plugins: "開啟外掛資料夾",
+    tray_language: "介面語言 (Language)",
+    tray_lang_system: "跟隨系統",
     tray_quit: "結束 Glimpse",
 };
 
@@ -613,11 +678,20 @@ const JA: Strings = Strings {
     tip_inspector: "ファイル情報パネル (Ctrl+I)",
     tip_open_default: "既定のアプリで開く (Enter)",
     tip_language: "表示言語を切り替え（既定はシステム言語）",
-    tip_fullscreen: "全画面表示の切り替え",
+    tip_fullscreen: "全画面表示",
+    tip_exit_fullscreen: "全画面表示を終了",
     tip_close: "プレビューを閉じる (Space / Esc)",
     tip_close_search: "検索バーを閉じる (Esc)",
     tip_expand_all: "すべてのフォルダを展開",
     tip_collapse_all: "すべてのフォルダを折りたたむ",
+    tip_copy_path: "フルパスをコピー",
+    tip_rotate: "時計回りに 90° 回転",
+    tip_checkerboard: "透過チェッカーボード背景を切り替え",
+    tip_toggle_tree_hide: "左側のファイルツリーを隠す",
+    tip_toggle_tree_show: "左側のファイルツリーを表示",
+    tip_html_rendered: "HTML レンダリング表示に切り替え",
+    tip_html_source: "HTML ソース表示に切り替え",
+    tip_open_browser: "既定のブラウザーで開く",
 
     search_placeholder: "プレビュー内を検索... (Esc で閉じる)",
     zoom_fit: "自動",
@@ -631,11 +705,15 @@ const JA: Strings = Strings {
     md_rendered: "表示",
     md_source: "ソース",
     md_truncated: "大きな Markdown ファイルのため先頭部分のみ表示しています",
+    html_rendered: "表示",
+    html_source: "ソース",
+    open_in_browser: "ブラウザーで開く",
     expand_all: "すべて展開",
     collapse_all: "すべて折りたたむ",
+    split_folder_hint: "フォルダツリー（フォルダで展開、ファイルで右側プレビュー）",
 
     col_name: "名前",
-    col_archive_hint: "アーカイブツリー（フォルダで展開、ファイルでプレビュー）",
+    col_archive_hint: "アーカイブツリー（フォルダで展開、ファイルで右側プレビュー）",
     col_size: "サイズ",
     col_packed: "圧縮後",
     unit_folders: "フォルダ",
@@ -718,6 +796,8 @@ const JA: Strings = Strings {
     tray_ready_body: "エクスプローラーやデスクトップでファイルを選択し、スペースキーでプレビューできます。",
     tray_autostart: "ログイン時に自動起動",
     tray_plugins: "プラグインフォルダを開く",
+    tray_language: "表示言語 (Language)",
+    tray_lang_system: "システム言語に従う",
     tray_quit: "Glimpse を終了",
 };
 
@@ -742,11 +822,20 @@ const EN: Strings = Strings {
     tip_inspector: "Toggle file inspector (Ctrl+I)",
     tip_open_default: "Open with default app (Enter)",
     tip_language: "Switch UI language (follows system by default)",
-    tip_fullscreen: "Toggle fullscreen",
+    tip_fullscreen: "Enter fullscreen",
+    tip_exit_fullscreen: "Exit fullscreen",
     tip_close: "Close preview (Space / Esc)",
     tip_close_search: "Close search bar (Esc)",
     tip_expand_all: "Expand all folders",
     tip_collapse_all: "Collapse all folders",
+    tip_copy_path: "Copy full path",
+    tip_rotate: "Rotate 90° clockwise",
+    tip_checkerboard: "Toggle transparent checkerboard",
+    tip_toggle_tree_hide: "Hide file tree sidebar",
+    tip_toggle_tree_show: "Show file tree sidebar",
+    tip_html_rendered: "Switch to rendered HTML view",
+    tip_html_source: "Switch to HTML source view",
+    tip_open_browser: "Open in default browser",
 
     search_placeholder: "Find in preview... (Esc to close)",
     zoom_fit: "Fit",
@@ -760,8 +849,12 @@ const EN: Strings = Strings {
     md_rendered: "Rendered",
     md_source: "Source",
     md_truncated: "Markdown preview truncated for large file",
+    html_rendered: "Preview",
+    html_source: "Source",
+    open_in_browser: "Open in Browser",
     expand_all: "Expand all",
     collapse_all: "Collapse all",
+    split_folder_hint: "Folder tree (click folder to expand, file to preview)",
 
     col_name: "Name",
     col_archive_hint: "Archive tree (click folder to toggle, file to preview)",
@@ -847,6 +940,8 @@ const EN: Strings = Strings {
     tray_ready_body: "Select any file in File Explorer or Desktop and press Space to preview instantly.",
     tray_autostart: "Start on login",
     tray_plugins: "Open Plugins Folder",
+    tray_language: "Language",
+    tray_lang_system: "Follow System",
     tray_quit: "Quit Glimpse",
 };
 

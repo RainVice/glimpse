@@ -1,0 +1,15 @@
+[package]
+name = "glimpse-plugin-folder"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Lazy-loading hierarchical directory tree with IDE split-pane preview"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+glimpse-core.workspace = true
+glimpse-decoders = { workspace = true, default-features = false, features = ["folder"] }
+glimpse-plugin-sdk.workspace = true

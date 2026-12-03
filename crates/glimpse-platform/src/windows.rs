@@ -49,13 +49,13 @@ use windows::Win32::{
             GetForegroundWindow, GetGUIThreadInfo, GetMessageW, GetWindowLongPtrW,
             GetWindowThreadProcessId, HHOOK, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST,
             IDI_APPLICATION, KBDLLHOOKSTRUCT, LR_DEFAULTCOLOR, LoadIconW, MF_CHECKED, MF_DISABLED,
-            MF_GRAYED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, PostQuitMessage, RegisterClassW,
-            SW_HIDE, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-            SWP_SHOWWINDOW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
-            SetWindowsHookExW, ShowWindowAsync, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TrackPopupMenu,
-            TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL, WINDOW_EX_STYLE, WINDOW_STYLE,
-            WM_APP, WM_COMMAND, WM_DESTROY, WM_KEYDOWN, WM_RBUTTONUP, WNDCLASSW, WS_EX_APPWINDOW,
-            WS_EX_TOOLWINDOW,
+            MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, PostQuitMessage,
+            RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+            SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetForegroundWindow, SetWindowLongPtrW,
+            SetWindowPos, SetWindowsHookExW, ShowWindowAsync, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
+            TrackPopupMenu, TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL, WINDOW_EX_STYLE,
+            WINDOW_STYLE, WM_APP, WM_COMMAND, WM_DESTROY, WM_KEYDOWN, WM_RBUTTONUP, WNDCLASSW,
+            WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
         },
     },
 };
@@ -73,6 +73,11 @@ const WM_TRAY_ICON: u32 = WM_APP + 1;
 const MENU_AUTOSTART: usize = 1001;
 const MENU_OPEN_PLUGINS: usize = 1002;
 const MENU_QUIT: usize = 1003;
+const MENU_LANG_SYSTEM: usize = 1010;
+const MENU_LANG_ZH_CN: usize = 1011;
+const MENU_LANG_ZH_TW: usize = 1012;
+const MENU_LANG_JA: usize = 1013;
+const MENU_LANG_EN: usize = 1014;
 
 static HOOK_SENDER: OnceLock<SyncSender<HookKey>> = OnceLock::new();
 type TrayCallback = Box<dyn Fn(TrayCommand) + Send + 'static>;
@@ -315,7 +320,8 @@ impl PlatformBridge for WindowsPlatform {
                 ..Default::default()
             };
 
-            let s = glimpse_core::Locale::detect_system().strings();
+            let cfg = glimpse_core::AppConfig::load();
+            let s = glimpse_core::Locale::from_config_or_system(&cfg).strings();
             copy_utf16_str(&mut nid.szTip, s.tray_tip);
             copy_utf16_str(&mut nid.szInfoTitle, s.tray_ready_title);
             copy_utf16_str(&mut nid.szInfo, s.tray_ready_body);
@@ -491,6 +497,11 @@ unsafe extern "system" fn tray_wnd_proc(
             let cmd = match id {
                 MENU_AUTOSTART => Some(TrayCommand::ToggleAutoStart),
                 MENU_OPEN_PLUGINS => Some(TrayCommand::OpenPluginsFolder),
+                MENU_LANG_SYSTEM => Some(TrayCommand::SetLanguage(None)),
+                MENU_LANG_ZH_CN => Some(TrayCommand::SetLanguage(Some("zh-CN"))),
+                MENU_LANG_ZH_TW => Some(TrayCommand::SetLanguage(Some("zh-TW"))),
+                MENU_LANG_JA => Some(TrayCommand::SetLanguage(Some("ja"))),
+                MENU_LANG_EN => Some(TrayCommand::SetLanguage(Some("en"))),
                 MENU_QUIT => Some(TrayCommand::Quit),
                 _ => None,
             };
@@ -524,13 +535,29 @@ unsafe fn show_tray_menu(hwnd: HWND) {
         MF_UNCHECKED
     };
 
-    let s = glimpse_core::Locale::detect_system().strings();
+    let cfg = glimpse_core::AppConfig::load();
+    let s = glimpse_core::Locale::from_config_or_system(&cfg).strings();
     let to_wide =
         |text: &str| -> Vec<u16> { text.encode_utf16().chain(std::iter::once(0)).collect() };
     let w_header = to_wide(s.tray_header);
     let w_autostart = to_wide(s.tray_autostart);
     let w_plugins = to_wide(s.tray_plugins);
+    let w_language = to_wide(s.tray_language);
+    let w_lang_sys = to_wide(s.tray_lang_system);
+    let w_lang_zh_cn = to_wide("简体中文");
+    let w_lang_zh_tw = to_wide("繁體中文");
+    let w_lang_ja = to_wide("日本語");
+    let w_lang_en = to_wide("English");
     let w_quit = to_wide(s.tray_quit);
+
+    let active_tag = cfg.language.as_deref();
+    let check_for = |target: Option<&str>| {
+        if active_tag == target {
+            MF_CHECKED
+        } else {
+            MF_UNCHECKED
+        }
+    };
 
     unsafe {
         let _ = AppendMenuW(
@@ -552,6 +579,47 @@ unsafe fn show_tray_menu(hwnd: HWND) {
             MENU_OPEN_PLUGINS,
             PCWSTR(w_plugins.as_ptr()),
         );
+
+        if let Ok(lang_menu) = CreatePopupMenu() {
+            let _ = AppendMenuW(
+                lang_menu,
+                MF_STRING | check_for(None),
+                MENU_LANG_SYSTEM,
+                PCWSTR(w_lang_sys.as_ptr()),
+            );
+            let _ = AppendMenuW(lang_menu, MF_SEPARATOR, 0, PCWSTR::null());
+            let _ = AppendMenuW(
+                lang_menu,
+                MF_STRING | check_for(Some("zh-CN")),
+                MENU_LANG_ZH_CN,
+                PCWSTR(w_lang_zh_cn.as_ptr()),
+            );
+            let _ = AppendMenuW(
+                lang_menu,
+                MF_STRING | check_for(Some("zh-TW")),
+                MENU_LANG_ZH_TW,
+                PCWSTR(w_lang_zh_tw.as_ptr()),
+            );
+            let _ = AppendMenuW(
+                lang_menu,
+                MF_STRING | check_for(Some("ja")),
+                MENU_LANG_JA,
+                PCWSTR(w_lang_ja.as_ptr()),
+            );
+            let _ = AppendMenuW(
+                lang_menu,
+                MF_STRING | check_for(Some("en")),
+                MENU_LANG_EN,
+                PCWSTR(w_lang_en.as_ptr()),
+            );
+            let _ = AppendMenuW(
+                menu,
+                MF_POPUP,
+                lang_menu.0 as usize,
+                PCWSTR(w_language.as_ptr()),
+            );
+        }
+
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(menu, MF_STRING, MENU_QUIT, PCWSTR(w_quit.as_ptr()));
 

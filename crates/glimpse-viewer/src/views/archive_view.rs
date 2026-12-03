@@ -124,7 +124,6 @@ fn flatten_tree(
     search_query: &str,
     out: &mut Vec<VisibleRow>,
 ) {
-    // Sort directories first, then files, alphabetically (case-insensitive).
     let mut children: Vec<&ArchiveTreeNode> = node
         .children
         .values()
@@ -212,6 +211,7 @@ pub fn default_expanded_archive_dirs(entries: &[ArchiveEntry]) -> HashSet<String
 
 #[allow(clippy::too_many_arguments)]
 pub fn render_archive_view<FToggle, FOpen, FExpandAll, FCollapseAll>(
+    archive_title: &str,
     format: &str,
     entries: &[ArchiveEntry],
     total_entries: usize,
@@ -219,6 +219,8 @@ pub fn render_archive_view<FToggle, FOpen, FExpandAll, FCollapseAll>(
     truncated: bool,
     search_query: &str,
     expanded_dirs: &HashSet<String>,
+    selected_entry: Option<&str>,
+    compact_sidebar: bool,
     strings: &Strings,
     mut on_toggle_dir: FToggle,
     mut on_open_entry: FOpen,
@@ -234,10 +236,16 @@ where
 {
     let border = cx.theme().border.opacity(0.35);
     let muted = cx.theme().muted_foreground;
+    let primary = cx.theme().primary;
     let even_bg = cx.theme().table_even.opacity(0.42);
     let hover_bg = cx.theme().accent.opacity(0.16);
-    let match_bg = cx.theme().primary.opacity(0.12);
-    let surface_bg = cx.theme().background.opacity(0.74);
+    let active_bg = primary.opacity(0.15);
+    let match_bg = primary.opacity(0.11);
+    let surface_bg = if compact_sidebar {
+        cx.theme().secondary.opacity(0.54)
+    } else {
+        cx.theme().background.opacity(0.74)
+    };
     let head_bg = cx.theme().table_head.opacity(0.65);
 
     let mut root = ArchiveTreeNode {
@@ -256,7 +264,6 @@ where
         .iter()
         .any(|e| e.is_dir || e.path.contains('/') || e.path.contains('\\'));
 
-    // Sticky column header + compact tree expand/collapse controls
     let mut header = div()
         .flex()
         .flex_row()
@@ -271,7 +278,11 @@ where
         .text_xs()
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(muted)
-        .child(div().flex_1().truncate().child(strings.col_archive_hint));
+        .child(div().flex_1().truncate().child(if compact_sidebar {
+            archive_title.to_string()
+        } else {
+            strings.col_archive_hint.to_string()
+        }));
 
     if has_dirs {
         header = header.child(
@@ -303,21 +314,23 @@ where
         );
     }
 
-    header = header
-        .child(
-            div()
-                .w(px(84.0))
-                .flex_shrink_0()
-                .text_right()
-                .child(strings.col_size),
-        )
-        .child(
-            div()
-                .w(px(84.0))
-                .flex_shrink_0()
-                .text_right()
-                .child(strings.col_packed),
-        );
+    if !compact_sidebar {
+        header = header
+            .child(
+                div()
+                    .w(px(84.0))
+                    .flex_shrink_0()
+                    .text_right()
+                    .child(strings.col_size),
+            )
+            .child(
+                div()
+                    .w(px(84.0))
+                    .flex_shrink_0()
+                    .text_right()
+                    .child(strings.col_packed),
+            );
+    }
 
     let mut rows = div().flex().flex_col().w_full().py_1();
     let mut matched_files = 0usize;
@@ -326,13 +339,12 @@ where
         if item.is_direct_match {
             matched_files += 1;
         }
+        let is_selected = !item.is_dir && selected_entry.is_some_and(|s| s == item.full_path);
 
-        let indent = 12.0 + (item.depth as f32 * 18.0);
-        let size_str = format_bytes(item.uncompressed_size);
-        let packed_str = if item.compressed_size == 0 {
-            "—".to_string()
+        let indent = if compact_sidebar {
+            8.0 + (item.depth as f32 * 14.0)
         } else {
-            format_bytes(item.compressed_size)
+            12.0 + (item.depth as f32 * 18.0)
         };
 
         let chevron_el: AnyElement = if item.is_dir {
@@ -373,11 +385,14 @@ where
             .child(
                 div()
                     .truncate()
-                    .when(item.is_dir, |d| d.font_weight(FontWeight::MEDIUM))
+                    .when(item.is_dir || is_selected, |d| {
+                        d.font_weight(FontWeight::MEDIUM)
+                    })
+                    .when(is_selected, |d| d.text_color(primary))
                     .child(item.name.clone()),
             );
 
-        if item.is_dir && item.file_count > 0 {
+        if item.is_dir && item.file_count > 0 && !compact_sidebar {
             name_cell = name_cell.child(
                 div()
                     .px(px(5.0))
@@ -403,27 +418,39 @@ where
             .text_xs()
             .cursor_pointer()
             .hover(move |style| style.bg(hover_bg))
-            .child(name_cell)
-            .child(
-                div()
-                    .w(px(84.0))
-                    .flex_shrink_0()
-                    .text_right()
-                    .text_color(muted)
-                    .child(size_str),
-            )
-            .child(
-                div()
-                    .w(px(84.0))
-                    .flex_shrink_0()
-                    .text_right()
-                    .text_color(muted)
-                    .child(packed_str),
-            );
+            .child(name_cell);
 
-        if item.is_direct_match {
+        if !compact_sidebar {
+            let size_str = format_bytes(item.uncompressed_size);
+            let packed_str = if item.compressed_size == 0 {
+                "—".to_string()
+            } else {
+                format_bytes(item.compressed_size)
+            };
+            row = row
+                .child(
+                    div()
+                        .w(px(84.0))
+                        .flex_shrink_0()
+                        .text_right()
+                        .text_color(muted)
+                        .child(size_str),
+                )
+                .child(
+                    div()
+                        .w(px(84.0))
+                        .flex_shrink_0()
+                        .text_right()
+                        .text_color(muted)
+                        .child(packed_str),
+                );
+        }
+
+        if is_selected {
+            row = row.bg(active_bg);
+        } else if item.is_direct_match {
             row = row.bg(match_bg);
-        } else if idx % 2 == 1 {
+        } else if !compact_sidebar && idx % 2 == 1 {
             row = row.bg(even_bg);
         }
 
@@ -450,18 +477,29 @@ where
         summary.push_str(&format!(" · {}", strings.archive_truncated));
     }
 
-    div()
+    let mut container = div()
         .flex()
         .flex_col()
-        .flex_1()
-        .size_full()
+        .h_full()
         .min_h(px(0.0))
-        .bg(surface_bg)
+        .bg(surface_bg);
+
+    if compact_sidebar {
+        container = container
+            .w(px(256.0))
+            .flex_shrink_0()
+            .border_r_1()
+            .border_color(border);
+    } else {
+        container = container.flex_1().min_w(px(0.0));
+    }
+
+    container
         .child(header)
         .child(
             div()
                 .flex_1()
-                .size_full()
+                .w_full()
                 .min_h(px(0.0))
                 .child(rows)
                 .overflow_y_scrollbar()
@@ -469,11 +507,12 @@ where
         )
         .child(
             div()
-                .px_4()
+                .px_3()
                 .py(px(5.0))
                 .border_t_1()
                 .border_color(border)
                 .text_xs()
+                .truncate()
                 .text_color(muted)
                 .child(summary),
         )

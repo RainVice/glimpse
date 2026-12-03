@@ -70,7 +70,34 @@ pub struct StyledSpan {
     pub rgb: u32,
 }
 
-/// Structured block produced by the Markdown decoder for native GPUI rendering.
+/// Rich inline text fragment inside Markdown and HTML blocks.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "style", rename_all = "snake_case")]
+pub enum InlineSpan {
+    Plain { text: String },
+    Bold { text: String },
+    Italic { text: String },
+    BoldItalic { text: String },
+    Code { text: String },
+    Strike { text: String },
+    Link { text: String, url: String },
+}
+
+impl InlineSpan {
+    pub fn text(&self) -> &str {
+        match self {
+            Self::Plain { text }
+            | Self::Bold { text }
+            | Self::Italic { text }
+            | Self::BoldItalic { text }
+            | Self::Code { text }
+            | Self::Strike { text }
+            | Self::Link { text, .. } => text,
+        }
+    }
+}
+
+/// Structured block produced by Markdown and HTML decoders for native GPUI rendering.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum MarkdownBlock {
@@ -80,6 +107,8 @@ pub enum MarkdownBlock {
     },
     Paragraph {
         text: String,
+        #[serde(default)]
+        spans: Vec<InlineSpan>,
     },
     CodeBlock {
         language: Option<String>,
@@ -92,18 +121,29 @@ pub enum MarkdownBlock {
         index: Option<u64>,
         checked: Option<bool>,
         text: String,
+        #[serde(default)]
+        spans: Vec<InlineSpan>,
     },
     BlockQuote {
         text: String,
+        #[serde(default)]
+        spans: Vec<InlineSpan>,
     },
     Table {
         headers: Vec<String>,
         rows: Vec<Vec<String>>,
     },
+    Image {
+        alt: String,
+        src: String,
+        /// Optional resolved local filesystem path for inline rendering in GPUI.
+        #[serde(default)]
+        resolved_path: Option<String>,
+    },
     Rule,
 }
 
-/// Single entry inside a ZIP/TAR archive central directory.
+/// Single entry inside a compressed archive central directory.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ArchiveEntry {
     pub path: String,
@@ -132,7 +172,7 @@ pub struct PdfPagePreview {
 }
 
 /// Unified, UI-agnostic intermediate representation (IR) produced by both
-/// built-in decoders and external WASM/Subprocess plugins.
+/// built-in core decoders and external Native/WASM/Subprocess plugins.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PreviewDocument {
     pub title: String,
@@ -169,6 +209,16 @@ pub enum PreviewBody {
         source_highlighted_lines: Option<Vec<Vec<StyledSpan>>>,
         truncated: bool,
     },
+    Html {
+        blocks: Vec<MarkdownBlock>,
+        raw_html: String,
+        #[serde(default)]
+        source_highlighted_lines: Option<Vec<Vec<StyledSpan>>>,
+        /// Optional URL (for `.url` internet shortcuts or canonical links).
+        #[serde(default)]
+        link_url: Option<String>,
+        truncated: bool,
+    },
     Archive {
         format: String,
         entries: Vec<ArchiveEntry>,
@@ -197,6 +247,10 @@ pub enum PreviewBody {
         is_italic: bool,
         is_monospace: bool,
         has_cjk: bool,
+        /// Optional raw TTF/OTF/TTC font bytes registered directly into GPUI's
+        /// text system so specimen samples render with the target font's real glyphs.
+        #[serde(default)]
+        font_bytes: Option<Vec<u8>>,
     },
     Audio {
         format: String,
@@ -217,6 +271,13 @@ pub enum PreviewBody {
         total_bytes: u64,
         entries: Vec<DirectoryEntry>,
         truncated: bool,
+    },
+    /// Redirects the viewer to decode and preview another filesystem target
+    /// (used by `.lnk` Windows shortcuts to transparently preview their target).
+    Redirect {
+        target_path: String,
+        #[serde(default)]
+        label: Option<String>,
     },
     PropertyCard {
         heading: String,

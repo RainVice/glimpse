@@ -1,0 +1,15 @@
+[package]
+name = "glimpse-plugin-design"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Instant embedded thumbnail preview for Figma (.fig), Sketch (.sketch), XMind (.xmind), and Krita (.kra)"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+glimpse-core.workspace = true
+glimpse-decoders = { workspace = true, default-features = false, features = ["design"] }
+glimpse-plugin-sdk.workspace = true

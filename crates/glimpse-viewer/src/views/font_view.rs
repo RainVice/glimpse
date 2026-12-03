@@ -15,12 +15,20 @@ pub fn render_font_view(
     is_italic: bool,
     is_monospace: bool,
     has_cjk: bool,
+    registered_font_loaded: bool,
     strings: &Strings,
     cx: &App,
 ) -> AnyElement {
     let border = cx.theme().border.opacity(0.45);
     let muted = cx.theme().muted_foreground;
     let card_bg = cx.theme().secondary.opacity(0.55);
+    let target_family: SharedString = if registered_font_loaded {
+        SharedString::from(family.to_string())
+    } else if is_monospace {
+        cx.theme().mono_font_family.clone()
+    } else {
+        cx.theme().font_family.clone()
+    };
 
     let mut badges = div().flex().flex_row().flex_wrap().gap_2();
     for label in [
@@ -68,17 +76,26 @@ pub fn render_font_view(
         .border_color(border);
 
     let samples: &[(f32, &str)] = &[
-        (30.0, "Aa Bb Cc 永和九年 0123"),
-        (22.0, "The quick brown fox jumps over the lazy dog."),
-        (18.0, "春江潮水连海平，海上明月共潮生。"),
+        (32.0, "Aa Bb Cc 永和九年 0123"),
+        (24.0, "The quick brown fox jumps over the lazy dog."),
+        (19.0, "春江潮水连海平，海上明月共潮生。"),
         (
-            14.0,
+            15.0,
             "ABCDEFGHIJKLMNOPQRSTUVWXYZ  abcdefghijklmnopqrstuvwxyz",
         ),
-        (13.0, "0123456789  !@#$%^&*()_+-=[]{}|;':\",./<>?"),
+        (14.0, "0123456789  !@#$%^&*()_+-=[]{}|;':\",./<>?"),
     ];
 
     for &(pt, sample) in samples {
+        let mut specimen = div()
+            .flex_1()
+            .min_w(px(0.0))
+            .font_family(target_family.clone())
+            .text_size(px(pt))
+            .child(sample);
+        if is_italic {
+            specimen = specimen.italic();
+        }
         waterfall = waterfall.child(
             div()
                 .flex()
@@ -93,7 +110,7 @@ pub fn render_font_view(
                         .text_color(muted)
                         .child(format!("{}px", pt as u32)),
                 )
-                .child(div().text_size(px(pt)).child(sample)),
+                .child(specimen),
         );
     }
 
@@ -110,6 +127,7 @@ pub fn render_font_view(
                 .gap_1()
                 .child(
                     div()
+                        .font_family(target_family.clone())
                         .text_2xl()
                         .font_weight(FontWeight::SEMIBOLD)
                         .child(family.to_string()),
@@ -130,7 +148,7 @@ pub fn render_font_view(
                 .bg(card_bg)
                 .border_1()
                 .border_color(border)
-                .font_family(cx.theme().mono_font_family.clone())
+                .font_family(target_family)
                 .text_xs()
                 .text_color(muted)
                 .child(
@@ -141,8 +159,9 @@ pub fn render_font_view(
 
     div()
         .flex_1()
-        .size_full()
+        .min_w(px(0.0))
         .min_h(px(0.0))
+        .h_full()
         .child(col)
         .overflow_y_scrollbar()
         .id("font-view-scroll")

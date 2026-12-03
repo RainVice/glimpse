@@ -287,7 +287,7 @@ fn main() -> Result<()> {
         return dispatch_direct_files(direct_paths);
     }
 
-    let config = AppConfig::default();
+    let config = AppConfig::load();
     let platform = native_platform();
     let daemon_ep = daemon_endpoint();
     let viewer_ep = viewer_endpoint();
@@ -346,6 +346,17 @@ fn main() -> Result<()> {
                 if let Err(err) = p.open_with_default(&dir) {
                     warn!(error = %err, path = %dir.display(), "failed to open plugins dir");
                 }
+            }
+            TrayCommand::SetLanguage(lang_tag) => {
+                let mut cfg = AppConfig::load();
+                cfg.language = lang_tag.map(str::to_string);
+                if let Err(err) = cfg.save() {
+                    warn!(error = %err, "failed to persist language config");
+                } else {
+                    info!(language = ?cfg.language, "updated Glimpse UI language preference");
+                }
+                let _ = tray_supervisor
+                    .send_if_running(&DaemonCommand::SetLocale { tag: cfg.language });
             }
             TrayCommand::Quit => {
                 info!("tray requested quit");

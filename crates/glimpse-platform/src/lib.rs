@@ -27,6 +27,8 @@ pub enum HookKey {
 pub enum TrayCommand {
     ToggleAutoStart,
     OpenPluginsFolder,
+    /// `None` = follow OS display language; `Some("zh-CN" | "zh-TW" | "ja" | "en")` = explicit override.
+    SetLanguage(Option<&'static str>),
     Quit,
 }
 

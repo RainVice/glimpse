@@ -54,6 +54,10 @@ pub enum DaemonCommand {
     ToggleFullscreen,
     TogglePin,
     OpenDefault,
+    SetLocale {
+        #[serde(default)]
+        tag: Option<String>,
+    },
     Quit,
 }
 

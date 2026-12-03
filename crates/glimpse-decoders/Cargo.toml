@@ -4,21 +4,54 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Built-in zero-UI-dependency file decoders for Glimpse."
+description = "Feature-gated pure-Rust file decoders powering Glimpse core and official native plugins."
+
+[features]
+default = ["all"]
+all = [
+    "folder",
+    "text",
+    "image",
+    "archive",
+    "markdown",
+    "html",
+    "font",
+    "pdf",
+    "table",
+    "audio",
+    "design",
+]
+folder = []
+text = ["dep:syntect", "dep:chardetng", "dep:encoding_rs", "dep:memmap2"]
+image = ["dep:image", "dep:psd"]
+archive = ["dep:tar", "dep:flate2", "dep:sevenz-rust2", "dep:bzip2-rs", "dep:lzma-rs", "dep:ruzstd"]
+markdown = ["dep:pulldown-cmark", "text"]
+html = ["text"]
+font = ["dep:ttf-parser"]
+pdf = ["dep:hayro"]
+table = ["dep:csv", "dep:calamine"]
+audio = []
+design = []
 
 [dependencies]
 anyhow.workspace = true
-calamine.workspace = true
-chardetng.workspace = true
-csv.workspace = true
-encoding_rs.workspace = true
-flate2.workspace = true
 glimpse-core.workspace = true
-hayro.workspace = true
-image.workspace = true
-memmap2.workspace = true
-pulldown-cmark.workspace = true
-syntect.workspace = true
-tar.workspace = true
-ttf-parser.workspace = true
 zip.workspace = true
+
+bzip2-rs = { workspace = true, optional = true }
+calamine = { workspace = true, optional = true }
+chardetng = { workspace = true, optional = true }
+csv = { workspace = true, optional = true }
+encoding_rs = { workspace = true, optional = true }
+flate2 = { workspace = true, optional = true }
+hayro = { workspace = true, optional = true }
+image = { workspace = true, optional = true }
+lzma-rs = { workspace = true, optional = true }
+memmap2 = { workspace = true, optional = true }
+psd = { workspace = true, optional = true }
+pulldown-cmark = { workspace = true, optional = true }
+ruzstd = { workspace = true, optional = true }
+sevenz-rust2 = { workspace = true, optional = true }
+syntect = { workspace = true, optional = true }
+tar = { workspace = true, optional = true }
+ttf-parser = { workspace = true, optional = true }

@@ -1,30 +1,58 @@
 use std::{
+    collections::HashMap,
     fs,
     io::{BufRead, BufReader, Write},
+    path::PathBuf,
     process::{Command, Stdio},
+    slice,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, bail};
 use glimpse_core::{CancelToken, PluginRuntime};
-use glimpse_plugin_sdk::{PluginRequest, PluginResponse};
+use glimpse_plugin_sdk::{
+    GLIMPSE_NATIVE_ABI_VERSION, PluginRequest, PluginResponse, decode_native_response,
+};
+use libloading::{Library, Symbol};
 use wasmi::{Config, Engine, Linker, Module, Store};
 
 use crate::InstalledPlugin;
 
-/// Maximum wall-clock runtime allowed for a single plugin invocation.
+/// Maximum wall-clock runtime allowed for a single subprocess plugin invocation.
 const DEFAULT_PLUGIN_TIMEOUT: Duration = Duration::from_secs(5);
 /// Deterministic instruction budget for sandboxed WASM plugin execution.
 const DEFAULT_WASM_FUEL: u64 = 20_000_000;
 /// Maximum response bytes accepted from a WASM plugin.
 const MAX_WASM_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 
-/// Executes installed Glimpse plugins lazily on demand via either the
-/// sandboxed WASM runtime (`wasmi`) or the isolated Subprocess JSON-RPC runtime.
+type NativeAbiVersionFn = unsafe extern "C" fn() -> u32;
+type NativeHandleFn = unsafe extern "C" fn(*const u8, usize, *mut *mut u8, *mut usize) -> i32;
+type NativeFreeFn = unsafe extern "C" fn(*mut u8, usize);
+
+/// Keeps a lazily loaded native plugin shared library alive for the viewer lifetime.
+struct LoadedNativeLibrary {
+    _lib: Library,
+    handle_fn: NativeHandleFn,
+    free_fn: NativeFreeFn,
+}
+
+impl std::fmt::Debug for LoadedNativeLibrary {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LoadedNativeLibrary")
+            .finish_non_exhaustive()
+    }
+}
+
+/// Executes installed Glimpse plugins lazily on demand via:
+/// - Native dynamic libraries (`.dll` / `.dylib`, C-ABI v1, lazy-loaded & cached)
+/// - Sandboxed WebAssembly (`wasmi`)
+/// - Out-of-process JSON-RPC subprocesses
 #[derive(Debug, Clone)]
 pub struct PluginHost {
     timeout: Duration,
     wasm_fuel: u64,
+    native_cache: Arc<Mutex<HashMap<PathBuf, Arc<LoadedNativeLibrary>>>>,
 }
 
 impl Default for PluginHost {
@@ -32,6 +60,7 @@ impl Default for PluginHost {
         Self {
             timeout: DEFAULT_PLUGIN_TIMEOUT,
             wasm_fuel: DEFAULT_WASM_FUEL,
+            native_cache: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 }
@@ -51,9 +80,109 @@ impl PluginHost {
             bail!("plugin invocation cancelled");
         }
         match plugin.manifest.runtime {
+            PluginRuntime::Native => self.run_native(plugin, request, cancel),
             PluginRuntime::Subprocess => self.run_subprocess(plugin, request, cancel),
             PluginRuntime::Wasm => self.run_wasm(plugin, request, cancel),
         }
+    }
+
+    fn load_native_library(&self, entry: &PathBuf) -> Result<Arc<LoadedNativeLibrary>> {
+        if let Ok(guard) = self.native_cache.lock()
+            && let Some(cached) = guard.get(entry)
+        {
+            return Ok(cached.clone());
+        }
+
+        if !entry.is_file() {
+            bail!(
+                "native plugin library not found: {}",
+                entry.to_string_lossy()
+            );
+        }
+
+        // SAFETY: Loading a native Glimpse plugin library that implements C-ABI v1.
+        // We immediately verify `glimpse_plugin_abi_version() == GLIMPSE_NATIVE_ABI_VERSION`
+        // before invoking any request handler.
+        let loaded = unsafe {
+            let lib = Library::new(entry)
+                .with_context(|| format!("failed to load native plugin: {}", entry.display()))?;
+            let ver_fn: Symbol<'_, NativeAbiVersionFn> =
+                lib.get(b"glimpse_plugin_abi_version\0")
+                    .context("native plugin missing `glimpse_plugin_abi_version` symbol")?;
+            let abi_version = ver_fn();
+            if abi_version != GLIMPSE_NATIVE_ABI_VERSION {
+                bail!(
+                    "native plugin ABI version mismatch: expected {GLIMPSE_NATIVE_ABI_VERSION}, got {abi_version}"
+                );
+            }
+            let handle_sym: Symbol<'_, NativeHandleFn> = lib
+                .get(b"glimpse_plugin_handle\0")
+                .context("native plugin missing `glimpse_plugin_handle` symbol")?;
+            let free_sym: Symbol<'_, NativeFreeFn> = lib
+                .get(b"glimpse_plugin_free\0")
+                .context("native plugin missing `glimpse_plugin_free` symbol")?;
+            let handle_fn = *handle_sym;
+            let free_fn = *free_sym;
+            Arc::new(LoadedNativeLibrary {
+                _lib: lib,
+                handle_fn,
+                free_fn,
+            })
+        };
+
+        if let Ok(mut guard) = self.native_cache.lock() {
+            guard.insert(entry.clone(), loaded.clone());
+        }
+        Ok(loaded)
+    }
+
+    fn run_native(
+        &self,
+        plugin: &InstalledPlugin,
+        request: &PluginRequest,
+        cancel: &CancelToken,
+    ) -> Result<PluginResponse> {
+        if cancel.is_cancelled() {
+            bail!("native plugin cancelled");
+        }
+        let entry = plugin.entry_path();
+        let lib = self.load_native_library(&entry)?;
+        let req_bytes = serde_json::to_vec(request)?;
+
+        let mut out_ptr: *mut u8 = std::ptr::null_mut();
+        let mut out_len: usize = 0;
+
+        // SAFETY: `req_bytes` is a valid byte buffer and `out_ptr`/`out_len` are valid out params.
+        // The returned buffer is copied immediately and freed via the plugin's own `free_fn`.
+        let status = unsafe {
+            (lib.handle_fn)(
+                req_bytes.as_ptr(),
+                req_bytes.len(),
+                &mut out_ptr,
+                &mut out_len,
+            )
+        };
+        if status != 0 {
+            if !out_ptr.is_null() && out_len > 0 {
+                unsafe { (lib.free_fn)(out_ptr, out_len) };
+            }
+            bail!(
+                "native plugin `{}` failed with ABI status code {status}",
+                plugin.manifest.id
+            );
+        }
+        if out_ptr.is_null() || out_len == 0 {
+            bail!(
+                "native plugin `{}` returned empty buffer",
+                plugin.manifest.id
+            );
+        }
+
+        let wire_copy = unsafe { slice::from_raw_parts(out_ptr, out_len).to_vec() };
+        unsafe { (lib.free_fn)(out_ptr, out_len) };
+
+        decode_native_response(&wire_copy)
+            .map_err(|msg| anyhow::anyhow!("native plugin `{}`: {msg}", plugin.manifest.id))
     }
 
     fn run_subprocess(

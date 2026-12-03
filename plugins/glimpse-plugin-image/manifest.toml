@@ -1,0 +1,16 @@
+id = "dev.glimpse.image"
+name = "Image Viewer"
+version = "0.1.0"
+description = "High-speed image viewer with EXIF auto-orientation, wheel zoom, drag pan, rotation, checkerboard, PSD, TGA, HDR, DDS, SVG, GIF, WebP"
+kind = "format"
+priority = 60
+runtime = "native"
+entry_windows = "glimpse_plugin_image.dll"
+entry_macos = "libglimpse_plugin_image.dylib"
+entry_linux = "libglimpse_plugin_image.so"
+extensions = ["png", "jpg", "jpeg", "jpe", "webp", "gif", "svg", "bmp", "tif", "tiff", "ico", "pbm", "pgm", "ppm", "pnm", "psd", "qoi", "tga", "hdr", "dds", "ff"]
+mime_prefixes = ["image/"]
+match_directories = false
+match_extensionless = false
+supports_archive_extract = false
+permissions = ["read_target_file"]

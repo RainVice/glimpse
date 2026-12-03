@@ -21,11 +21,32 @@ impl Decoder for HexFallbackDecoder {
         priority::FALLBACK
     }
 
-    fn can_handle(&self, probe: &FileProbe) -> bool {
-        !probe.is_dir
+    fn can_handle(&self, _probe: &FileProbe) -> bool {
+        true
     }
 
     fn decode(&self, probe: &FileProbe, cancel: &CancelToken) -> Result<PreviewDocument> {
+        if probe.is_dir {
+            let properties = vec![
+                PropertyItem::new("Type", "Directory"),
+                PropertyItem::new("Path", probe.path.to_string_lossy().into_owned()),
+            ];
+            return Ok(PreviewDocument {
+                title: probe.file_name.clone(),
+                subtitle: Some("Directory · Folder Viewer plugin not installed".to_string()),
+                decoder_id: self.id().to_string(),
+                body: PreviewBody::PropertyCard {
+                    heading: probe.file_name.clone(),
+                    summary: Some(
+                        "Install or enable the official Folder Viewer plugin (dev.glimpse.folder) to browse directories as an interactive tree."
+                            .to_string(),
+                    ),
+                },
+                properties,
+                actions: Vec::new(),
+            });
+        }
+
         let slice = &probe.header_bytes[..probe.header_bytes.len().min(MAX_HEX_PREVIEW_BYTES)];
         let mut lines = Vec::with_capacity(slice.len().div_ceil(16));
 

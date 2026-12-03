@@ -1,0 +1,16 @@
+id = "dev.glimpse.html"
+name = "HTML & Shortcut Viewer"
+version = "0.1.0"
+description = "Rendered/source preview for HTML/HTM/MHTML, .url internet shortcuts, and .lnk Windows shortcut target passthrough"
+kind = "format"
+priority = 58
+runtime = "native"
+entry_windows = "glimpse_plugin_html.dll"
+entry_macos = "libglimpse_plugin_html.dylib"
+entry_linux = "libglimpse_plugin_html.so"
+extensions = ["html", "htm", "xhtml", "mhtml", "mht", "url", "lnk"]
+mime_prefixes = ["text/html"]
+match_directories = false
+match_extensionless = false
+supports_archive_extract = false
+permissions = ["read_target_file"]

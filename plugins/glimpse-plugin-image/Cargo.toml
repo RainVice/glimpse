@@ -1,0 +1,15 @@
+[package]
+name = "glimpse-plugin-image"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "High-speed image viewer with EXIF auto-orientation, wheel zoom, drag pan, rotation, checkerboard, PSD, TGA, HDR, DDS, SVG, GIF, WebP"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+glimpse-core.workspace = true
+glimpse-decoders = { workspace = true, default-features = false, features = ["image"] }
+glimpse-plugin-sdk.workspace = true

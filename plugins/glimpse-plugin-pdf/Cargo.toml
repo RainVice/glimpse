@@ -1,0 +1,15 @@
+[package]
+name = "glimpse-plugin-pdf"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Pure-Rust multi-page PDF rasterizer and document preview"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+glimpse-core.workspace = true
+glimpse-decoders = { workspace = true, default-features = false, features = ["pdf"] }
+glimpse-plugin-sdk.workspace = true

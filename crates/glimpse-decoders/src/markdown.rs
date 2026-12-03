@@ -1,14 +1,18 @@
-use std::{fs::File, io::Read};
+use std::{
+    fs::File,
+    io::Read,
+    path::{Path, PathBuf},
+};
 
 use anyhow::{Result, bail};
 use glimpse_core::{
-    CancelToken, Decoder, FileProbe, MarkdownBlock, PreviewAction, PreviewBody, PreviewDocument,
-    PropertyItem, format_bytes,
+    CancelToken, Decoder, FileProbe, InlineSpan, MarkdownBlock, PreviewAction, PreviewBody,
+    PreviewDocument, PropertyItem, format_bytes,
 };
 use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 
 const MAX_MARKDOWN_BYTES: usize = 512 * 1024;
-const MAX_BLOCKS: usize = 400;
+const MAX_BLOCKS: usize = 450;
 
 pub struct MarkdownDecoder;
 
@@ -48,7 +52,8 @@ impl Decoder for MarkdownDecoder {
         }
 
         let raw_markdown = String::from_utf8_lossy(&raw_bytes).into_owned();
-        let blocks = parse_markdown_blocks(&raw_markdown, cancel)?;
+        let base_dir = probe.path.parent();
+        let blocks = parse_markdown_blocks(&raw_markdown, base_dir, cancel)?;
         let source_highlighted_lines =
             crate::text::highlight_source(&raw_markdown, Some("md"), &probe.file_name, cancel)
                 .ok()
@@ -91,7 +96,46 @@ impl Decoder for MarkdownDecoder {
     }
 }
 
-fn parse_markdown_blocks(input: &str, cancel: &CancelToken) -> Result<Vec<MarkdownBlock>> {
+fn push_inline_span(spans: &mut Vec<InlineSpan>, span: InlineSpan) {
+    if span.text().is_empty() {
+        return;
+    }
+    if let (Some(InlineSpan::Plain { text: prev }), InlineSpan::Plain { text: next }) =
+        (spans.last_mut(), &span)
+    {
+        prev.push_str(next);
+        return;
+    }
+    spans.push(span);
+}
+
+fn resolve_local_image(src: &str, base_dir: Option<&Path>) -> Option<String> {
+    let trimmed = src.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with("http://")
+        || trimmed.starts_with("https://")
+        || trimmed.starts_with("data:")
+    {
+        return None;
+    }
+    let clean = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
+    let candidate = if Path::new(clean).is_absolute() {
+        PathBuf::from(clean)
+    } else {
+        base_dir?.join(clean)
+    };
+    if candidate.is_file() {
+        Some(candidate.to_string_lossy().into_owned())
+    } else {
+        None
+    }
+}
+
+fn parse_markdown_blocks(
+    input: &str,
+    base_dir: Option<&Path>,
+    cancel: &CancelToken,
+) -> Result<Vec<MarkdownBlock>> {
     let mut options = Options::empty();
     options.insert(Options::ENABLE_TABLES);
     options.insert(Options::ENABLE_STRIKETHROUGH);
@@ -114,7 +158,15 @@ fn parse_markdown_blocks(input: &str, cancel: &CancelToken) -> Result<Vec<Markdo
     let mut table_rows: Vec<Vec<String>> = Vec::new();
     let mut current_row: Vec<String> = Vec::new();
 
+    // Rich inline state
+    let mut strong_depth = 0usize;
+    let mut emphasis_depth = 0usize;
+    let mut strike_depth = 0usize;
+    let mut active_link: Option<String> = None;
+    let mut active_image: Option<(String, String)> = None;
+
     let mut buf = String::new();
+    let mut spans: Vec<InlineSpan> = Vec::new();
 
     for event in parser {
         if cancel.is_cancelled() {
@@ -128,20 +180,24 @@ fn parse_markdown_blocks(input: &str, cancel: &CancelToken) -> Result<Vec<Markdo
             Event::Start(tag) => match tag {
                 Tag::Heading { level, .. } => {
                     buf.clear();
+                    spans.clear();
                     heading_level = Some(heading_to_u8(level));
                 }
                 Tag::Paragraph => {
                     if !in_list_item && !in_blockquote {
                         buf.clear();
+                        spans.clear();
                         in_paragraph = true;
                     }
                 }
                 Tag::BlockQuote(_) => {
                     buf.clear();
+                    spans.clear();
                     in_blockquote = true;
                 }
                 Tag::CodeBlock(kind) => {
                     buf.clear();
+                    spans.clear();
                     let lang = match kind {
                         CodeBlockKind::Fenced(info) => {
                             let s = info.split_whitespace().next().unwrap_or("").to_string();
@@ -156,6 +212,7 @@ fn parse_markdown_blocks(input: &str, cancel: &CancelToken) -> Result<Vec<Markdo
                 }
                 Tag::Item => {
                     buf.clear();
+                    spans.clear();
                     in_list_item = true;
                     list_item_checked = None;
                 }
@@ -173,6 +230,16 @@ fn parse_markdown_blocks(input: &str, cancel: &CancelToken) -> Result<Vec<Markdo
                 }
                 Tag::TableCell => {
                     buf.clear();
+                    spans.clear();
+                }
+                Tag::Strong => strong_depth += 1,
+                Tag::Emphasis => emphasis_depth += 1,
+                Tag::Strikethrough => strike_depth += 1,
+                Tag::Link { dest_url, .. } => {
+                    active_link = Some(dest_url.to_string());
+                }
+                Tag::Image { dest_url, .. } => {
+                    active_image = Some((dest_url.to_string(), String::new()));
                 }
                 _ => {}
             },
@@ -185,24 +252,33 @@ fn parse_markdown_blocks(input: &str, cancel: &CancelToken) -> Result<Vec<Markdo
                         }
                     }
                     buf.clear();
+                    spans.clear();
                 }
                 TagEnd::Paragraph => {
                     if in_paragraph {
                         in_paragraph = false;
                         let text = buf.trim().to_string();
                         if !text.is_empty() {
-                            blocks.push(MarkdownBlock::Paragraph { text });
+                            blocks.push(MarkdownBlock::Paragraph {
+                                text,
+                                spans: std::mem::take(&mut spans),
+                            });
                         }
                         buf.clear();
+                        spans.clear();
                     }
                 }
                 TagEnd::BlockQuote(_) => {
                     in_blockquote = false;
                     let text = buf.trim().to_string();
                     if !text.is_empty() {
-                        blocks.push(MarkdownBlock::BlockQuote { text });
+                        blocks.push(MarkdownBlock::BlockQuote {
+                            text,
+                            spans: std::mem::take(&mut spans),
+                        });
                     }
                     buf.clear();
+                    spans.clear();
                 }
                 TagEnd::CodeBlock => {
                     if let Some(language) = in_code_block.take() {
@@ -219,6 +295,7 @@ fn parse_markdown_blocks(input: &str, cancel: &CancelToken) -> Result<Vec<Markdo
                         });
                     }
                     buf.clear();
+                    spans.clear();
                 }
                 TagEnd::List(_) => {
                     list_stack.pop();
@@ -240,13 +317,16 @@ fn parse_markdown_blocks(input: &str, cancel: &CancelToken) -> Result<Vec<Markdo
                             index,
                             checked: list_item_checked.take(),
                             text,
+                            spans: std::mem::take(&mut spans),
                         });
                     }
                     buf.clear();
+                    spans.clear();
                 }
                 TagEnd::TableCell => {
                     current_row.push(buf.trim().to_string());
                     buf.clear();
+                    spans.clear();
                 }
                 TagEnd::TableHead => {
                     in_table_head = false;
@@ -264,20 +344,76 @@ fn parse_markdown_blocks(input: &str, cancel: &CancelToken) -> Result<Vec<Markdo
                         rows: std::mem::take(&mut table_rows),
                     });
                 }
+                TagEnd::Strong => strong_depth = strong_depth.saturating_sub(1),
+                TagEnd::Emphasis => emphasis_depth = emphasis_depth.saturating_sub(1),
+                TagEnd::Strikethrough => strike_depth = strike_depth.saturating_sub(1),
+                TagEnd::Link => active_link = None,
+                TagEnd::Image => {
+                    if let Some((src, alt)) = active_image.take() {
+                        let resolved_path = resolve_local_image(&src, base_dir);
+                        blocks.push(MarkdownBlock::Image {
+                            alt,
+                            src,
+                            resolved_path,
+                        });
+                    }
+                }
                 _ => {}
             },
-            Event::Text(t) => buf.push_str(&t),
+            Event::Text(t) => {
+                if let Some((_, alt)) = active_image.as_mut() {
+                    alt.push_str(&t);
+                    continue;
+                }
+                buf.push_str(&t);
+                if in_code_block.is_none() && !in_table && heading_level.is_none() {
+                    let s = t.to_string();
+                    let span = if let Some(url) = &active_link {
+                        InlineSpan::Link {
+                            text: s,
+                            url: url.clone(),
+                        }
+                    } else if strike_depth > 0 {
+                        InlineSpan::Strike { text: s }
+                    } else if strong_depth > 0 && emphasis_depth > 0 {
+                        InlineSpan::BoldItalic { text: s }
+                    } else if strong_depth > 0 {
+                        InlineSpan::Bold { text: s }
+                    } else if emphasis_depth > 0 {
+                        InlineSpan::Italic { text: s }
+                    } else {
+                        InlineSpan::Plain { text: s }
+                    };
+                    push_inline_span(&mut spans, span);
+                }
+            }
             Event::Code(c) => {
                 buf.push('`');
                 buf.push_str(&c);
                 buf.push('`');
+                if in_code_block.is_none() && !in_table && heading_level.is_none() {
+                    push_inline_span(
+                        &mut spans,
+                        InlineSpan::Code {
+                            text: c.to_string(),
+                        },
+                    );
+                }
             }
             Event::SoftBreak => {
                 if !in_table {
                     buf.push(' ');
+                    if in_code_block.is_none() && heading_level.is_none() {
+                        push_inline_span(&mut spans, InlineSpan::Plain { text: " ".into() });
+                    }
                 }
             }
-            Event::HardBreak => buf.push('\n'),
+            Event::HardBreak => {
+                buf.push('\n');
+                if in_code_block.is_none() && !in_table && heading_level.is_none() {
+                    push_inline_span(&mut spans, InlineSpan::Plain { text: "\n".into() });
+                }
+            }
             Event::Rule => blocks.push(MarkdownBlock::Rule),
             Event::TaskListMarker(checked) => {
                 list_item_checked = Some(checked);
@@ -305,10 +441,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_headings_code_lists_and_gfm_tables() {
+    fn parses_headings_inline_spans_code_lists_images_and_gfm_tables() {
         let md = r#"# Glimpse
 
-Hello **world**!
+Hello **bold**, *italic*, ~~old~~, `code`, and [site](https://example.com)!
+
+![Logo](./logo.png)
 
 - [x] Done task
 - [ ] Pending task
@@ -321,11 +459,22 @@ fn hi() {}
 | ---- | ----- |
 | Rust | Fast  |
 "#;
-        let blocks = parse_markdown_blocks(md, &CancelToken::new()).unwrap();
+        let blocks = parse_markdown_blocks(md, None, &CancelToken::new()).unwrap();
         assert!(matches!(
             &blocks[0],
             MarkdownBlock::Heading { level: 1, text } if text == "Glimpse"
         ));
+        assert!(blocks.iter().any(|b| matches!(
+            b,
+            MarkdownBlock::Paragraph { spans, .. }
+                if spans.iter().any(|s| matches!(s, InlineSpan::Bold { text } if text == "bold"))
+                && spans.iter().any(|s| matches!(s, InlineSpan::Link { url, .. } if url == "https://example.com"))
+                && spans.iter().any(|s| matches!(s, InlineSpan::Code { text } if text == "code"))
+        )));
+        assert!(blocks.iter().any(|b| matches!(
+            b,
+            MarkdownBlock::Image { alt, src, .. } if alt == "Logo" && src == "./logo.png"
+        )));
         assert!(blocks.iter().any(
             |b| matches!(b, MarkdownBlock::CodeBlock { language: Some(l), .. } if l == "rust")
         ));

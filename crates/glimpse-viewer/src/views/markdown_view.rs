@@ -1,4 +1,6 @@
-use glimpse_core::{MarkdownBlock, Strings, StyledSpan};
+use std::{collections::HashMap, ops::Range, sync::Arc};
+
+use glimpse_core::{InlineSpan, MarkdownBlock, Strings, StyledSpan};
 use gpui_kit::{
     assets::IconName,
     component::{ActiveTheme, Icon, scroll::ScrollableElement},
@@ -7,10 +9,146 @@ use gpui_kit::{
 
 use super::{contains_ci, text_view::render_text_view};
 
+/// Builds a native wrapped `InteractiveText` from rich `InlineSpan` items with bold, italic,
+/// strikethrough, inline code highlight, and clickable hyperlinks.
+fn render_rich_inline<FOpenUrl>(
+    id: impl Into<ElementId>,
+    fallback_text: &str,
+    spans: &[InlineSpan],
+    search_query: &str,
+    on_open_url: &FOpenUrl,
+    cx: &App,
+) -> AnyElement
+where
+    FOpenUrl: Fn(String) + Clone + 'static,
+{
+    if spans.is_empty() {
+        let mut el = div().w_full().child(fallback_text.to_string());
+        if contains_ci(fallback_text, search_query) {
+            el = el.bg(cx.theme().accent.opacity(0.22)).rounded_sm().px_1();
+        }
+        return el.into_any_element();
+    }
+
+    let primary = cx.theme().primary;
+    let code_bg = cx.theme().secondary.opacity(0.9);
+    let code_fg = Hsla::from(rgb(0xB42318));
+    let strike_fg = cx.theme().muted_foreground;
+
+    let mut full_text = String::new();
+    let mut highlights: Vec<(Range<usize>, HighlightStyle)> = Vec::new();
+    let mut link_ranges: Vec<Range<usize>> = Vec::new();
+    let mut link_urls: Vec<String> = Vec::new();
+
+    for span in spans {
+        let start = full_text.len();
+        full_text.push_str(span.text());
+        let end = full_text.len();
+        if start == end {
+            continue;
+        }
+        match span {
+            InlineSpan::Plain { .. } => {}
+            InlineSpan::Bold { .. } => {
+                highlights.push((
+                    start..end,
+                    HighlightStyle {
+                        font_weight: Some(FontWeight::BOLD),
+                        ..Default::default()
+                    },
+                ));
+            }
+            InlineSpan::Italic { .. } => {
+                highlights.push((
+                    start..end,
+                    HighlightStyle {
+                        font_style: Some(FontStyle::Italic),
+                        ..Default::default()
+                    },
+                ));
+            }
+            InlineSpan::BoldItalic { .. } => {
+                highlights.push((
+                    start..end,
+                    HighlightStyle {
+                        font_weight: Some(FontWeight::BOLD),
+                        font_style: Some(FontStyle::Italic),
+                        ..Default::default()
+                    },
+                ));
+            }
+            InlineSpan::Code { .. } => {
+                highlights.push((
+                    start..end,
+                    HighlightStyle {
+                        color: Some(code_fg),
+                        background_color: Some(code_bg),
+                        ..Default::default()
+                    },
+                ));
+            }
+            InlineSpan::Strike { .. } => {
+                highlights.push((
+                    start..end,
+                    HighlightStyle {
+                        color: Some(strike_fg),
+                        strikethrough: Some(StrikethroughStyle {
+                            thickness: px(1.0),
+                            color: Some(strike_fg),
+                        }),
+                        ..Default::default()
+                    },
+                ));
+            }
+            InlineSpan::Link { url, .. } => {
+                highlights.push((
+                    start..end,
+                    HighlightStyle {
+                        color: Some(primary),
+                        underline: Some(UnderlineStyle {
+                            thickness: px(1.0),
+                            color: Some(primary),
+                            wavy: false,
+                        }),
+                        ..Default::default()
+                    },
+                ));
+                link_ranges.push(start..end);
+                link_urls.push(url.clone());
+            }
+        }
+    }
+
+    let styled = StyledText::new(full_text.clone()).with_highlights(highlights);
+    let mut wrapper = div().w_full();
+    if contains_ci(&full_text, search_query) {
+        wrapper = wrapper
+            .bg(cx.theme().accent.opacity(0.22))
+            .rounded_sm()
+            .px_1();
+    }
+
+    if link_ranges.is_empty() {
+        wrapper.child(styled).into_any_element()
+    } else {
+        let cb = on_open_url.clone();
+        wrapper
+            .child(InteractiveText::new(id, styled).on_click(
+                link_ranges,
+                move |range_idx, _, _| {
+                    if let Some(url) = link_urls.get(range_idx) {
+                        cb(url.clone());
+                    }
+                },
+            ))
+            .into_any_element()
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-pub fn render_markdown_view<FJump>(
+pub fn render_markdown_view<FJump, FOpenUrl>(
     blocks: &[MarkdownBlock],
-    raw_markdown: &str,
+    raw_source: &str,
     source_highlighted_lines: Option<&[Vec<StyledSpan>]>,
     truncated: bool,
     search_query: &str,
@@ -18,20 +156,23 @@ pub fn render_markdown_view<FJump>(
     show_toc: bool,
     active_heading_block: Option<usize>,
     scroll_handle: &ScrollHandle,
+    inline_images: &HashMap<String, Arc<Image>>,
     strings: &Strings,
     mut on_select_heading: FJump,
+    on_open_url: FOpenUrl,
     cx: &App,
 ) -> AnyElement
 where
     FJump: FnMut(usize) -> Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>,
+    FOpenUrl: Fn(String) + Clone + 'static,
 {
     if source_mode {
         return render_text_view(
-            raw_markdown,
+            raw_source,
             "UTF-8",
             source_highlighted_lines,
             truncated,
-            raw_markdown.len() as u64,
+            raw_source.len() as u64,
             search_query,
             strings,
             cx,
@@ -49,7 +190,6 @@ where
     let toc_bg = cx.theme().secondary.opacity(0.56);
     let mono = cx.theme().mono_font_family.clone();
 
-    // Collect outline headings (block_idx, level, text)
     let headings: Vec<(usize, u8, &str)> = blocks
         .iter()
         .enumerate()
@@ -61,13 +201,12 @@ where
         })
         .collect();
 
-    // Build block elements as DIRECT children of the tracked ScrollHandle container
-    // so `scroll_handle.scroll_to_top_of_item(block_idx)` lands squarely on any TOC heading.
+    // Direct children of the tracked scroll handle so TOC clicks jump cleanly via `scroll_to_top_of_item(block_idx)`.
     let mut block_elements: Vec<AnyElement> = Vec::with_capacity(blocks.len() + 1);
 
     for (block_idx, block) in blocks.iter().enumerate() {
         let is_selected_heading = active_heading_block == Some(block_idx);
-        let block_el: Div = match block {
+        let block_el: AnyElement = match block {
             MarkdownBlock::Heading { level, text } => {
                 let mut el = div().w_full().flex_shrink_0().child(text.clone());
                 el = match level {
@@ -93,15 +232,21 @@ where
                 } else if is_selected_heading {
                     el = el.text_color(primary);
                 }
-                el
+                el.into_any_element()
             }
-            MarkdownBlock::Paragraph { text } => {
-                let mut el = div().w_full().flex_shrink_0().text_sm().child(text.clone());
-                if contains_ci(text, search_query) {
-                    el = el.bg(accent_bg).rounded_sm().px_1();
-                }
-                el
-            }
+            MarkdownBlock::Paragraph { text, spans } => div()
+                .w_full()
+                .flex_shrink_0()
+                .text_sm()
+                .child(render_rich_inline(
+                    ("md-para", block_idx),
+                    text,
+                    spans,
+                    search_query,
+                    &on_open_url,
+                    cx,
+                ))
+                .into_any_element(),
             MarkdownBlock::CodeBlock {
                 language,
                 code,
@@ -171,13 +316,14 @@ where
                     code_body = code_body.child(plain);
                 }
 
-                box_el.child(code_body)
+                box_el.child(code_body).into_any_element()
             }
             MarkdownBlock::ListItem {
                 ordered,
                 index,
                 checked,
                 text,
+                spans,
             } => {
                 let marker_el: AnyElement = match (checked, ordered, index) {
                     (Some(true), _, _) => div()
@@ -222,7 +368,7 @@ where
                         .into_any_element(),
                 };
 
-                let mut el = div()
+                div()
                     .flex()
                     .flex_row()
                     .items_start()
@@ -232,31 +378,37 @@ where
                     .gap_2()
                     .text_sm()
                     .child(marker_el)
-                    .child(div().flex_1().child(text.clone()));
-                if contains_ci(text, search_query) {
-                    el = el.bg(accent_bg).rounded_sm();
-                }
-                el
+                    .child(div().flex_1().min_w(px(0.0)).child(render_rich_inline(
+                        ("md-li", block_idx),
+                        text,
+                        spans,
+                        search_query,
+                        &on_open_url,
+                        cx,
+                    )))
+                    .into_any_element()
             }
-            MarkdownBlock::BlockQuote { text } => {
-                let mut el = div()
-                    .w_full()
-                    .flex_shrink_0()
-                    .pl_3()
-                    .py_1()
-                    .border_l_2()
-                    .border_color(primary)
-                    .bg(secondary.opacity(0.45))
-                    .rounded_r_sm()
-                    .italic()
-                    .text_sm()
-                    .text_color(muted)
-                    .child(text.clone());
-                if contains_ci(text, search_query) {
-                    el = el.bg(accent_bg);
-                }
-                el
-            }
+            MarkdownBlock::BlockQuote { text, spans } => div()
+                .w_full()
+                .flex_shrink_0()
+                .pl_3()
+                .py_1()
+                .border_l_2()
+                .border_color(primary)
+                .bg(secondary.opacity(0.45))
+                .rounded_r_sm()
+                .italic()
+                .text_sm()
+                .text_color(muted)
+                .child(render_rich_inline(
+                    ("md-quote", block_idx),
+                    text,
+                    spans,
+                    search_query,
+                    &on_open_url,
+                    cx,
+                ))
+                .into_any_element(),
             MarkdownBlock::Table { headers, rows } => {
                 let mut tbl = div()
                     .flex()
@@ -282,7 +434,7 @@ where
                         .text_xs()
                         .font_weight(FontWeight::SEMIBOLD);
                     for h in headers {
-                        hrow = hrow.child(div().flex_1().child(h.clone()));
+                        hrow = hrow.child(div().flex_1().min_w(px(0.0)).child(h.clone()));
                     }
                     tbl = tbl.child(hrow);
                 }
@@ -299,15 +451,85 @@ where
                         r = r.bg(cx.theme().table_even.opacity(0.45));
                     }
                     for cell in row {
-                        r = r.child(div().flex_1().child(cell.clone()));
+                        r = r.child(div().flex_1().min_w(px(0.0)).child(cell.clone()));
                     }
                     tbl = tbl.child(r);
                 }
-                tbl
+                tbl.into_any_element()
             }
-            MarkdownBlock::Rule => div().h(px(1.0)).w_full().flex_shrink_0().my_1().bg(border),
+            MarkdownBlock::Image {
+                alt,
+                src,
+                resolved_path,
+            } => {
+                if let Some(local) = resolved_path.as_deref()
+                    && let Some(image_obj) = inline_images.get(local)
+                {
+                    let mut card = div()
+                        .flex()
+                        .flex_col()
+                        .items_start()
+                        .gap_1()
+                        .w_full()
+                        .flex_shrink_0()
+                        .child(
+                            div()
+                                .rounded_lg()
+                                .overflow_hidden()
+                                .border_1()
+                                .border_color(border)
+                                .max_w_full()
+                                .child(
+                                    img(image_obj.clone())
+                                        .max_w_full()
+                                        .max_h(px(360.0))
+                                        .object_fit(ObjectFit::Contain),
+                                ),
+                        );
+                    if !alt.is_empty() {
+                        card = card.child(div().text_xs().text_color(muted).child(alt.clone()));
+                    }
+                    card.into_any_element()
+                } else {
+                    // Remote or unresolved image reference pill
+                    let label = if alt.is_empty() {
+                        src.clone()
+                    } else {
+                        format!("{alt} ({src})")
+                    };
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .px_3()
+                        .py_2()
+                        .rounded_md()
+                        .bg(secondary)
+                        .border_1()
+                        .border_color(border)
+                        .text_xs()
+                        .text_color(muted)
+                        .flex_shrink_0()
+                        .child(
+                            Icon::new(IconName::FileImage)
+                                .w(px(14.0))
+                                .h(px(14.0))
+                                .text_color(muted),
+                        )
+                        .child(label)
+                        .into_any_element()
+                }
+            }
+            MarkdownBlock::Rule => div()
+                .h(px(1.0))
+                .w_full()
+                .flex_shrink_0()
+                .my_1()
+                .bg(border)
+                .into_any_element(),
         };
-        block_elements.push(block_el.into_any_element());
+        block_elements.push(block_el);
     }
 
     if truncated {
@@ -325,14 +547,15 @@ where
     let rendered_pane = div()
         .relative()
         .flex_1()
-        .size_full()
-        .min_h(px(0.0))
         .min_w(px(0.0))
+        .min_h(px(0.0))
+        .h_full()
         .bg(surface_bg)
         .child(
             div()
                 .id("markdown-rendered-scroll")
-                .size_full()
+                .w_full()
+                .h_full()
                 .overflow_y_scroll()
                 .track_scroll(scroll_handle)
                 .flex()
@@ -402,7 +625,7 @@ where
     let toc_sidebar = div()
         .flex()
         .flex_col()
-        .w(px(212.0))
+        .w(px(208.0))
         .flex_shrink_0()
         .h_full()
         .min_h(px(0.0))
@@ -436,7 +659,7 @@ where
         .child(
             div()
                 .flex_1()
-                .size_full()
+                .w_full()
                 .min_h(px(0.0))
                 .px_2()
                 .py_1()
@@ -449,8 +672,9 @@ where
         .flex()
         .flex_row()
         .flex_1()
-        .size_full()
+        .min_w(px(0.0))
         .min_h(px(0.0))
+        .h_full()
         .overflow_hidden()
         .child(toc_sidebar)
         .child(rendered_pane)

@@ -62,20 +62,25 @@ impl Decoder for PluginPackageDecoder {
                 .join(", ")
         };
 
+        let runtime_badge = match manifest.runtime {
+            glimpse_core::PluginRuntime::Native => {
+                "Native (.dll / .dylib) — Native code speed & host permissions; install from trusted sources only"
+            }
+            glimpse_core::PluginRuntime::Wasm => "WASM — Sandboxed execution (recommended)",
+            glimpse_core::PluginRuntime::Subprocess => "Subprocess — External process via JSON-RPC",
+        };
+
         let summary = if manifest.description.is_empty() {
-            format!(
-                "Glimpse {:?} plugin ({:?} runtime) · Click Install to add to your local plugins.",
-                manifest.kind, manifest.runtime
-            )
+            runtime_badge.to_string()
         } else {
-            manifest.description.clone()
+            format!("{} · {runtime_badge}", manifest.description)
         };
 
         let properties = vec![
             PropertyItem::new("Plugin ID", manifest.id.clone()),
             PropertyItem::new("Version", manifest.version.clone()),
             PropertyItem::new("Extension Point", format!("{:?}", manifest.kind)),
-            PropertyItem::new("Runtime", format!("{:?}", manifest.runtime)),
+            PropertyItem::new("Runtime", runtime_badge),
             PropertyItem::new("Priority", manifest.priority.to_string()),
             PropertyItem::new("Extensions", exts),
             PropertyItem::new("Permissions", perms),

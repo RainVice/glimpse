@@ -1,0 +1,15 @@
+[package]
+name = "glimpse-plugin-markdown"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Rich Markdown preview with inline formatting, local images, collapsible TOC outline, and source mode switch"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+glimpse-core.workspace = true
+glimpse-decoders = { workspace = true, default-features = false, features = ["markdown"] }
+glimpse-plugin-sdk.workspace = true

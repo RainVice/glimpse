@@ -7,14 +7,16 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use glimpse_core::{
     CancelToken, FileProbe, PluginKind, PluginManifest, PreviewDocument, PropertyItem,
 };
 use glimpse_plugin_sdk::{PLUGIN_PROTOCOL_VERSION, PluginRequest, PluginResponse};
 use tracing::warn;
 
-pub use installer::{default_plugins_dir, inspect_package, install_package, uninstall_plugin};
+pub use installer::{
+    bundled_plugins_dirs, default_plugins_dir, inspect_package, install_package, uninstall_plugin,
+};
 pub use runtime::PluginHost;
 
 /// Metadata record for an installed plugin discovered purely by reading its
@@ -28,11 +30,12 @@ pub struct InstalledPlugin {
 
 impl InstalledPlugin {
     pub fn entry_path(&self) -> PathBuf {
-        self.root_dir.join(&self.manifest.entry)
+        self.root_dir.join(self.manifest.resolved_entry())
     }
 }
 
-/// Lazy plugin registry supporting Format, Inspector, and Action plugins.
+/// Lazy plugin registry supporting Format, Inspector, and Action plugins across
+/// Native (`.dll`/`.dylib`), WASM, and Subprocess runtimes.
 #[derive(Debug, Default)]
 pub struct PluginRegistry {
     plugins: Vec<InstalledPlugin>,
@@ -45,7 +48,7 @@ impl PluginRegistry {
     }
 
     /// Scans subdirectories under `plugins_dir` for `manifest.toml` files
-    /// without executing any plugin binaries or WASM modules.
+    /// without executing any plugin binaries or dynamic libraries.
     pub fn scan_dir(&mut self, plugins_dir: impl AsRef<Path>) -> Result<usize> {
         let dir = plugins_dir.as_ref();
         if !dir.exists() {
@@ -83,8 +86,18 @@ impl PluginRegistry {
         Ok(loaded)
     }
 
+    /// Registers (or replaces by `manifest.id`) an installed plugin so user-installed
+    /// plugins cleanly override bundled plugins with the same ID.
     pub fn register(&mut self, plugin: InstalledPlugin) {
-        self.plugins.push(plugin);
+        if let Some(existing) = self
+            .plugins
+            .iter_mut()
+            .find(|p| p.manifest.id == plugin.manifest.id)
+        {
+            *existing = plugin;
+        } else {
+            self.plugins.push(plugin);
+        }
         self.rebuild_index();
     }
 
@@ -102,10 +115,23 @@ impl PluginRegistry {
         }
     }
 
-    /// Returns candidate plugins matching a probed file and requested extension point,
-    /// ordered by descending priority.
+    /// Returns candidate plugins matching a probed file or directory and requested
+    /// extension point, ordered by descending priority.
     pub fn match_plugins(&self, probe: &FileProbe, kind: PluginKind) -> Vec<&InstalledPlugin> {
         let mut matches = Vec::new();
+
+        if probe.is_dir {
+            for plugin in &self.plugins {
+                if plugin.enabled
+                    && plugin.manifest.kind == kind
+                    && plugin.manifest.match_directories
+                {
+                    matches.push(plugin);
+                }
+            }
+            matches.sort_by_key(|plugin| std::cmp::Reverse(plugin.manifest.priority));
+            return matches;
+        }
 
         if let Some(ext) = probe.extension.as_deref()
             && let Some(indices) = self.by_extension.get(ext)
@@ -118,9 +144,33 @@ impl PluginRegistry {
             }
         }
 
-        // Also match wildcard plugins (matching MIME prefix or catch-all empty lists)
+        // Also match compound extensions (e.g. `.tar.gz`, `.tar.bz2`, `.tar.xz`, `.tar.zst`)
+        let lower_name = probe.file_name.to_ascii_lowercase();
+        for compound in ["tar.gz", "tar.bz2", "tar.xz", "tar.zst"] {
+            if lower_name.ends_with(&format!(".{compound}"))
+                && let Some(indices) = self.by_extension.get(compound)
+            {
+                for &idx in indices {
+                    let plugin = &self.plugins[idx];
+                    if plugin.enabled
+                        && plugin.manifest.kind == kind
+                        && !matches.iter().any(|m| m.manifest.id == plugin.manifest.id)
+                    {
+                        matches.push(plugin);
+                    }
+                }
+            }
+        }
+
+        // Also match wildcard plugins (MIME prefix, extensionless text, or catch-all empty lists)
         for plugin in &self.plugins {
             if !plugin.enabled || plugin.manifest.kind != kind {
+                continue;
+            }
+            if plugin.manifest.match_directories
+                && plugin.manifest.extensions.is_empty()
+                && plugin.manifest.mime_prefixes.is_empty()
+            {
                 continue;
             }
             if matches.iter().any(|m| m.manifest.id == plugin.manifest.id) {
@@ -133,9 +183,14 @@ impl PluginRegistry {
                     .iter()
                     .any(|prefix| mime.starts_with(prefix))
             });
-            let is_catch_all =
-                plugin.manifest.extensions.is_empty() && plugin.manifest.mime_prefixes.is_empty();
-            if mime_matched || is_catch_all {
+            let extensionless_matched = plugin.manifest.match_extensionless
+                && probe.mime.is_none()
+                && !probe.looks_binary();
+            let is_catch_all = plugin.manifest.extensions.is_empty()
+                && plugin.manifest.mime_prefixes.is_empty()
+                && !plugin.manifest.match_directories
+                && !plugin.manifest.match_extensionless;
+            if mime_matched || extensionless_matched || is_catch_all {
                 matches.push(plugin);
             }
         }
@@ -178,6 +233,57 @@ impl PluginRegistry {
         None
     }
 
+    /// Extracts a single file entry from an archive via the matching archive plugin's
+    /// `ExtractEntry` handler (supports `.zip`, `.7z`, `.tar.*`, `.bz2`, `.xz`, `.zst`, etc.).
+    pub fn try_extract_archive_entry(
+        &self,
+        host: &PluginHost,
+        archive_path: &Path,
+        entry_path: &str,
+        cancel: &CancelToken,
+    ) -> Result<PathBuf> {
+        let probe = FileProbe::from_path(archive_path)?;
+        let req = PluginRequest::ExtractEntry {
+            protocol_version: PLUGIN_PROTOCOL_VERSION,
+            archive_path: archive_path.to_path_buf(),
+            entry_path: entry_path.to_string(),
+        };
+
+        for plugin in self.match_plugins(&probe, PluginKind::Format) {
+            if !plugin.manifest.supports_archive_extract {
+                continue;
+            }
+            match host.invoke(plugin, &req, cancel) {
+                Ok(PluginResponse::ExtractedFile { temp_path }) => return Ok(temp_path),
+                Ok(PluginResponse::Error { message }) => bail!("{message}"),
+                Ok(_) => {}
+                Err(err) => return Err(err),
+            }
+        }
+        bail!("no installed archive plugin supports extracting `{entry_path}`")
+    }
+
+    /// Invokes a custom action (such as `rotate_90`) on the matching Format plugin.
+    pub fn try_run_format_action(
+        &self,
+        host: &PluginHost,
+        probe: &FileProbe,
+        action_id: &str,
+        cancel: &CancelToken,
+    ) -> Option<PreviewDocument> {
+        let req = PluginRequest::RunAction {
+            protocol_version: PLUGIN_PROTOCOL_VERSION,
+            action_id: action_id.to_string(),
+            path: probe.path.clone(),
+        };
+        for plugin in self.match_plugins(probe, PluginKind::Format) {
+            if let Ok(PluginResponse::Document { document }) = host.invoke(plugin, &req, cancel) {
+                return Some(*document);
+            }
+        }
+        None
+    }
+
     /// Collects extra Spotter metadata properties from all matching Inspector plugins.
     pub fn collect_inspector_properties(
         &self,
@@ -202,6 +308,10 @@ impl PluginRegistry {
         extra
     }
 
+    pub fn list(&self) -> &[InstalledPlugin] {
+        &self.plugins
+    }
+
     pub fn all(&self) -> &[InstalledPlugin] {
         &self.plugins
     }
@@ -210,27 +320,28 @@ impl PluginRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write;
+    use glimpse_core::PluginRuntime;
 
     #[test]
     fn scans_manifests_lazily_and_routes_by_priority() {
-        let base = std::env::temp_dir().join(format!("glimpse-plugins-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&base);
-        let p1 = base.join("torrent-low");
-        let p2 = base.join("torrent-high");
+        let root = std::env::temp_dir().join(format!("glimpse-plug-reg-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+
+        let p1 = root.join("low-prio");
+        let p2 = root.join("high-prio");
         fs::create_dir_all(&p1).unwrap();
         fs::create_dir_all(&p2).unwrap();
 
         fs::write(
             p1.join("manifest.toml"),
             r#"
-id = "demo.low"
+id = "dev.glimpse.low"
 name = "Low"
-version = "1.0.0"
-priority = 50
+version = "0.1.0"
+priority = 40
 runtime = "wasm"
 entry = "low.wasm"
-extensions = ["torrent"]
+extensions = ["foo"]
 "#,
         )
         .unwrap();
@@ -238,30 +349,30 @@ extensions = ["torrent"]
         fs::write(
             p2.join("manifest.toml"),
             r#"
-id = "demo.high"
+id = "dev.glimpse.high"
 name = "High"
-version = "1.0.0"
+version = "0.1.0"
 priority = 90
 runtime = "subprocess"
 entry = "high.exe"
-extensions = [".torrent"]
+extensions = ["foo"]
 "#,
         )
         .unwrap();
 
-        let sample = base.join("ubuntu.torrent");
-        let mut f = fs::File::create(&sample).unwrap();
-        writeln!(f, "d8:announce").unwrap();
+        let mut reg = PluginRegistry::new();
+        assert_eq!(reg.scan_dir(&root).unwrap(), 2);
 
-        let mut registry = PluginRegistry::new();
-        assert_eq!(registry.scan_dir(&base).unwrap(), 2);
-
+        let sample = root.join("demo.foo");
+        fs::write(&sample, "abc").unwrap();
         let probe = FileProbe::from_path(&sample).unwrap();
-        let matched = registry.match_plugins(&probe, PluginKind::Format);
-        assert_eq!(matched.len(), 2);
-        assert_eq!(matched[0].manifest.id, "demo.high");
-        assert_eq!(matched[1].manifest.id, "demo.low");
 
-        let _ = fs::remove_dir_all(&base);
+        let matched = reg.match_plugins(&probe, PluginKind::Format);
+        assert_eq!(matched.len(), 2);
+        assert_eq!(matched[0].manifest.id, "dev.glimpse.high");
+        assert_eq!(matched[0].manifest.runtime, PluginRuntime::Subprocess);
+        assert_eq!(matched[1].manifest.id, "dev.glimpse.low");
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

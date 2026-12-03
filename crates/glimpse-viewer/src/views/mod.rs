@@ -2,6 +2,7 @@ pub mod archive_view;
 pub mod audio_view;
 pub mod folder_view;
 pub mod font_view;
+pub mod html_view;
 pub mod image_view;
 pub mod markdown_view;
 pub mod pdf_view;
@@ -45,17 +46,18 @@ pub fn file_icon_spec(name: &str, is_dir: bool, is_expanded: bool, cx: &App) -> 
         "rs" | "ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs" | "py" | "pyi"
         | "go" | "c" | "h" | "cpp" | "cc" | "cxx" | "hpp" | "hxx" | "cs" | "java" | "kt"
         | "kts" | "gradle" | "swift" | "zig" | "lua" | "rb" | "php" | "sh" | "bash" | "zsh"
-        | "ps1" | "bat" | "cmd" | "sql" | "html" | "htm" | "css" | "scss" | "vue" | "svelte"
-        | "xml" | "xaml" | "csproj" | "json" | "jsonc" | "jsonl" | "ndjson" | "yaml" | "yml"
-        | "toml" | "ini" | "cfg" | "conf" | "iss" | "env" | "properties" | "editorconfig"
-        | "reg" | "lock" | "cmake" | "proto" | "graphql" => {
+        | "ps1" | "bat" | "cmd" | "sql" | "html" | "htm" | "xhtml" | "mhtml" | "mht" | "css"
+        | "scss" | "vue" | "svelte" | "xml" | "xaml" | "csproj" | "json" | "jsonc" | "jsonl"
+        | "ndjson" | "yaml" | "yml" | "toml" | "ini" | "cfg" | "conf" | "iss" | "env"
+        | "properties" | "editorconfig" | "reg" | "lock" | "cmake" | "proto" | "graphql" => {
             (IconName::FileCode, Hsla::from(rgb(0x2563EB)))
         }
-        "zip" | "tar" | "gz" | "tgz" | "7z" | "rar" | "bz2" | "xz" | "zst" | "glimpseplugin" => {
+        "zip" | "7z" | "rar" | "tar" | "gz" | "tgz" | "bz2" | "tbz2" | "xz" | "txz" | "zst"
+        | "tzst" | "zstd" | "glimpseplugin" | "qlplugin" => {
             (IconName::FileArchive, Hsla::from(rgb(0x7C3AED)))
         }
         "png" | "jpg" | "jpeg" | "webp" | "gif" | "svg" | "bmp" | "ico" | "tif" | "tiff"
-        | "psd" | "ai" | "sketch" | "fig" | "qoi" => {
+        | "psd" | "ai" | "sketch" | "fig" | "qoi" | "tga" | "hdr" | "dds" => {
             (IconName::FileImage, Hsla::from(rgb(0x059669)))
         }
         "csv" | "tsv" | "xls" | "xlsx" | "xlsm" | "ods" => {
@@ -64,6 +66,7 @@ pub fn file_icon_spec(name: &str, is_dir: bool, is_expanded: bool, cx: &App) -> 
         "wav" | "flac" | "mp3" | "m4a" | "ogg" | "aac" | "opus" => {
             (IconName::Music, Hsla::from(rgb(0xDB2777)))
         }
+        "url" | "lnk" => (IconName::Link, Hsla::from(rgb(0x0284C7))),
         "md" | "markdown" | "mdx" | "txt" | "log" | "pdf" | "rtf" | "doc" | "docx" => {
             (IconName::FileText, Hsla::from(rgb(0x475569)))
         }

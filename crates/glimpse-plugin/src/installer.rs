@@ -34,6 +34,37 @@ pub fn default_plugins_dir() -> PathBuf {
     std::env::temp_dir().join("glimpse").join("plugins")
 }
 
+/// Returns candidate directories containing official preinstalled plugins shipped
+/// alongside the Glimpse executable (ordered from lowest to highest precedence):
+/// - Windows installed/portable: `<app>/plugins` (found via `<exe>/../plugins` or `<exe>/plugins`)
+/// - macOS app bundle: `Glimpse.app/Contents/Resources/plugins`
+/// - Developer checkout: `<exe>/plugins`
+pub fn bundled_plugins_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(exe_dir) = exe.parent()
+    {
+        // Windows `bin/glimpse-viewer.exe` -> `<app>/plugins`
+        if let Some(parent) = exe_dir.parent() {
+            let parent_plugins = parent.join("plugins");
+            if parent_plugins.is_dir() {
+                dirs.push(parent_plugins);
+            }
+            // macOS `Glimpse.app/Contents/MacOS/glimpse-viewer` -> `Contents/Resources/plugins`
+            let mac_res = parent.join("Resources").join("plugins");
+            if mac_res.is_dir() {
+                dirs.push(mac_res);
+            }
+        }
+        // Portable/root `<app>/Glimpse.exe` -> `<app>/plugins`
+        let sibling_plugins = exe_dir.join("plugins");
+        if sibling_plugins.is_dir() {
+            dirs.push(sibling_plugins);
+        }
+    }
+    dirs
+}
+
 /// Inspects a `.glimpseplugin` ZIP package and validates its `manifest.toml`
 /// without extracting any files to disk.
 pub fn inspect_package(package_path: impl AsRef<Path>) -> Result<PluginManifest> {
@@ -54,11 +85,23 @@ pub fn inspect_package(package_path: impl AsRef<Path>) -> Result<PluginManifest>
     };
     let manifest = PluginManifest::from_toml_str(&raw)?;
 
-    // Verify the declared entry file exists inside the package.
-    if archive.by_name(&manifest.entry).is_err() {
+    // Verify the resolved platform entry (or at least one platform entry) exists inside the package.
+    let resolved = manifest.resolved_entry();
+    let has_resolved = !resolved.is_empty() && archive.by_name(resolved).is_ok();
+    let has_any = [
+        manifest.entry.as_str(),
+        manifest.entry_windows.as_deref().unwrap_or(""),
+        manifest.entry_macos.as_deref().unwrap_or(""),
+        manifest.entry_linux.as_deref().unwrap_or(""),
+    ]
+    .into_iter()
+    .filter(|e| !e.is_empty())
+    .any(|e| archive.by_name(e).is_ok());
+
+    if !has_resolved && !has_any {
         bail!(
             "declared plugin entry `{}` was not found inside package",
-            manifest.entry
+            resolved
         );
     }
 
