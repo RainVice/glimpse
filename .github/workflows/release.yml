@@ -15,46 +15,59 @@ env:
 
 jobs:
   build-windows:
-    name: Windows (x86_64 Installer, Portable & Extensions)
+    name: Windows (x86_64 Installer & Portable)
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+
+      - name: Read bundled-plugins.json
+        id: bundled
+        shell: pwsh
+        run: |
+          $cfg = Get-Content bundled-plugins.json -Raw | ConvertFrom-Json
+          "repo=$($cfg.plugin_repo)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "ref=$($cfg.plugin_ref)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      - name: Checkout official plugins repository
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ steps.bundled.outputs.repo }}
+          ref: ${{ steps.bundled.outputs.ref }}
+          path: _plugins_src
+
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
 
       - name: Build microkernel binaries (daemon + viewer with zero format decoders)
         run: cargo build --release -p glimpse-daemon -p glimpse-viewer
 
-      - name: Build 9 core plugins and 2 optional extensions
-        run: cargo build --release --workspace --exclude glimpse-cli --exclude glimpse-daemon --exclude glimpse-viewer
-
-      - name: Stage Windows app layout (Glimpse.exe + 9 core native plugins)
+      - name: Build bundled plugins from ${{ steps.bundled.outputs.repo }}@${{ steps.bundled.outputs.ref }}
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force -Path dist/app/bin, dist/app/assets, dist/app/plugins, dist/extensions | Out-Null
+          $cfg = Get-Content bundled-plugins.json -Raw | ConvertFrom-Json
+          $pkgArgs = @()
+          foreach ($p in $cfg.bundled) {
+            $pkgArgs += "-p"
+            $pkgArgs += $p.crate
+          }
+          cargo build --release --manifest-path _plugins_src/Cargo.toml @pkgArgs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Stage Windows app layout (Glimpse.exe + bundled plugins)
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist/app/bin, dist/app/assets, dist/app/plugins | Out-Null
           Copy-Item target/release/glimpse-daemon.exe dist/app/Glimpse.exe
           Copy-Item target/release/glimpse-viewer.exe dist/app/bin/glimpse-viewer.exe
           Copy-Item assets/glimpse.ico dist/app/assets/glimpse.ico
           Copy-Item README.md, LICENSE-MIT, LICENSE-APACHE dist/app/
 
-          $corePlugins = @("folder","text","image","archive","markdown","html","font","pdf","audio")
-          foreach ($p in $corePlugins) {
-            $dst = "dist/app/plugins/dev.glimpse.$p"
+          $cfg = Get-Content bundled-plugins.json -Raw | ConvertFrom-Json
+          foreach ($p in $cfg.bundled) {
+            $dst = "dist/app/plugins/$($p.id)"
             New-Item -ItemType Directory -Force -Path $dst | Out-Null
-            Copy-Item "plugins/glimpse-plugin-$p/manifest.toml" "$dst/manifest.toml"
-            Copy-Item "target/release/glimpse_plugin_$p.dll" "$dst/glimpse_plugin_$p.dll"
-          }
-
-          # Package optional extensions (table, design) as standalone `.glimpseplugin` files
-          $extensions = @("table","design")
-          foreach ($ext in $extensions) {
-            $stage = "dist/ext_stage/$ext"
-            New-Item -ItemType Directory -Force -Path $stage | Out-Null
-            Copy-Item "extensions/glimpse-plugin-$ext/manifest.toml" "$stage/manifest.toml"
-            Copy-Item "target/release/glimpse_plugin_$ext.dll" "$stage/glimpse_plugin_$ext.dll"
-            $pkg = "dist/extensions/glimpse-plugin-$ext-windows-x64.glimpseplugin"
-            Compress-Archive -Path "$stage/*" -DestinationPath "$pkg.zip" -Force
-            Move-Item -Force "$pkg.zip" $pkg
+            Copy-Item "_plugins_src/$($p.dir)/manifest.toml" "$dst/manifest.toml"
+            Copy-Item "_plugins_src/target/release/$($p.lib).dll" "$dst/$($p.lib).dll"
           }
 
       - name: Build Windows Installer (Glimpse-Setup-x64.exe)
@@ -85,47 +98,51 @@ jobs:
             dist/Glimpse-Portable-x64.zip.sha256
           retention-days: 14
 
-      - uses: actions/upload-artifact@v4
-        with:
-          name: Glimpse-Extensions-Windows-x64
-          path: |
-            dist/extensions/*.glimpseplugin
-          retention-days: 14
-
   build-macos:
-    name: macOS (Apple Silicon DMG & Extensions)
+    name: macOS (Apple Silicon DMG)
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
+
+      - name: Read bundled-plugins.json
+        id: bundled
+        run: |
+          echo "repo=$(jq -r '.plugin_repo' bundled-plugins.json)" >> "$GITHUB_OUTPUT"
+          echo "ref=$(jq -r '.plugin_ref' bundled-plugins.json)" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout official plugins repository
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ steps.bundled.outputs.repo }}
+          ref: ${{ steps.bundled.outputs.ref }}
+          path: _plugins_src
+
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
 
       - name: Build microkernel binaries (daemon + viewer with zero format decoders)
         run: cargo build --release -p glimpse-daemon -p glimpse-viewer
 
-      - name: Build 9 core plugins and 2 optional extensions
-        run: cargo build --release --workspace --exclude glimpse-cli --exclude glimpse-daemon --exclude glimpse-viewer
+      - name: Build bundled plugins from ${{ steps.bundled.outputs.repo }}@${{ steps.bundled.outputs.ref }}
+        run: |
+          PKG_ARGS=()
+          while IFS= read -r crate; do
+            PKG_ARGS+=("-p" "$crate")
+          done < <(jq -r '.bundled[].crate' bundled-plugins.json)
+          cargo build --release --manifest-path _plugins_src/Cargo.toml "${PKG_ARGS[@]}"
 
-      - name: Bundle Glimpse.app (9 core plugins), create DMG, and package optional extensions
+      - name: Bundle Glimpse.app and create DMG
         run: |
           APP_DIR="dist/dmg_root/Glimpse.app"
-          mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources/plugins" dist/extensions
+          mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources/plugins"
           cp target/release/glimpse-viewer "$APP_DIR/Contents/MacOS/glimpse-viewer"
           cp target/release/glimpse-daemon "$APP_DIR/Contents/MacOS/glimpse-daemon"
 
-          for p in folder text image archive markdown html font pdf audio; do
-            DST="$APP_DIR/Contents/Resources/plugins/dev.glimpse.$p"
+          jq -r '.bundled[] | "\(.id)\t\(.dir)\t\(.lib)"' bundled-plugins.json | while IFS=$'\t' read -r pid pdir plib; do
+            DST="$APP_DIR/Contents/Resources/plugins/$pid"
             mkdir -p "$DST"
-            cp "plugins/glimpse-plugin-$p/manifest.toml" "$DST/manifest.toml"
-            cp "target/release/libglimpse_plugin_$p.dylib" "$DST/libglimpse_plugin_$p.dylib"
-          done
-
-          for ext in table design; do
-            STAGE="dist/ext_stage/$ext"
-            mkdir -p "$STAGE"
-            cp "extensions/glimpse-plugin-$ext/manifest.toml" "$STAGE/manifest.toml"
-            cp "target/release/libglimpse_plugin_$ext.dylib" "$STAGE/libglimpse_plugin_$ext.dylib"
-            (cd "$STAGE" && zip -q -r "../../../dist/extensions/glimpse-plugin-$ext-macos-arm64.glimpseplugin" .)
+            cp "_plugins_src/$pdir/manifest.toml" "$DST/manifest.toml"
+            cp "_plugins_src/target/release/lib${plib}.dylib" "$DST/lib${plib}.dylib"
           done
 
           # Generate native macOS .icns from assets/glimpse-256.png
@@ -179,13 +196,6 @@ jobs:
           path: |
             dist/Glimpse-macos-arm64.dmg
             dist/Glimpse-macos-arm64.dmg.sha256
-          retention-days: 14
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: Glimpse-Extensions-macOS-arm64
-          path: |
-            dist/extensions/*.glimpseplugin
           retention-days: 14
 
   publish-release:

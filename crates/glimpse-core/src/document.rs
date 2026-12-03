@@ -153,6 +153,10 @@ pub enum MarkdownBlock {
         language: Option<String>,
         code: String,
         highlighted_lines: Option<Vec<Vec<StyledSpan>>>,
+        /// Optional pre-rendered SVG diagram markup (e.g. pure-Rust `mermaid-svg` output).
+        rendered_svg: Option<String>,
+        /// Optional diagnostic when diagram rendering fails (allows fallback to highlighted source).
+        render_error: Option<String>,
     },
     ListItem {
         ordered: bool,

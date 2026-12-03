@@ -60,8 +60,16 @@ pub trait PlatformBridge: Send + Sync {
     /// (hidden from taskbar, rounded corners, topmost without stealing focus).
     fn configure_floating_overlay(&self, _raw_handle: isize, _topmost: bool) {}
 
-    /// Shows or raises the floating overlay without stealing focus from the file manager.
-    fn show_overlay_no_activate(&self, _raw_handle: isize, _topmost: bool) {}
+    /// Shows/raises the overlay at alpha=0 (visually invisible, yet presentable so GPUI renders
+    /// frame 1 of the new document without flashing the previous file's stale GPU backbuffer).
+    fn show_overlay_prepare_transparent(&self, _raw_handle: isize, _topmost: bool) {}
+
+    /// Reveals the prepared overlay at full opacity once GPUI has presented the fresh frame.
+    fn reveal_overlay_opaque(&self, _raw_handle: isize) {}
+
+    /// Makes the overlay instantly transparent (`alpha=0`) while keeping it presentable for 1 frame
+    /// so GPUI paints a clean empty frame over the DWM swapchain before [`Self::hide_overlay`].
+    fn hide_overlay_prepare(&self, _raw_handle: isize) {}
 
     /// Hides the floating overlay cleanly (no taskbar stub) while keeping the warm process alive.
     fn hide_overlay(&self, _raw_handle: isize) {}

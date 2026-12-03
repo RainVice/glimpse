@@ -7,9 +7,10 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 pub use glimpse_core::{
-    ArchiveEntry, DirectoryEntry, ImageFormatKind, InlineSpan, MarkdownBlock, PdfPagePreview,
-    PluginKind, PluginManifest, PluginPermission, PluginRuntime, PreviewAction, PreviewBody,
-    PreviewDocument, PropertyItem, StyledSpan, TableSheet, format_bytes,
+    ActionPlacement, ArchiveEntry, CancelToken, Decoder, DirectoryEntry, FileProbe,
+    ImageFormatKind, InlineSpan, MarkdownBlock, PdfOutlineItem, PdfPagePreview, PluginKind,
+    PluginManifest, PluginPermission, PluginRuntime, PreviewAction, PreviewBody, PreviewDocument,
+    PropertyItem, StyledSpan, TableSheet, format_bytes, priority,
 };
 
 /// Protocol version spoken by Glimpse Subprocess, WASM, and Native plugins.

@@ -47,6 +47,7 @@ fn leading_whitespace_cols(text: &str) -> usize {
 pub fn render_text_view<FMinimapJump, FMinimapBounds>(
     content: &str,
     encoding: &str,
+    language_hint: Option<&str>,
     highlighted_lines: Option<&[Vec<StyledSpan>]>,
     truncated: bool,
     total_bytes: u64,
@@ -457,6 +458,14 @@ where
         .child(workspace_row);
 
     let mut notes = Vec::new();
+    if let Some(lang) = language_hint
+        && !lang.is_empty()
+    {
+        notes.push(lang.to_string());
+    }
+    if !encoding.is_empty() {
+        notes.push(encoding.to_string());
+    }
     if search.error().is_some() {
         notes.push(strings.search_invalid_regex.to_string());
     } else if search.is_active() {
@@ -468,7 +477,7 @@ where
     }
     if truncated {
         notes.push(format!(
-            "{} ({encoding}, {} {})",
+            "{} ({} {})",
             strings.text_excerpt,
             strings.text_total,
             format_bytes(total_bytes)

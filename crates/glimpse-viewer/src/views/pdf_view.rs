@@ -9,10 +9,27 @@ use gpui_kit::{
     *,
 };
 
+use super::active_accent_colors;
+
+pub const PDF_VIEWPORT_PAD_Y: f32 = 20.0;
+pub const PDF_CARD_GAP_Y: f32 = 20.0;
+const PDF_CARD_CHROME_H: f32 = 22.0;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PdfNavTab {
     Thumbnails,
     Outline,
+}
+
+/// Computes the rendered vertical card height (image + border + caption) of a single PDF page
+/// in the continuous stream so scroll-offset ↔ active-page tracking stays in exact lockstep.
+pub fn pdf_page_card_height(meta: &PdfPagePreview, zoom_percent: Option<u32>) -> f32 {
+    let scale = zoom_percent.map(|pct| pct as f32 / 100.0).unwrap_or(1.0);
+    let base_w = (meta.width as f32 * 0.62).clamp(320.0, 760.0);
+    let aspect = (meta.height as f32) / (meta.width as f32).max(1.0);
+    let disp_w = (base_w * scale).max(200.0);
+    let disp_h = (disp_w * aspect).max(160.0);
+    disp_h + PDF_CARD_CHROME_H
 }
 
 /// Renders the draggable left PDF navigation island (Thumbnails | Outlines switcher).
@@ -35,9 +52,8 @@ where
 {
     let border = cx.theme().border.opacity(0.45);
     let muted = cx.theme().muted_foreground;
-    let primary = cx.theme().primary;
+    let (accent_base, accent_fg, active_bg) = active_accent_colors(cx);
     let hover_bg = cx.theme().accent.opacity(0.14);
-    let active_bg = primary.opacity(0.14);
 
     let tab_thumbs_cb = on_select_tab.clone();
     let tab_outline_cb = on_select_tab;
@@ -63,11 +79,17 @@ where
                 .px_2()
                 .py(px(4.0))
                 .rounded_md()
+                .border_1()
+                .border_color(if nav_tab == PdfNavTab::Thumbnails {
+                    accent_base.opacity(0.65)
+                } else {
+                    Hsla::transparent_black()
+                })
                 .cursor_pointer()
                 .text_xs()
                 .when(nav_tab == PdfNavTab::Thumbnails, |s| {
                     s.bg(active_bg)
-                        .text_color(primary)
+                        .text_color(accent_fg)
                         .font_weight(FontWeight::SEMIBOLD)
                 })
                 .when(nav_tab != PdfNavTab::Thumbnails, |s| {
@@ -88,11 +110,17 @@ where
                 .px_2()
                 .py(px(4.0))
                 .rounded_md()
+                .border_1()
+                .border_color(if nav_tab == PdfNavTab::Outline {
+                    accent_base.opacity(0.65)
+                } else {
+                    Hsla::transparent_black()
+                })
                 .cursor_pointer()
                 .text_xs()
                 .when(nav_tab == PdfNavTab::Outline, |s| {
                     s.bg(active_bg)
-                        .text_color(primary)
+                        .text_color(accent_fg)
                         .font_weight(FontWeight::SEMIBOLD)
                 })
                 .when(nav_tab != PdfNavTab::Outline, |s| {
@@ -110,7 +138,7 @@ where
                 )),
         );
 
-    let mut list = div().flex().flex_col().w_full().p_2().gap_2();
+    let mut nav_items: Vec<AnyElement> = Vec::new();
 
     match nav_tab {
         PdfNavTab::Thumbnails => {
@@ -133,7 +161,7 @@ where
                     .flex_shrink_0()
                     .border_1()
                     .border_color(if is_active {
-                        primary
+                        accent_base
                     } else {
                         border.opacity(0.6)
                     })
@@ -165,7 +193,7 @@ where
                 item = item.child(
                     div()
                         .text_xs()
-                        .text_color(if is_active { primary } else { muted })
+                        .text_color(if is_active { accent_fg } else { muted })
                         .font_weight(if is_active {
                             FontWeight::SEMIBOLD
                         } else {
@@ -174,12 +202,12 @@ where
                         .child(format!("{}", meta.page_number)),
                 );
 
-                list = list.child(item);
+                nav_items.push(item.into_any_element());
             }
         }
         PdfNavTab::Outline => {
             if outlines.is_empty() {
-                list = list.child(
+                nav_items.push(
                     div()
                         .flex()
                         .flex_col()
@@ -195,7 +223,8 @@ where
                                 .h(px(18.0))
                                 .text_color(muted.opacity(0.6)),
                         )
-                        .child(strings.pdf_no_outline),
+                        .child(strings.pdf_no_outline)
+                        .into_any_element(),
                 );
             } else {
                 for (i, item) in outlines.iter().enumerate() {
@@ -204,7 +233,7 @@ where
                     let indent = px(8.0 + f32::from(item.level.min(5)) * 12.0);
                     let cb = on_select_page.clone();
 
-                    list = list.child(
+                    nav_items.push(
                         div()
                             .id(ElementId::Name(format!("pdf-outline-{i}").into()))
                             .flex()
@@ -226,9 +255,14 @@ where
                                 Hsla::transparent_black()
                             })
                             .text_color(if is_active {
-                                primary
+                                accent_fg
                             } else {
                                 cx.theme().foreground
+                            })
+                            .font_weight(if is_active {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::NORMAL
                             })
                             .hover(move |s| s.bg(hover_bg))
                             .on_click(move |_, window, cx| cb(target_idx, window, cx))
@@ -242,9 +276,10 @@ where
                             .child(
                                 div()
                                     .flex_shrink_0()
-                                    .text_color(muted)
+                                    .text_color(if is_active { accent_fg } else { muted })
                                     .child(format!("{}", item.page_number)),
-                            ),
+                            )
+                            .into_any_element(),
                     );
                 }
             }
@@ -268,6 +303,8 @@ where
                 .min_h(px(0.0))
                 .overflow_hidden()
                 .child(
+                    // Thumbnails/outline items are direct children of `pdf-nav-viewport` so
+                    // `nav_scroll_handle.scroll_to_item(active_page)` synchronizes natively!
                     div()
                         .id("pdf-nav-viewport")
                         .flex()
@@ -276,18 +313,21 @@ where
                         .w_full()
                         .min_h(px(0.0))
                         .h_full()
+                        .p_2()
+                        .gap_2()
                         .overflow_y_scroll()
                         .track_scroll(nav_scroll_handle)
-                        .child(list),
+                        .children(nav_items),
                 )
                 .child(Scrollbar::vertical(nav_scroll_handle)),
         )
         .into_any_element()
 }
 
-/// Renders all rendered PDF pages as a continuous smooth vertical scroll stream.
+/// Renders all rendered PDF pages as a continuous smooth vertical scroll stream
+/// with `Ctrl/Cmd + Wheel` zooming and active page sync.
 #[allow(clippy::too_many_arguments)]
-pub fn render_pdf_view<FSelectPage>(
+pub fn render_pdf_view<FSelectPage, FWheelZoom>(
     page_count: usize,
     pages: &[PdfPagePreview],
     cached_pages: &[Arc<Image>],
@@ -297,14 +337,16 @@ pub fn render_pdf_view<FSelectPage>(
     scroll_handle: &ScrollHandle,
     strings: &Strings,
     on_select_page: FSelectPage,
+    on_wheel_zoom: FWheelZoom,
     cx: &App,
 ) -> AnyElement
 where
     FSelectPage: Fn(usize, &mut Window, &mut App) + Clone + 'static,
+    FWheelZoom: Fn(isize, &mut Window, &mut App) + Clone + 'static,
 {
     let muted = cx.theme().muted_foreground;
     let border = cx.theme().border.opacity(0.45);
-    let primary = cx.theme().primary;
+    let (accent_base, accent_fg, _) = active_accent_colors(cx);
 
     if pages.is_empty() {
         return div()
@@ -367,7 +409,7 @@ where
                     .bg(rgb(0xFFFFFF))
                     .border_1()
                     .border_color(if is_active {
-                        primary.opacity(0.6)
+                        accent_base.opacity(0.85)
                     } else {
                         border
                     })
@@ -382,7 +424,12 @@ where
             .child(
                 div()
                     .text_xs()
-                    .text_color(if is_active { primary } else { muted })
+                    .text_color(if is_active { accent_fg } else { muted })
+                    .font_weight(if is_active {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::NORMAL
+                    })
                     .child(format!(
                         "{} {} / {page_count}",
                         strings.pdf_page, meta.page_number
@@ -417,9 +464,18 @@ where
         .min_w(px(0.0))
         .min_h(px(0.0))
         .h_full()
-        .p_5()
-        .gap_5()
-        .track_scroll(scroll_handle);
+        .p(px(PDF_VIEWPORT_PAD_Y))
+        .gap(px(PDF_CARD_GAP_Y))
+        .track_scroll(scroll_handle)
+        .on_scroll(move |ev: &ScrollEvent, window, cx| {
+            if ev.modifiers.control || ev.modifiers.platform {
+                let dy: f32 = ev.delta.pixel_delta(px(24.0)).y.into();
+                if dy.abs() > 0.1 {
+                    cx.stop_propagation();
+                    on_wheel_zoom(if dy > 0.0 { 1 } else { -1 }, window, cx);
+                }
+            }
+        });
 
     viewport = if zoom_percent.is_some_and(|z| z > 100) {
         viewport.overflow_scroll()

@@ -4,64 +4,54 @@
 
 ## Architecture Highlights
 
-- **Dual-Process Microkernel**:
+- **Pure Microkernel Core (`RainVice/glimpse`)**:
   - `glimpse-daemon`: Pure OS-native resident process (no GPU/UI framework linked, targeting **≤ 5 MB** idle RAM).
-  - `glimpse-viewer`: GPU-accelerated GPUI (`gpui-kit`) window spawned on demand and reclaimed after an idle grace window.
-- **First-Class Lazy Plugin System** (`glimpse-plugin`):
-  - Scans only `manifest.toml` on startup (zero eager plugin code loading).
-  - Supports **Format**, **Inspector (Spotter)**, and **Action** extension points via **WASM** and **Subprocess (JSON-RPC)** runtimes.
-  - `.glimpseplugin` package format for instant preview-and-install workflow.
-- **Zero-UI-Dependency Core & Decoders** (`glimpse-core`, `glimpse-decoders`, `glimpse-ipc`):
-  - Fully unit-testable in headless CI with clean `PreviewDocument` intermediate representation.
+  - `glimpse-viewer`: GPU-accelerated GPUI (`gpui-kit`) floating Islands UI window with zero format-decoder crates linked directly into the core binary.
+  - Built-in microkernel decoders cover ONLY `.glimpseplugin` package installation previews and the universal Hex/Info fallback.
+- **Independent Plugin Ecosystem ([`RainVice/glimpse-plugin`](https://github.com/RainVice/glimpse-plugin))**:
+  - All format previewers (Folder, Text/Code, Image, Archive, Markdown + Mermaid, HTML + WebView, Font, PDF, Audio, Table, Design Thumbnails) live independently in `RainVice/glimpse-plugin`.
+  - Scans only `manifest.toml` on startup (zero eager plugin code loading) and supports **Native C-ABI**, **WASM**, and **Subprocess (JSON-RPC)** runtimes.
+  - `bundled-plugins.json` declares which plugins Glimpse bundles into official Windows Setup/Portable and macOS DMG installers at release time.
+  - Drop or Spacebar-preview any `.glimpseplugin` package for one-click installation.
 
 ## Workspace Layout
 
 ```text
 crates/
-├── glimpse-core        # FileProbe, PreviewDocument IR, CancelToken, Config, PluginManifest
+├── glimpse-core        # FileProbe, PreviewDocument IR, CancelToken, Config, i18n, PluginManifest
 ├── glimpse-ipc         # Length-prefixed Named Pipe / Unix Socket IPC protocol
-├── glimpse-decoders    # Built-in fast decoders (Text, Folder, Hex/Fallback, ...)
-├── glimpse-plugin      # Lazy manifest registry & plugin runtimes
-├── glimpse-plugin-sdk  # Public SDK contract for community plugins
-├── glimpse-platform    # Windows (windows-rs) & macOS (objc2) native bridges
-├── glimpse-daemon      # Ultra-lightweight resident tray & trigger daemon
+├── glimpse-decoders    # Microkernel decoders (.glimpseplugin installer preview & Hex fallback)
+├── glimpse-plugin      # Lazy manifest registry, .glimpseplugin installer & Native/WASM/RPC host
+├── glimpse-plugin-sdk  # Public SDK & C-ABI v1 contract for official and community plugins
+├── glimpse-platform    # Windows (windows-rs) & macOS native bridges
+├── glimpse-daemon      # Ultra-lightweight resident tray & keyboard hook daemon
 ├── glimpse-cli         # Command-line entrypoint (`glimpse <path...>`)
-└── glimpse-viewer      # GPUI preview window host (`gpui-kit`)
+└── glimpse-viewer      # GPUI floating Islands UI preview host (`gpui-kit`)
+bundled-plugins.json    # Declarative list of plugins bundled into Glimpse releases
 ```
-
-## Built-in Decoders (Phase 1)
-
-| Priority | Decoder | Formats |
-| :-: | :--- | :--- |
-| 80 | `builtin.design_thumbnail` | Figma (`.fig`), Sketch (`.sketch`), XMind (`.xmind`), Krita (`.kra`) embedded thumbnails |
-| 60 | `builtin.image` | PNG, JPEG, GIF (animated), WebP (animated), SVG, BMP, ICO, TIFF, PNM |
-| 55 | `builtin.markdown` | CommonMark + GFM tables, task lists, code blocks (native GPUI rendering) |
-| 55 | `builtin.table` | CSV, TSV (UTF-8/GBK auto-detect), Excel (`.xlsx`, `.xls`, `.xlsm`, `.xlsb`, `.ods` multi-sheet) |
-| 50 | `builtin.archive` | ZIP, TAR, TAR.GZ / TGZ, JAR, WHL, EPUB, APK, `.glimpseplugin` (read-only directory tree) |
-| 20 | `builtin.text` | Code & text with `memmap2` bounded reads, UTF-8/UTF-16/GBK detection, pure-Rust `syntect` highlighting |
-| 10 | `builtin.folder` | Cancellable directory listing & summary |
-| 0 | `builtin.hex_fallback` | Universal hex + ASCII binary inspector |
 
 ## Keyboard Shortcuts
 
-- `Esc` — Close search bar, or close preview window
-- `←` / `→` — Navigate selected files or adjacent directory siblings (backed by a background LRU Preloader)
-- `Ctrl/Cmd + F` — Live in-preview search & row/entry filtering
-- `Ctrl/Cmd + C` — Copy Anything (copies rendered image on Image view, text/Markdown/TSV/Hex otherwise)
-- `Ctrl/Cmd + I` — Toggle Spotter metadata inspector sidebar
-- `Ctrl/Cmd + P` — Toggle Pin mode
-- `Ctrl/Cmd + =` / `-` / `0` — Image zoom in / zoom out / Fit
+- `Space` / `Esc` — Toggle or close preview window (closes Lightbox / Search / Split preview first)
+- `←` / `→` — Navigate sibling files or PDF pages (backed by background LRU Preloader)
+- `Ctrl/Cmd + F` — Live in-preview search with `Cc` (case), `W` (whole word), and `.*` (regex) toggles
+- `Ctrl/Cmd + C` — Copy selected text, active image/PDF page, or full content
+- `Ctrl/Cmd + A` — Select all text in text/code/Markdown/HTML/hex views
+- `Ctrl/Cmd + I` — Toggle Spotter file inspector island
+- `Ctrl/Cmd + P` — Pin preview window (prevent auto-hide)
+- `Ctrl/Cmd + =` / `-` / `0` / `Ctrl+Wheel` — Zoom image or PDF view / Reset to fit
+- `Enter` — Open active file with system default application
 
 ## Quick Start
 
 ```bash
-# Run core/decoder/ipc/plugin tests
+# Run workspace checks and tests
 cargo test --workspace --exclude glimpse-viewer
 
 # Probe any file from CLI
 cargo run -p glimpse-cli -- --probe README.md
 
-# Launch the GPUI preview window (requires Windows MSVC+CMake or macOS Xcode)
+# Launch the GPUI preview window (Windows or macOS)
 cargo run -p glimpse-viewer -- README.md
 ```
 

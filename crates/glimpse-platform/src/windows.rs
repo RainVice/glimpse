@@ -12,7 +12,7 @@ use std::{
 use anyhow::{Result, bail};
 use tracing::{debug, warn};
 use windows::Win32::{
-    Foundation::{CloseHandle, HWND, LPARAM, LRESULT, POINT, WPARAM},
+    Foundation::{COLORREF, CloseHandle, HWND, LPARAM, LRESULT, POINT, WPARAM},
     Graphics::Dwm::{DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute},
     System::{
         Com::{
@@ -48,14 +48,15 @@ use windows::Win32::{
             FindWindowExW, GUITHREADINFO, GWL_EXSTYLE, GetClassNameW, GetCursorPos,
             GetForegroundWindow, GetGUIThreadInfo, GetMessageW, GetWindowLongPtrW,
             GetWindowThreadProcessId, HHOOK, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST,
-            IDI_APPLICATION, KBDLLHOOKSTRUCT, LR_DEFAULTCOLOR, LoadIconW, MF_CHECKED, MF_DISABLED,
-            MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, PostQuitMessage,
-            RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-            SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetForegroundWindow, SetWindowLongPtrW,
-            SetWindowPos, SetWindowsHookExW, ShowWindowAsync, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
-            TrackPopupMenu, TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL, WINDOW_EX_STYLE,
-            WINDOW_STYLE, WM_APP, WM_COMMAND, WM_DESTROY, WM_KEYDOWN, WM_RBUTTONUP, WNDCLASSW,
-            WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+            IDI_APPLICATION, KBDLLHOOKSTRUCT, LR_DEFAULTCOLOR, LWA_ALPHA, LoadIconW, MF_CHECKED,
+            MF_DISABLED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG,
+            PostQuitMessage, RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED,
+            SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
+            SetForegroundWindow, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos,
+            SetWindowsHookExW, ShowWindowAsync, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TrackPopupMenu,
+            TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL, WINDOW_EX_STYLE, WINDOW_STYLE,
+            WM_APP, WM_COMMAND, WM_DESTROY, WM_KEYDOWN, WM_RBUTTONUP, WNDCLASSW, WS_EX_APPWINDOW,
+            WS_EX_LAYERED, WS_EX_TOOLWINDOW,
         },
     },
 };
@@ -370,13 +371,23 @@ impl PlatformBridge for WindowsPlatform {
         }
     }
 
-    fn show_overlay_no_activate(&self, raw_handle: isize, topmost: bool) {
+    fn show_overlay_prepare_transparent(&self, raw_handle: isize, topmost: bool) {
         if raw_handle == 0 {
             return;
         }
         let hwnd = HWND(raw_handle as *mut core::ffi::c_void);
-        // SAFETY: Raises/shows our floating preview HWND without activating or stealing focus.
+        // SAFETY: Sets WS_EX_LAYERED alpha=0 BEFORE showing the HWND so DWM never flashes the
+        // previous file's stale GPU swapchain while GPUI renders frame 1 of the new document.
         unsafe {
+            let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            let next_ex = (ex & !(WS_EX_APPWINDOW.0 as isize))
+                | (WS_EX_TOOLWINDOW.0 as isize)
+                | (WS_EX_LAYERED.0 as isize);
+            if next_ex != ex {
+                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next_ex);
+            }
+            let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 0, LWA_ALPHA);
+
             let insert_after = if topmost { HWND_TOPMOST } else { HWND_TOP };
             let _ = ShowWindowAsync(hwnd, SW_SHOWNOACTIVATE);
             let _ = SetWindowPos(
@@ -388,6 +399,49 @@ impl PlatformBridge for WindowsPlatform {
                 0,
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
             );
+        }
+    }
+
+    fn reveal_overlay_opaque(&self, raw_handle: isize) {
+        if raw_handle == 0 {
+            return;
+        }
+        let hwnd = HWND(raw_handle as *mut core::ffi::c_void);
+        // SAFETY: Restores full opacity and strips WS_EX_LAYERED so Windows 11 Mica/ClearType
+        // compositing runs natively once GPUI has presented the fresh frame.
+        unsafe {
+            let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
+            let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            let next_ex = ex & !(WS_EX_LAYERED.0 as isize);
+            if next_ex != ex {
+                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next_ex);
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                );
+            }
+        }
+    }
+
+    fn hide_overlay_prepare(&self, raw_handle: isize) {
+        if raw_handle == 0 {
+            return;
+        }
+        let hwnd = HWND(raw_handle as *mut core::ffi::c_void);
+        // SAFETY: Instantly hides pixels via alpha=0 while keeping IsWindowVisible(hwnd) true for
+        // one frame so GPUI flushes a clean blank frame over the DWM swapchain before SW_HIDE.
+        unsafe {
+            let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            let next_ex = ex | (WS_EX_LAYERED.0 as isize);
+            if next_ex != ex {
+                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next_ex);
+            }
+            let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 0, LWA_ALPHA);
         }
     }
 

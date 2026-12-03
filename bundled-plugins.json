@@ -1,0 +1,60 @@
+{
+  "plugin_repo": "RainVice/glimpse-plugin",
+  "plugin_ref": "main",
+  "bundled": [
+    {
+      "id": "dev.glimpse.folder",
+      "crate": "glimpse-plugin-folder",
+      "dir": "plugins/folder",
+      "lib": "glimpse_plugin_folder"
+    },
+    {
+      "id": "dev.glimpse.text",
+      "crate": "glimpse-plugin-text",
+      "dir": "plugins/text",
+      "lib": "glimpse_plugin_text"
+    },
+    {
+      "id": "dev.glimpse.image",
+      "crate": "glimpse-plugin-image",
+      "dir": "plugins/image",
+      "lib": "glimpse_plugin_image"
+    },
+    {
+      "id": "dev.glimpse.archive",
+      "crate": "glimpse-plugin-archive",
+      "dir": "plugins/archive",
+      "lib": "glimpse_plugin_archive"
+    },
+    {
+      "id": "dev.glimpse.markdown",
+      "crate": "glimpse-plugin-markdown",
+      "dir": "plugins/markdown",
+      "lib": "glimpse_plugin_markdown"
+    },
+    {
+      "id": "dev.glimpse.html",
+      "crate": "glimpse-plugin-html",
+      "dir": "plugins/html",
+      "lib": "glimpse_plugin_html"
+    },
+    {
+      "id": "dev.glimpse.font",
+      "crate": "glimpse-plugin-font",
+      "dir": "plugins/font",
+      "lib": "glimpse_plugin_font"
+    },
+    {
+      "id": "dev.glimpse.pdf",
+      "crate": "glimpse-plugin-pdf",
+      "dir": "plugins/pdf",
+      "lib": "glimpse_plugin_pdf"
+    },
+    {
+      "id": "dev.glimpse.audio",
+      "crate": "glimpse-plugin-audio",
+      "dir": "plugins/audio",
+      "lib": "glimpse_plugin_audio"
+    }
+  ]
+}

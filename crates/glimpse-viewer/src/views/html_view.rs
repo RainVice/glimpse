@@ -176,9 +176,11 @@ where
             .into_any_element();
     }
 
+    let empty_mermaid_source = std::collections::HashSet::new();
     let body = render_markdown_view(
         blocks,
         raw_html,
+        Some("HTML"),
         source_highlighted_lines,
         truncated,
         search,
@@ -192,10 +194,12 @@ where
         selection_handles,
         minimap_bounds,
         inline_images,
+        &empty_mermaid_source,
         strings,
         on_open_url,
         on_copy_code,
         on_open_image,
+        |_, _, _| {},
         on_minimap_bounds,
         on_minimap_jump,
         cx,

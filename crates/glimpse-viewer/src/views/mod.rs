@@ -13,10 +13,42 @@ use std::ops::Range;
 
 use gpui_kit::{
     assets::IconName,
-    component::{ActiveTheme, Icon},
+    component::{ActiveTheme, Icon, button::ButtonCustomVariant},
     *,
 };
 use regex::{Regex, RegexBuilder};
+
+/// High-contrast semantic accent palette `(base, fg, tint_bg)` for active toggle buttons,
+/// search flags (`Cc`/`W`/`.+`), and active segmented controls across both Light and Dark themes.
+///
+/// Using a vivid blue accent instead of `theme.primary` guarantees unmistakable visual distinction
+/// in Light mode (where `theme.primary` is near-black `#18181B` and fades into pale gray at low alpha).
+pub fn active_accent_colors(cx: &App) -> (Hsla, Hsla, Hsla) {
+    if cx.theme().is_dark() {
+        let base = Hsla::from(rgb(0x60A5FA));
+        let fg = Hsla::from(rgb(0xBFDBFE));
+        let tint_bg = Hsla::from(rgb(0x3B82F6)).opacity(0.28);
+        (base, fg, tint_bg)
+    } else {
+        let base = Hsla::from(rgb(0x2563EB));
+        let fg = Hsla::from(rgb(0x1D4ED8));
+        let tint_bg = Hsla::from(rgb(0x2563EB)).opacity(0.18);
+        (base, fg, tint_bg)
+    }
+}
+
+/// High-contrast `ButtonCustomVariant` for active toggle buttons (crisp blue tint fill + clear border + vivid icon/text).
+pub fn active_toggle_variant(cx: &App) -> ButtonCustomVariant {
+    let (base, fg, _) = active_accent_colors(cx);
+    // Note: `gpui-component` renders `color` at 20% fill and 100% border, so passing a strong
+    // opaque/near-opaque accent yields a crisp unmistakable active toggle in both themes!
+    ButtonCustomVariant::new(cx)
+        .color(base.opacity(0.90))
+        .foreground(fg)
+        .hover(base.opacity(0.28))
+        .hover_foreground(fg)
+        .active(base.opacity(0.38))
+}
 
 /// Toggleable search flags displayed inside the preview search bar (`Cc` / `W` / `.*`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

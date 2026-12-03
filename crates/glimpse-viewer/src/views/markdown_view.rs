@@ -1,4 +1,8 @@
-use std::{collections::HashMap, ops::Range, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    ops::Range,
+    sync::Arc,
+};
 
 use glimpse_core::{InlineSpan, MarkdownBlock, Strings, StyledSpan, spans_plain_text};
 use gpui_kit::{
@@ -11,7 +15,10 @@ use gpui_kit::{
     *,
 };
 
-use super::{SearchMatcher, merge_search_highlights, text_view::render_text_view};
+use super::{
+    SearchMatcher, active_accent_colors, active_toggle_variant, merge_search_highlights,
+    text_view::render_text_view,
+};
 use crate::selectable_text::SelectableText;
 
 /// Cached loaded inline image with its decoded natural dimensions for accurate GPUI layout & Lightbox.
@@ -189,9 +196,8 @@ where
 {
     let border = cx.theme().border.opacity(0.42);
     let muted = cx.theme().muted_foreground;
-    let primary = cx.theme().primary;
+    let (_, accent_fg, active_toc_bg) = active_accent_colors(cx);
     let hover_bg = cx.theme().accent.opacity(0.14);
-    let active_toc_bg = primary.opacity(0.14);
 
     let headings: Vec<(usize, u8, &str)> = blocks
         .iter()
@@ -241,7 +247,7 @@ where
 
             item = if is_active {
                 item.bg(active_toc_bg)
-                    .text_color(primary)
+                    .text_color(accent_fg)
                     .font_weight(FontWeight::SEMIBOLD)
             } else if *level == 1 {
                 item.font_weight(FontWeight::MEDIUM)
@@ -313,9 +319,17 @@ where
 /// Renders the main Markdown content canvas (or source code view when `source_mode == true`).
 /// The TOC sidebar is rendered separately via [`render_toc_island`] inside the universal Islands dock.
 #[allow(clippy::too_many_arguments)]
-pub fn render_markdown_view<FOpenUrl, FCopyCode, FOpenImage, FMinimapBounds, FMinimapJump>(
+pub fn render_markdown_view<
+    FOpenUrl,
+    FCopyCode,
+    FOpenImage,
+    FToggleMermaid,
+    FMinimapBounds,
+    FMinimapJump,
+>(
     blocks: &[MarkdownBlock],
     raw_source: &str,
+    source_language_hint: Option<&str>,
     source_highlighted_lines: Option<&[Vec<StyledSpan>]>,
     truncated: bool,
     search: &SearchMatcher,
@@ -329,10 +343,12 @@ pub fn render_markdown_view<FOpenUrl, FCopyCode, FOpenImage, FMinimapBounds, FMi
     selection_handles: &[TextSelectionHandle],
     minimap_bounds: Option<Bounds<Pixels>>,
     inline_images: &HashMap<String, LoadedInlineImage>,
+    mermaid_source_blocks: &HashSet<usize>,
     strings: &Strings,
     on_open_url: FOpenUrl,
     on_copy_code: FCopyCode,
     on_open_image: FOpenImage,
+    on_toggle_mermaid: FToggleMermaid,
     on_minimap_bounds: FMinimapBounds,
     on_minimap_jump: FMinimapJump,
     cx: &App,
@@ -341,6 +357,7 @@ where
     FOpenUrl: Fn(String) + Clone + 'static,
     FCopyCode: Fn(String, &mut Window, &mut App) + Clone + 'static,
     FOpenImage: Fn(String, String, &mut Window, &mut App) + Clone + 'static,
+    FToggleMermaid: Fn(usize, &mut Window, &mut App) + Clone + 'static,
     FMinimapBounds: Fn(Bounds<Pixels>) + Clone + 'static,
     FMinimapJump: Fn(f32, &mut Window, &mut App) + Clone + 'static,
 {
@@ -348,6 +365,7 @@ where
         return render_text_view(
             raw_source,
             "UTF-8",
+            source_language_hint,
             source_highlighted_lines,
             truncated,
             raw_source.len() as u64,
@@ -369,6 +387,7 @@ where
     let muted = cx.theme().muted_foreground;
     let secondary = cx.theme().secondary.opacity(0.72);
     let primary = cx.theme().primary;
+    let (accent_base, accent_fg, _) = active_accent_colors(cx);
     let span_match_bg = Hsla::from(rgb(0xF59E0B)).opacity(0.32);
     let active_span_bg = Hsla::from(rgb(0xF97316)).opacity(0.48);
     let active_block_bg = Hsla::from(rgb(0xF97316)).opacity(0.12);
@@ -430,7 +449,7 @@ where
                 if !heading_matches.is_empty() && is_active_match {
                     el = el.bg(active_block_bg).rounded_sm().px_1();
                 } else if is_selected_heading {
-                    el = el.text_color(primary);
+                    el = el.text_color(accent_fg);
                 }
                 el.into_any_element()
             }
@@ -453,9 +472,66 @@ where
                 language,
                 code,
                 highlighted_lines,
+                rendered_svg,
+                render_error,
             } => {
                 let code_for_copy = code.clone();
                 let copy_cb = on_copy_code.clone();
+                let is_mermaid = rendered_svg.is_some()
+                    || render_error.is_some()
+                    || language
+                        .as_deref()
+                        .is_some_and(|l| l.eq_ignore_ascii_case("mermaid"));
+                let mermaid_key = format!("mermaid://{block_idx}");
+                let loaded_diagram = if is_mermaid {
+                    inline_images.get(&mermaid_key)
+                } else {
+                    None
+                };
+                let showing_diagram =
+                    loaded_diagram.is_some() && !mermaid_source_blocks.contains(&block_idx);
+
+                let mut right_actions = div().flex().flex_row().items_center().gap_1();
+                if is_mermaid && loaded_diagram.is_some() {
+                    let toggle_diag = on_toggle_mermaid.clone();
+                    let toggle_src = on_toggle_mermaid.clone();
+                    let diag_btn =
+                        Button::new(ElementId::Name(format!("mermaid-diag-{block_idx}").into()))
+                            .xsmall()
+                            .label(strings.mermaid_diagram);
+                    let diag_btn = if showing_diagram {
+                        diag_btn.custom(active_toggle_variant(cx))
+                    } else {
+                        diag_btn.ghost().on_click(move |_, window, cx| {
+                            toggle_diag(block_idx, window, cx);
+                        })
+                    };
+
+                    let src_btn =
+                        Button::new(ElementId::Name(format!("mermaid-src-{block_idx}").into()))
+                            .xsmall()
+                            .label(strings.mermaid_source);
+                    let src_btn = if !showing_diagram {
+                        src_btn.custom(active_toggle_variant(cx))
+                    } else {
+                        src_btn.ghost().on_click(move |_, window, cx| {
+                            toggle_src(block_idx, window, cx);
+                        })
+                    };
+
+                    right_actions = right_actions.child(diag_btn).child(src_btn);
+                }
+
+                right_actions = right_actions.child(
+                    Button::new(ElementId::Name(format!("copy-code-{block_idx}").into()))
+                        .ghost()
+                        .xsmall()
+                        .icon(Icon::new(IconName::Copy).w(px(12.0)).h(px(12.0)))
+                        .tooltip(strings.tip_copy_code)
+                        .on_click(move |_, window, cx| {
+                            copy_cb(code_for_copy.clone(), window, cx);
+                        }),
+                );
 
                 let header = div()
                     .flex()
@@ -471,82 +547,128 @@ where
                         div()
                             .text_xs()
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(muted)
+                            .text_color(if is_mermaid { accent_fg } else { muted })
                             .child(language.clone().unwrap_or_else(|| "text".to_string())),
                     )
-                    .child(
-                        Button::new(ElementId::Name(format!("copy-code-{block_idx}").into()))
-                            .ghost()
-                            .xsmall()
-                            .icon(Icon::new(IconName::Copy).w(px(12.0)).h(px(12.0)))
-                            .tooltip(strings.tip_copy_code)
-                            .on_click(move |_, window, cx| {
-                                copy_cb(code_for_copy.clone(), window, cx);
-                            }),
-                    );
+                    .child(right_actions);
 
-                // Build a single unified highlighted StyledText for the entire code block so users can
-                // smoothly drag-select across multiple lines inside the code block!
-                let (full_code, code_highlights) = if let Some(hl_lines) = highlighted_lines {
-                    let mut text = String::new();
-                    let mut hls = Vec::new();
-                    for (line_idx, spans) in hl_lines.iter().enumerate() {
-                        if line_idx > 0 {
-                            text.push('\n');
-                        }
-                        for span in spans {
-                            let start = text.len();
-                            text.push_str(&span.text);
-                            let end = text.len();
-                            if start < end {
-                                hls.push((
-                                    start..end,
-                                    HighlightStyle {
-                                        color: Some(Hsla::from(rgb(span.rgb))),
-                                        ..Default::default()
-                                    },
-                                ));
+                let (body_el, has_active_code_match): (AnyElement, bool) = if showing_diagram
+                    && let Some(loaded_img) = loaded_diagram
+                {
+                    let nat_w = (loaded_img.width as f32).max(1.0);
+                    let nat_h = (loaded_img.height as f32).max(1.0);
+                    let max_w = 680.0f32;
+                    let max_h = 480.0f32;
+                    let scale = (max_w / nat_w).min(max_h / nat_h).min(1.5);
+                    let disp_w = (nat_w * scale).max(120.0);
+                    let disp_h = (nat_h * scale).max(64.0);
+                    let open_cb = on_open_image.clone();
+                    let key_owned = mermaid_key.clone();
+
+                    let diagram_stage = div()
+                        .id(ElementId::Name(format!("md-mermaid-{block_idx}").into()))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .w_full()
+                        .p_4()
+                        .bg(rgb(0xFFFFFF))
+                        .cursor_pointer()
+                        .hover(move |s| s.border_color(accent_base))
+                        .on_click(move |_, window, cx| {
+                            open_cb(key_owned.clone(), "Mermaid".to_string(), window, cx);
+                        })
+                        .child(
+                            img(loaded_img.image.clone())
+                                .w(px(disp_w))
+                                .h(px(disp_h))
+                                .max_w_full()
+                                .object_fit(ObjectFit::Contain),
+                        )
+                        .into_any_element();
+                    (diagram_stage, false)
+                } else {
+                    // Build a single unified highlighted StyledText for the entire code block so users can
+                    // smoothly drag-select across multiple lines inside the code block!
+                    let (full_code, code_highlights) = if let Some(hl_lines) = highlighted_lines {
+                        let mut text = String::new();
+                        let mut hls = Vec::new();
+                        for (line_idx, spans) in hl_lines.iter().enumerate() {
+                            if line_idx > 0 {
+                                text.push('\n');
+                            }
+                            for span in spans {
+                                let start = text.len();
+                                text.push_str(&span.text);
+                                let end = text.len();
+                                if start < end {
+                                    hls.push((
+                                        start..end,
+                                        HighlightStyle {
+                                            color: Some(Hsla::from(rgb(span.rgb))),
+                                            ..Default::default()
+                                        },
+                                    ));
+                                }
                             }
                         }
-                    }
-                    (text, hls)
-                } else {
-                    (code.clone(), Vec::new())
-                };
-
-                let code_matches = search.find_ranges(&full_code);
-                let has_code_match = !code_matches.is_empty();
-                let merged_code_hl = merge_search_highlights(
-                    code_highlights,
-                    &code_matches,
-                    if is_active_match {
-                        active_span_bg
+                        (text, hls)
                     } else {
-                        span_match_bg
-                    },
-                );
+                        (code.clone(), Vec::new())
+                    };
 
-                let code_el: AnyElement = if let Some(h) = sel_handle {
-                    SelectableText::new(h.clone(), full_code, merged_code_hl, order)
-                        .into_any_element()
-                } else if merged_code_hl.is_empty() {
-                    div().child(full_code).into_any_element()
-                } else {
-                    StyledText::new(full_code)
-                        .with_highlights(merged_code_hl)
-                        .into_any_element()
+                    let code_matches = search.find_ranges(&full_code);
+                    let has_code_match = !code_matches.is_empty();
+                    let merged_code_hl = merge_search_highlights(
+                        code_highlights,
+                        &code_matches,
+                        if is_active_match {
+                            active_span_bg
+                        } else {
+                            span_match_bg
+                        },
+                    );
+
+                    let code_el: AnyElement = if let Some(h) = sel_handle {
+                        SelectableText::new(h.clone(), full_code, merged_code_hl, order)
+                            .into_any_element()
+                    } else if merged_code_hl.is_empty() {
+                        div().child(full_code).into_any_element()
+                    } else {
+                        StyledText::new(full_code)
+                            .with_highlights(merged_code_hl)
+                            .into_any_element()
+                    };
+
+                    let mut code_wrap = div().flex().flex_col().w_full().min_w(px(0.0));
+                    if let Some(err) = render_error {
+                        code_wrap = code_wrap.child(
+                            div()
+                                .px_3()
+                                .py(px(5.0))
+                                .border_b_1()
+                                .border_color(Hsla::from(rgb(0xD97706)).opacity(0.35))
+                                .bg(Hsla::from(rgb(0xF59E0B)).opacity(0.12))
+                                .text_xs()
+                                .text_color(Hsla::from(rgb(0xB45309)))
+                                .child(format!("{}: {err}", strings.mermaid_error_prefix)),
+                        );
+                    }
+                    let mut code_body = div()
+                        .w_full()
+                        .min_w(px(0.0))
+                        .p_3()
+                        .font_family(mono.clone())
+                        .text_xs()
+                        .child(code_el);
+                    if has_code_match && is_active_match {
+                        code_body = code_body.bg(active_block_bg);
+                    }
+                    (
+                        code_wrap.child(code_body).into_any_element(),
+                        has_code_match && is_active_match,
+                    )
                 };
-
-                let mut code_body = div()
-                    .w_full()
-                    .min_w(px(0.0))
-                    .p_3()
-                    .font_family(mono.clone())
-                    .text_xs()
-                    .child(code_el);
-                if has_code_match && is_active_match {
-                    code_body = code_body.bg(active_block_bg);
-                }
 
                 div()
                     .flex()
@@ -557,14 +679,14 @@ where
                     .rounded_lg()
                     .bg(secondary)
                     .border_1()
-                    .border_color(if has_code_match && is_active_match {
+                    .border_color(if has_active_code_match {
                         Hsla::from(rgb(0xF97316)).opacity(0.75)
                     } else {
                         border
                     })
                     .overflow_hidden()
                     .child(header)
-                    .child(code_body)
+                    .child(body_el)
                     .into_any_element()
             }
             MarkdownBlock::ListItem {

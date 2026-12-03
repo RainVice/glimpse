@@ -54,7 +54,7 @@ use tracing::{debug, info, warn};
 use crate::{
     islands::{ActivePaneResize, IslandPane, island_card, render_island_workspace},
     views::{
-        SearchMatcher, SearchOptions,
+        SearchMatcher, SearchOptions, active_accent_colors, active_toggle_variant,
         archive_view::{
             collect_all_archive_dirs, default_expanded_archive_dirs, render_archive_view,
         },
@@ -66,7 +66,10 @@ use crate::{
             fit_scale_for_stage, render_image_lightbox, render_image_view, to_gpui_image_format,
         },
         markdown_view::{LoadedInlineImage, render_markdown_view, render_toc_island},
-        pdf_view::{PdfNavTab, render_pdf_nav_island, render_pdf_view},
+        pdf_view::{
+            PDF_CARD_GAP_Y, PDF_VIEWPORT_PAD_Y, PdfNavTab, pdf_page_card_height,
+            render_pdf_nav_island, render_pdf_view,
+        },
         render_file_icon, sniff_image_format_and_dims,
         table_view::{TableSort, render_table_view},
         text_view::{MAX_RENDERED_LINES, render_text_view},
@@ -223,13 +226,7 @@ fn toolbar_icon_btn(
             .active(Hsla::from(rgb(0xC50F1F)));
         btn = btn.custom(style);
     } else if active {
-        let style = ButtonCustomVariant::new(cx)
-            .color(cx.theme().primary.opacity(0.16))
-            .foreground(cx.theme().primary)
-            .hover(cx.theme().primary.opacity(0.24))
-            .hover_foreground(cx.theme().primary)
-            .active(cx.theme().primary.opacity(0.32));
-        btn = btn.custom(style);
+        btn = btn.custom(active_toggle_variant(cx));
     } else {
         btn = btn.ghost();
     }
@@ -342,6 +339,7 @@ struct GlimpseViewer {
     cache: Arc<PreviewCache>,
     serve_mode: bool,
     visible: bool,
+    reveal_generation: u64,
     topmost: bool,
     idle_since: Option<Instant>,
     idle_exit_secs: u64,
@@ -387,6 +385,7 @@ struct GlimpseViewer {
     pdf_nav_tab: PdfNavTab,
     pdf_scroll_handle: ScrollHandle,
     pdf_nav_scroll_handle: ScrollHandle,
+    pdf_programmatic_scroll_until: Option<Instant>,
 
     /// Image viewer & Lightbox interactive state (cursor-anchored zoom, drag pan, rotate, checkerboard).
     zoom_percent: Option<u32>,
@@ -407,8 +406,9 @@ struct GlimpseViewer {
     minimap_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     selection_handles: Vec<TextSelectionHandle>,
 
-    /// Markdown & HTML viewer state (3-mode HTML + native WebView2/WKWebView + TOC).
+    /// Markdown & HTML viewer state (3-mode HTML + native WebView2/WKWebView + TOC + Mermaid toggle).
     markdown_source_mode: bool,
+    mermaid_source_blocks: HashSet<usize>,
     html_mode: HtmlViewMode,
     webview: NativeWebViewHost,
     webview_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
@@ -519,6 +519,7 @@ impl GlimpseViewer {
             cache,
             serve_mode,
             visible: true,
+            reveal_generation: 0,
             topmost,
             idle_since: None,
             idle_exit_secs: config.idle_exit_secs,
@@ -550,6 +551,7 @@ impl GlimpseViewer {
             pdf_nav_tab: PdfNavTab::Thumbnails,
             pdf_scroll_handle: ScrollHandle::new(),
             pdf_nav_scroll_handle: ScrollHandle::new(),
+            pdf_programmatic_scroll_until: None,
             zoom_percent: None,
             image_pan: (0.0, 0.0),
             image_dragging: false,
@@ -566,6 +568,7 @@ impl GlimpseViewer {
             minimap_bounds: Rc::new(Cell::new(None)),
             selection_handles: Vec::new(),
             markdown_source_mode: false,
+            mermaid_source_blocks: HashSet::new(),
             html_mode: HtmlViewMode::Fast,
             webview: NativeWebViewHost::new(),
             webview_bounds: Rc::new(Cell::new(None)),
@@ -599,7 +602,7 @@ impl GlimpseViewer {
         }
 
         // Unified 25ms UI tick loop: drains IPC daemon commands, remote Markdown images,
-        // native WebView bounds sync, and warm-standby idle timeout.
+        // PDF scroll <-> thumbnail sync, native WebView bounds/idle reap, and warm-standby timeout.
         cx.spawn_in(window, async move |weak_self, cx| {
             loop {
                 cx.background_executor()
@@ -621,7 +624,9 @@ impl GlimpseViewer {
                             }
                         }
                         this.poll_remote_images(cx);
+                        this.sync_pdf_active_page_from_scroll(cx);
                         this.sync_native_webview(window);
+                        this.webview.reap_if_idle(Duration::from_secs(60));
                         this.check_idle_exit(cx)
                     })
                     .unwrap_or(false);
@@ -650,8 +655,8 @@ impl GlimpseViewer {
             );
 
         if !should_show {
-            if self.webview.is_active() {
-                self.webview.destroy();
+            if self.webview.is_visible() {
+                self.webview.hide();
             }
             return;
         }
@@ -824,7 +829,11 @@ impl GlimpseViewer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.webview.destroy();
+        let was_hidden = !self.visible;
+        self.reveal_generation = self.reveal_generation.wrapping_add(1);
+        let reveal_gen = self.reveal_generation;
+
+        self.webview.hide();
         self.lightbox = None;
         self.clear_split_preview();
         let (paths, current_index) = resolve_navigation_list(incoming_paths);
@@ -845,12 +854,31 @@ impl GlimpseViewer {
             self.preload_paths(neighbors);
         }
 
-        native_platform().show_overlay_no_activate(self.raw_hwnd, self.topmost);
-        cx.notify();
+        if was_hidden {
+            // Prepare window at alpha=0 so GPUI renders & presents the fresh document BEFORE
+            // revealing opaque — completely eliminating stale-frame flashes from the previous file!
+            native_platform().show_overlay_prepare_transparent(self.raw_hwnd, self.topmost);
+            cx.notify();
+            cx.on_next_frame(window, move |this, window, cx| {
+                if this.reveal_generation == reveal_gen && this.visible {
+                    cx.on_next_frame(window, move |this, _window, _cx| {
+                        if this.reveal_generation == reveal_gen && this.visible {
+                            native_platform().reveal_overlay_opaque(this.raw_hwnd);
+                        }
+                    });
+                }
+            });
+        } else {
+            native_platform().set_overlay_topmost(self.raw_hwnd, self.topmost);
+            cx.notify();
+        }
     }
 
-    fn dismiss_or_hide(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        self.webview.destroy();
+    fn dismiss_or_hide(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.reveal_generation = self.reveal_generation.wrapping_add(1);
+        let reveal_gen = self.reveal_generation;
+
+        self.webview.hide();
         self.lightbox = None;
         self.clear_split_preview();
         self.folder_children_cache.clear();
@@ -860,6 +888,7 @@ impl GlimpseViewer {
         self.cached_pdf_pages.clear();
         self.cached_audio_cover = None;
         self.inline_images.clear();
+        self.mermaid_source_blocks.clear();
         self.selection_handles.clear();
         if self.serve_mode {
             self.document = None;
@@ -867,17 +896,26 @@ impl GlimpseViewer {
             self.status_notice = None;
             self.visible = false;
             self.idle_since = Some(Instant::now());
-            native_platform().hide_overlay(self.raw_hwnd);
-            #[cfg(target_os = "macos")]
-            cx.hide();
+            // Hide pixels immediately (alpha=0), let GPUI flush 1 clean blank frame to DWM,
+            // then apply SW_HIDE on the next frame so the swapchain holds zero stale pixels.
+            native_platform().hide_overlay_prepare(self.raw_hwnd);
             cx.notify();
+            cx.on_next_frame(window, move |this, _window, cx| {
+                if this.reveal_generation == reveal_gen && !this.visible {
+                    native_platform().hide_overlay(this.raw_hwnd);
+                    #[cfg(target_os = "macos")]
+                    cx.hide();
+                    let _ = cx;
+                }
+            });
         } else {
+            self.webview.destroy();
             cx.quit();
         }
     }
 
     fn clear_split_preview(&mut self) {
-        self.webview.destroy();
+        self.webview.hide();
         self.lightbox = None;
         self.split_doc = None;
         self.split_selected_file = None;
@@ -988,14 +1026,16 @@ impl GlimpseViewer {
         source_path: Option<&Path>,
         cx: &mut App,
     ) {
-        self.webview.destroy();
+        self.webview.hide();
         self.lightbox = None;
         self.cached_gpui_image = None;
         self.cached_pdf_pages.clear();
         self.cached_audio_cover = None;
         self.inline_images.clear();
+        self.mermaid_source_blocks.clear();
         self.remote_image_gen = self.remote_image_gen.wrapping_add(1);
         self.active_pdf_page = 0;
+        self.pdf_programmatic_scroll_until = None;
         self.zoom_percent = None;
         self.image_pan = (0.0, 0.0);
         self.image_dragging = false;
@@ -1083,7 +1123,8 @@ impl GlimpseViewer {
         self.rebuild_selection_handles(doc, cx);
     }
 
-    /// Progressively loads Markdown/HTML inline images:
+    /// Progressively loads Markdown/HTML inline images and pre-rendered Mermaid SVG diagrams:
+    /// 0) Pre-rendered Mermaid SVG (`MarkdownBlock::CodeBlock { rendered_svg: Some(..) }`) -> immediate;
     /// 1) Local filesystem path -> immediate;
     /// 2) Archive-relative path (when viewing a Markdown/HTML extracted from ZIP/7Z/TAR) -> extract via archive plugin;
     /// 3) Remote `http(s)://` URL -> async background fetch (graceful wrapped fallback if unreachable).
@@ -1096,7 +1137,26 @@ impl GlimpseViewer {
             .cloned()
             .zip(self.split_selected_archive_entry.clone());
 
-        for block in blocks {
+        for (block_idx, block) in blocks.iter().enumerate() {
+            if let MarkdownBlock::CodeBlock {
+                rendered_svg: Some(svg),
+                ..
+            } = block
+            {
+                let bytes = svg.as_bytes().to_vec();
+                let (fmt, w, h) =
+                    sniff_image_format_and_dims(&bytes).unwrap_or((ImageFormat::Svg, 640, 360));
+                self.inline_images.insert(
+                    format!("mermaid://{block_idx}"),
+                    LoadedInlineImage {
+                        image: Arc::new(Image::from_bytes(fmt, bytes)),
+                        width: w,
+                        height: h,
+                    },
+                );
+                continue;
+            }
+
             let MarkdownBlock::Image {
                 src, resolved_path, ..
             } = block
@@ -1428,8 +1488,59 @@ impl GlimpseViewer {
         }
         let clamped = page_idx.min(pages.len().saturating_sub(1));
         self.active_pdf_page = clamped;
+        self.pdf_programmatic_scroll_until = Some(Instant::now() + Duration::from_millis(250));
         self.pdf_scroll_handle.scroll_to_top_of_item(clamped);
+        if self.show_pdf_nav && self.pdf_nav_tab == PdfNavTab::Thumbnails {
+            self.pdf_nav_scroll_handle.scroll_to_item(clamped);
+        }
         cx.notify();
+    }
+
+    /// Synchronizes the main PDF continuous viewport's scroll position with `active_pdf_page`
+    /// and automatically scrolls the left thumbnail rail to keep the active page thumbnail visible.
+    fn sync_pdf_active_page_from_scroll(&mut self, cx: &mut Context<Self>) {
+        if !self.visible {
+            return;
+        }
+        if self
+            .pdf_programmatic_scroll_until
+            .is_some_and(|until| Instant::now() < until)
+        {
+            return;
+        }
+        let Some(doc) = self.active_doc() else {
+            return;
+        };
+        let PreviewBody::Pdf { pages, .. } = &doc.body else {
+            return;
+        };
+        if pages.len() <= 1 {
+            return;
+        }
+
+        let scroll_y: f32 = (-self.pdf_scroll_handle.offset().y).into();
+        let vp_h: f32 = self.pdf_scroll_handle.bounds().size.height.into();
+        let anchor_y = scroll_y.max(0.0) + (vp_h * 0.35).max(80.0);
+
+        let mut cursor_y = PDF_VIEWPORT_PAD_Y;
+        let mut detected = pages.len().saturating_sub(1);
+        for (idx, meta) in pages.iter().enumerate() {
+            let card_h = pdf_page_card_height(meta, self.zoom_percent);
+            let card_bottom = cursor_y + card_h;
+            if anchor_y <= card_bottom + PDF_CARD_GAP_Y * 0.5 {
+                detected = idx;
+                break;
+            }
+            cursor_y = card_bottom + PDF_CARD_GAP_Y;
+        }
+
+        if detected != self.active_pdf_page {
+            self.active_pdf_page = detected;
+            if self.show_pdf_nav && self.pdf_nav_tab == PdfNavTab::Thumbnails {
+                self.pdf_nav_scroll_handle.scroll_to_item(detected);
+            }
+            cx.notify();
+        }
     }
 
     fn switch_pdf_page(&mut self, delta: isize, cx: &mut Context<Self>) {
@@ -1447,6 +1558,60 @@ impl GlimpseViewer {
         self.jump_to_pdf_page(next, cx);
     }
 
+    /// Zooms the continuous PDF stream while preserving the user's current reading position.
+    fn zoom_pdf(&mut self, direction: isize, cx: &mut Context<Self>) {
+        let old_max: f32 = self.pdf_scroll_handle.max_offset().y.into();
+        let old_off: f32 = (-self.pdf_scroll_handle.offset().y).into();
+        let ratio = if old_max > 1.0 {
+            (old_off / old_max).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+
+        let current = self.zoom_percent.unwrap_or(100);
+        let next = if direction > 0 {
+            ZOOM_STEPS
+                .iter()
+                .copied()
+                .find(|&step| step > current)
+                .unwrap_or(*ZOOM_STEPS.last().unwrap_or(&400))
+        } else {
+            ZOOM_STEPS
+                .iter()
+                .rev()
+                .copied()
+                .find(|&step| step < current)
+                .unwrap_or(*ZOOM_STEPS.first().unwrap_or(&25))
+        };
+        if next == current && self.zoom_percent.is_some() {
+            return;
+        }
+
+        self.zoom_percent = Some(next);
+        self.pdf_programmatic_scroll_until = Some(Instant::now() + Duration::from_millis(200));
+
+        // Estimate the new scroll offset immediately from the exact page-card height math so
+        // zooming stays anchored at the same reading ratio without jumping to the top.
+        if let Some(doc) = self.active_doc()
+            && let PreviewBody::Pdf { pages, .. } = &doc.body
+            && !pages.is_empty()
+        {
+            let total_h: f32 = PDF_VIEWPORT_PAD_Y * 2.0
+                + pages
+                    .iter()
+                    .map(|m| pdf_page_card_height(m, Some(next)))
+                    .sum::<f32>()
+                + PDF_CARD_GAP_Y * (pages.len().saturating_sub(1) as f32);
+            let vp_h: f32 = self.pdf_scroll_handle.bounds().size.height.into();
+            let est_max = (total_h - vp_h).max(0.0);
+            let cur_x = self.pdf_scroll_handle.offset().x;
+            self.pdf_scroll_handle
+                .set_offset(point(cur_x, px(-(ratio * est_max))));
+        }
+
+        cx.notify();
+    }
+
     /// Zooms the main image anchored at `cursor_pos` (or stage center when invoked via toolbar/keyboard).
     fn zoom_image_at(
         &mut self,
@@ -1462,7 +1627,7 @@ impl GlimpseViewer {
                 (width.unwrap_or(800), height.unwrap_or(600))
             }
             PreviewBody::Pdf { .. } => {
-                self.adjust_zoom_simple(direction, cx);
+                self.zoom_pdf(direction, cx);
                 return;
             }
             _ => return,
@@ -1559,26 +1724,6 @@ impl GlimpseViewer {
         cx.notify();
     }
 
-    fn adjust_zoom_simple(&mut self, direction: isize, cx: &mut Context<Self>) {
-        let current = self.zoom_percent.unwrap_or(100);
-        let next = if direction > 0 {
-            ZOOM_STEPS
-                .iter()
-                .copied()
-                .find(|&step| step > current)
-                .unwrap_or(*ZOOM_STEPS.last().unwrap_or(&400))
-        } else {
-            ZOOM_STEPS
-                .iter()
-                .rev()
-                .copied()
-                .find(|&step| step < current)
-                .unwrap_or(*ZOOM_STEPS.first().unwrap_or(&25))
-        };
-        self.zoom_percent = Some(next);
-        cx.notify();
-    }
-
     fn reset_zoom(&mut self, cx: &mut Context<Self>) {
         self.zoom_percent = None;
         self.image_pan = (0.0, 0.0);
@@ -1588,7 +1733,7 @@ impl GlimpseViewer {
 
     fn open_inline_image_lightbox(&mut self, key: String, caption: String, cx: &mut Context<Self>) {
         if let Some(loaded) = self.inline_images.get(&key) {
-            self.webview.destroy();
+            self.webview.hide();
             self.lightbox = Some(LightboxState {
                 image: loaded.image.clone(),
                 caption,
@@ -2170,16 +2315,17 @@ impl GlimpseViewer {
             PreviewBody::Text {
                 content,
                 encoding,
+                language_hint,
                 highlighted_lines,
                 truncated,
                 total_bytes,
-                ..
             } => {
                 let bounds_cell = self.minimap_bounds.clone();
                 let e_jump = cx.weak_entity();
                 render_text_view(
                     content,
                     encoding,
+                    language_hint.as_deref(),
                     highlighted_lines.as_deref(),
                     *truncated,
                     *total_bytes,
@@ -2282,11 +2428,13 @@ impl GlimpseViewer {
             } => {
                 let e_copy = cx.weak_entity();
                 let e_img = cx.weak_entity();
+                let e_mermaid = cx.weak_entity();
                 let e_jump = cx.weak_entity();
                 let bounds_cell = self.minimap_bounds.clone();
                 render_markdown_view(
                     blocks,
                     raw_markdown,
+                    Some("Markdown"),
                     source_highlighted_lines.as_deref(),
                     *truncated,
                     &self.search_matcher,
@@ -2300,6 +2448,7 @@ impl GlimpseViewer {
                     &self.selection_handles,
                     self.minimap_bounds.get(),
                     &self.inline_images,
+                    &self.mermaid_source_blocks,
                     s,
                     |url| {
                         let _ = native_platform().open_with_default(Path::new(&url));
@@ -2318,6 +2467,16 @@ impl GlimpseViewer {
                         if let Some(view) = e_img.upgrade() {
                             view.update(cx, |this, cx| {
                                 this.open_inline_image_lightbox(key, caption, cx);
+                            });
+                        }
+                    },
+                    move |block_idx, _window, cx| {
+                        if let Some(view) = e_mermaid.upgrade() {
+                            view.update(cx, |this, cx| {
+                                if !this.mermaid_source_blocks.remove(&block_idx) {
+                                    this.mermaid_source_blocks.insert(block_idx);
+                                }
+                                cx.notify();
                             });
                         }
                     },
@@ -2471,6 +2630,7 @@ impl GlimpseViewer {
                 ..
             } => {
                 let e_page = cx.weak_entity();
+                let e_zoom = cx.weak_entity();
                 render_pdf_view(
                     *page_count,
                     pages,
@@ -2485,8 +2645,20 @@ impl GlimpseViewer {
                             view.update(cx, |this, cx| {
                                 if this.active_pdf_page != idx {
                                     this.active_pdf_page = idx;
+                                    if this.show_pdf_nav
+                                        && this.pdf_nav_tab == PdfNavTab::Thumbnails
+                                    {
+                                        this.pdf_nav_scroll_handle.scroll_to_item(idx);
+                                    }
                                     cx.notify();
                                 }
+                            });
+                        }
+                    },
+                    move |dir, _window, cx| {
+                        if let Some(view) = e_zoom.upgrade() {
+                            view.update(cx, |this, cx| {
+                                this.zoom_pdf(dir, cx);
                             });
                         }
                     },
@@ -3577,6 +3749,15 @@ enum TableCopyMode {
 
 impl Render for GlimpseViewer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !self.visible {
+            // Paint a spotless empty surface while hidden so DWM never holds stale pixels
+            // from the previous previewed file on the next Spacebar invocation.
+            return div()
+                .size_full()
+                .bg(cx.theme().background)
+                .into_any_element();
+        }
+
         let s = self.locale.strings();
         let is_fullscreen = window.is_fullscreen();
         let active_doc = self.active_doc();
@@ -3612,6 +3793,7 @@ impl Render for GlimpseViewer {
 
         let border = cx.theme().border.opacity(0.45);
         let muted = cx.theme().muted_foreground;
+        let (_, accent_fg, accent_bg) = active_accent_colors(cx);
 
         // ── Left cluster: Window controls + Split Tree Toggle + File Title ──────────────────────
         let mut left_cluster = div()
@@ -3803,9 +3985,9 @@ impl Render for GlimpseViewer {
                     .py(px(2.0))
                     .mr_1()
                     .rounded_full()
-                    .bg(cx.theme().primary.opacity(0.14))
+                    .bg(accent_bg)
                     .text_xs()
-                    .text_color(cx.theme().primary)
+                    .text_color(accent_fg)
                     .child(notice.clone()),
             );
         }
@@ -4029,7 +4211,7 @@ impl Render for GlimpseViewer {
                         .when(self.html_mode != HtmlViewMode::Fast, |b| b.ghost())
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.html_mode = HtmlViewMode::Fast;
-                            this.webview.destroy();
+                            this.webview.hide();
                             if let Some(d) = this.active_doc().cloned() {
                                 this.rebuild_selection_handles(&d, cx);
                             }
@@ -4061,7 +4243,7 @@ impl Render for GlimpseViewer {
                         .when(self.html_mode != HtmlViewMode::Source, |b| b.ghost())
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.html_mode = HtmlViewMode::Source;
-                            this.webview.destroy();
+                            this.webview.hide();
                             if let Some(d) = this.active_doc().cloned() {
                                 this.rebuild_selection_handles(&d, cx);
                             }
@@ -4247,13 +4429,7 @@ impl Render for GlimpseViewer {
                 |id: &'static str, label: &'static str, tip: &'static str, active: bool| {
                     let mut btn = Button::new(id).xsmall().label(label).tooltip(tip);
                     btn = if active {
-                        btn.custom(
-                            ButtonCustomVariant::new(cx)
-                                .color(cx.theme().primary.opacity(0.18))
-                                .foreground(cx.theme().primary)
-                                .hover(cx.theme().primary.opacity(0.26))
-                                .active(cx.theme().primary.opacity(0.32)),
-                        )
+                        btn.custom(active_toggle_variant(cx))
                     } else {
                         btn.ghost()
                     };
@@ -4524,7 +4700,7 @@ impl Render for GlimpseViewer {
             root = root.child(overlay);
         }
 
-        root
+        root.into_any_element()
     }
 }
 

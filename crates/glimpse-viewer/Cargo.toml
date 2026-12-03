@@ -9,7 +9,7 @@ description = "GPUI-powered instant preview window host for Glimpse."
 [dependencies]
 anyhow.workspace = true
 glimpse-core.workspace = true
-glimpse-decoders = { workspace = true, default-features = false }
+glimpse-decoders.workspace = true
 glimpse-ipc.workspace = true
 glimpse-platform.workspace = true
 glimpse-plugin.workspace = true
