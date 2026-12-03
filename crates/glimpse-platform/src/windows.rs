@@ -115,29 +115,17 @@ impl PlatformBridge for WindowsPlatform {
         "windows"
     }
 
+    fn is_file_manager_ready(&self) -> bool {
+        let _com = ComGuard::init_sta();
+        foreground_file_manager().is_some()
+    }
+
     fn resolve_selection(&self) -> Result<Option<SelectionSnapshot>> {
         let _com = ComGuard::init_sta();
 
-        // SAFETY: Standard Win32 query of current foreground window.
-        let fg = unsafe { GetForegroundWindow() };
-        if fg.is_invalid() {
+        let Some((fg, is_desktop)) = foreground_file_manager() else {
             return Ok(None);
-        }
-
-        let class_name = window_class_name(fg);
-        let is_explorer = class_name == "CabinetWClass" || class_name == "ExploreWClass";
-        let is_desktop = (class_name == "WorkerW" || class_name == "Progman")
-            && has_child_class(fg, w!("SHELLDLL_DefView"));
-
-        if !is_explorer && !is_desktop {
-            return Ok(None);
-        }
-
-        // Anti-false-trigger guard: reject when typing in rename box, search box, address bar, or IME.
-        if is_text_input_focused(fg) {
-            debug!(class = %class_name, "ignoring trigger while text input / caret is active");
-            return Ok(None);
-        }
+        };
 
         let selected = if is_desktop {
             query_desktop_selection()?
@@ -654,6 +642,31 @@ fn has_child_class(parent: HWND, class_name: PCWSTR) -> bool {
     // SAFETY: Non-mutating lookup of child window class.
     unsafe { FindWindowExW(Some(parent), None, class_name, PCWSTR::null()) }
         .is_ok_and(|h| !h.is_invalid())
+}
+
+fn foreground_file_manager() -> Option<(HWND, bool)> {
+    // SAFETY: Standard Win32 query of current foreground window.
+    let fg = unsafe { GetForegroundWindow() };
+    if fg.is_invalid() {
+        return None;
+    }
+
+    let class_name = window_class_name(fg);
+    let is_explorer = class_name == "CabinetWClass" || class_name == "ExploreWClass";
+    let is_desktop = (class_name == "WorkerW" || class_name == "Progman")
+        && has_child_class(fg, w!("SHELLDLL_DefView"));
+
+    if !is_explorer && !is_desktop {
+        return None;
+    }
+
+    // Anti-false-trigger guard: reject when typing in rename box, search box, address bar, or IME.
+    if is_text_input_focused(fg) {
+        debug!(class = %class_name, "ignoring trigger while text input / caret is active");
+        return None;
+    }
+
+    Some((fg, is_desktop))
 }
 
 fn is_text_input_focused(fg_hwnd: HWND) -> bool {

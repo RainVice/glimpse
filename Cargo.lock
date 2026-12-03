@@ -2721,6 +2721,7 @@ dependencies = [
  "glimpse-plugin",
  "gpui-kit",
  "raw-window-handle",
+ "regex",
  "tracing",
  "tracing-subscriber",
  "wry",

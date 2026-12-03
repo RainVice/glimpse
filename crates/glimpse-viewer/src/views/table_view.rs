@@ -3,7 +3,7 @@ use std::cmp::Ordering;
 use glimpse_core::{Strings, TableSheet};
 use gpui_kit::{base::Scrollbar, component::ActiveTheme, *};
 
-use super::contains_ci;
+use super::SearchMatcher;
 
 const ROW_NUM_WIDTH: f32 = 44.0;
 const COL_WIDTH: f32 = 152.0;
@@ -24,7 +24,7 @@ pub fn render_table_view<FSelectCell, FSortCol>(
     sheets: &[TableSheet],
     active_sheet: usize,
     truncated: bool,
-    search_query: &str,
+    search: &SearchMatcher,
     selected_cell: Option<(usize, usize)>,
     sort: Option<TableSort>,
     scroll_handle: &ScrollHandle,
@@ -69,9 +69,7 @@ where
         .rows
         .iter()
         .enumerate()
-        .filter(|(_, row)| {
-            search_query.is_empty() || row.iter().any(|cell| contains_ci(cell, search_query))
-        })
+        .filter(|(_, row)| !search.is_active() || row.iter().any(|cell| search.is_match(cell)))
         .map(|(i, _)| i)
         .collect();
 
@@ -183,6 +181,7 @@ where
         for col_idx in 0..col_count {
             let val = row.get(col_idx).cloned().unwrap_or_default();
             let is_cell_selected = selected_cell == Some((orig_row_idx, col_idx));
+            let is_cell_matched = search.is_active() && search.is_match(&val);
             let select_cb = on_select_cell.clone();
 
             let mut cell = div()
@@ -206,6 +205,8 @@ where
                     .bg(selected_cell_bg)
                     .border_1()
                     .border_color(primary.opacity(0.7));
+            } else if is_cell_matched {
+                cell = cell.bg(Hsla::from(rgb(0xF59E0B)).opacity(0.24));
             }
             r = r.child(cell);
         }
@@ -238,7 +239,7 @@ where
         "{format} · {} \"{}\" · {} {}",
         strings.sheet_label, sheet.name, sheet.total_rows, strings.unit_rows
     );
-    if !search_query.is_empty() {
+    if search.is_active() {
         footer.push_str(&format!(" · {shown} {}", strings.unit_matches));
     } else if truncated {
         footer.push_str(&format!(" · {}", strings.table_truncated));

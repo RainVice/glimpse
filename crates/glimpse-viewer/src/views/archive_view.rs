@@ -13,7 +13,7 @@ use gpui_kit::{
     *,
 };
 
-use super::{contains_ci, render_file_icon};
+use super::{SearchMatcher, render_file_icon};
 
 #[derive(Default)]
 struct ArchiveTreeNode {
@@ -94,14 +94,14 @@ impl ArchiveTreeNode {
         (total_uncomp, total_comp, total_files)
     }
 
-    fn matches_search(&self, query: &str) -> bool {
-        if query.is_empty() {
+    fn matches_search(&self, search: &SearchMatcher) -> bool {
+        if !search.is_active() {
             return true;
         }
-        if contains_ci(&self.name, query) || contains_ci(&self.full_path, query) {
+        if search.is_match(&self.name) || search.is_match(&self.full_path) {
             return true;
         }
-        self.children.values().any(|c| c.matches_search(query))
+        self.children.values().any(|c| c.matches_search(search))
     }
 }
 
@@ -121,13 +121,13 @@ fn flatten_tree(
     node: &ArchiveTreeNode,
     depth: usize,
     expanded_dirs: &HashSet<String>,
-    search_query: &str,
+    search: &SearchMatcher,
     out: &mut Vec<VisibleRow>,
 ) {
     let mut children: Vec<&ArchiveTreeNode> = node
         .children
         .values()
-        .filter(|c| c.matches_search(search_query))
+        .filter(|c| c.matches_search(search))
         .collect();
     children.sort_by(|a, b| {
         b.is_dir.cmp(&a.is_dir).then_with(|| {
@@ -138,12 +138,12 @@ fn flatten_tree(
     });
 
     for child in children {
-        let is_expanded = if !search_query.is_empty() {
+        let is_expanded = if search.is_active() {
             child.is_dir
         } else {
             child.is_dir && expanded_dirs.contains(&child.full_path)
         };
-        let is_direct_match = !search_query.is_empty() && contains_ci(&child.name, search_query);
+        let is_direct_match = search.is_active() && search.is_match(&child.name);
 
         out.push(VisibleRow {
             name: child.name.clone(),
@@ -158,7 +158,7 @@ fn flatten_tree(
         });
 
         if is_expanded {
-            flatten_tree(child, depth + 1, expanded_dirs, search_query, out);
+            flatten_tree(child, depth + 1, expanded_dirs, search, out);
         }
     }
 }
@@ -217,7 +217,7 @@ pub fn render_archive_view<FToggle, FOpen, FExpandAll, FCollapseAll>(
     total_entries: usize,
     total_uncompressed: u64,
     truncated: bool,
-    search_query: &str,
+    search: &SearchMatcher,
     expanded_dirs: &HashSet<String>,
     selected_entry: Option<&str>,
     compact_sidebar: bool,
@@ -253,7 +253,7 @@ where
     root.compute_totals();
 
     let mut visible_rows = Vec::new();
-    flatten_tree(&root, 0, expanded_dirs, search_query, &mut visible_rows);
+    flatten_tree(&root, 0, expanded_dirs, search, &mut visible_rows);
 
     let has_dirs = entries
         .iter()
@@ -466,7 +466,7 @@ where
         format_bytes(total_uncompressed),
         strings.unit_uncompressed
     );
-    if !search_query.is_empty() {
+    if search.is_active() {
         summary.push_str(&format!(" · {matched_files} {}", strings.unit_matches));
     } else if truncated {
         summary.push_str(&format!(" · {}", strings.archive_truncated));

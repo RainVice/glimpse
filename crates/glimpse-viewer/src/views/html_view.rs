@@ -11,7 +11,10 @@ use gpui_kit::{
     *,
 };
 
-use super::markdown_view::{LoadedInlineImage, render_markdown_view};
+use super::{
+    SearchMatcher,
+    markdown_view::{LoadedInlineImage, render_markdown_view},
+};
 
 /// Three-way view mode for HTML files (Fast pure-Rust preview / Native WebView / Highlighted Source).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,7 +39,8 @@ pub fn render_html_view<
     source_highlighted_lines: Option<&[Vec<StyledSpan>]>,
     link_url: Option<&str>,
     truncated: bool,
-    search_query: &str,
+    search: &SearchMatcher,
+    active_match_index: Option<usize>,
     mode: HtmlViewMode,
     word_wrap: bool,
     show_minimap: bool,
@@ -177,7 +181,8 @@ where
         raw_html,
         source_highlighted_lines,
         truncated,
-        search_query,
+        search,
+        active_match_index,
         mode == HtmlViewMode::Source,
         word_wrap,
         show_minimap,

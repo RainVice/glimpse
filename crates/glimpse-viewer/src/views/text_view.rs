@@ -7,7 +7,7 @@ use gpui_kit::{
     *,
 };
 
-use super::contains_ci;
+use super::{SearchMatcher, merge_search_highlights};
 use crate::selectable_text::SelectableText;
 
 pub const MAX_RENDERED_LINES: usize = 600;
@@ -42,7 +42,7 @@ fn leading_whitespace_cols(text: &str) -> usize {
 /// Renders a bug-free, selectable, syntax-highlighted text/code view with:
 /// - Explicit `ScrollHandle` + native `Scrollbar` (no `.overflow_scrollbar()` layout conflicts)
 /// - Toggleable Word Wrap (vertical-only scroll when wrapped; exact longest-line 2D scroll when unwrapped)
-/// - Optional VS Code-style syntax-colored Code Minimap with click & drag viewport scrubbing
+/// - Optional VS Code-style syntax-colored Code Minimap with click & drag viewport scrubbing and search match markers
 #[allow(clippy::too_many_arguments)]
 pub fn render_text_view<FMinimapJump, FMinimapBounds>(
     content: &str,
@@ -50,7 +50,8 @@ pub fn render_text_view<FMinimapJump, FMinimapBounds>(
     highlighted_lines: Option<&[Vec<StyledSpan>]>,
     truncated: bool,
     total_bytes: u64,
-    search_query: &str,
+    search: &SearchMatcher,
+    active_match_line: Option<usize>,
     word_wrap: bool,
     show_minimap: bool,
     scroll_handle: &ScrollHandle,
@@ -69,14 +70,17 @@ where
     let gutter_fg = cx.theme().muted_foreground.opacity(0.55);
     let gutter_border = cx.theme().border.opacity(0.28);
     let note_muted = cx.theme().muted_foreground;
-    let highlight_bg = cx.theme().accent.opacity(0.24);
+    let row_match_bg = Hsla::from(rgb(0xF59E0B)).opacity(0.10);
+    let active_row_bg = Hsla::from(rgb(0xF97316)).opacity(0.18);
+    let span_match_bg = Hsla::from(rgb(0xF59E0B)).opacity(0.32);
+    let active_span_bg = Hsla::from(rgb(0xF97316)).opacity(0.50);
     let fg_default = cx.theme().foreground;
     let border = cx.theme().border.opacity(0.35);
 
-    // Prepare flat line tuples: (plain_text, highlights, minimap_segments)
     struct PreparedLine {
         plain: String,
         highlights: Vec<(Range<usize>, HighlightStyle)>,
+        matches: Vec<Range<usize>>,
         indent_cols: usize,
         minimap_segs: Vec<(usize, u32)>,
         cols: usize,
@@ -109,7 +113,8 @@ where
                     }
                 }
             }
-            if contains_ci(&plain, search_query) {
+            let matches = search.find_ranges(&plain);
+            if !matches.is_empty() {
                 match_count += 1;
             }
             let cols = visual_line_cols(&plain);
@@ -120,6 +125,7 @@ where
             prepared.push(PreparedLine {
                 plain,
                 highlights,
+                matches,
                 indent_cols,
                 minimap_segs,
                 cols,
@@ -127,7 +133,8 @@ where
         }
     } else {
         for line in content.lines().take(MAX_RENDERED_LINES) {
-            if contains_ci(line, search_query) {
+            let matches = search.find_ranges(line);
+            if !matches.is_empty() {
                 match_count += 1;
             }
             let cols = visual_line_cols(line);
@@ -144,6 +151,7 @@ where
             prepared.push(PreparedLine {
                 plain: line.to_string(),
                 highlights: Vec::new(),
+                matches,
                 indent_cols,
                 minimap_segs,
                 cols,
@@ -170,7 +178,8 @@ where
     };
 
     for (idx, line) in prepared.iter().enumerate() {
-        let is_match = contains_ci(&line.plain, search_query);
+        let is_match = !line.matches.is_empty();
+        let is_active = active_match_line == Some(idx) && is_match;
         let mut line_el = div()
             .flex()
             .flex_row()
@@ -179,8 +188,10 @@ where
             .px_3()
             .py(px(1.5))
             .gap_3();
-        if is_match {
-            line_el = line_el.bg(highlight_bg);
+        if is_active {
+            line_el = line_el.bg(active_row_bg);
+        } else if is_match {
+            line_el = line_el.bg(row_match_bg);
         }
 
         let gutter = div()
@@ -188,10 +199,18 @@ where
             .pr_2()
             .flex_shrink_0()
             .border_r_1()
-            .border_color(gutter_border)
+            .border_color(if is_active {
+                Hsla::from(rgb(0xF97316))
+            } else {
+                gutter_border
+            })
             .text_right()
             .text_xs()
-            .text_color(gutter_fg)
+            .text_color(if is_active {
+                Hsla::from(rgb(0xEA580C))
+            } else {
+                gutter_fg
+            })
             .child(format!("{}", idx + 1));
 
         let display_text = if line.plain.is_empty() {
@@ -200,19 +219,28 @@ where
             line.plain.clone()
         };
 
-        let text_el: AnyElement = if let Some(handle) = selection_handles.get(idx) {
-            SelectableText::new(
-                handle.clone(),
-                display_text,
+        let merged_highlights = if is_match {
+            merge_search_highlights(
                 line.highlights.clone(),
-                idx as u64,
+                &line.matches,
+                if is_active {
+                    active_span_bg
+                } else {
+                    span_match_bg
+                },
             )
-            .into_any_element()
-        } else if line.highlights.is_empty() {
+        } else {
+            line.highlights.clone()
+        };
+
+        let text_el: AnyElement = if let Some(handle) = selection_handles.get(idx) {
+            SelectableText::new(handle.clone(), display_text, merged_highlights, idx as u64)
+                .into_any_element()
+        } else if merged_highlights.is_empty() {
             div().child(display_text).into_any_element()
         } else {
             StyledText::new(display_text)
-                .with_highlights(line.highlights.clone())
+                .with_highlights(merged_highlights)
                 .into_any_element()
         };
 
@@ -279,7 +307,11 @@ where
             .py(px(6.0))
             .gap(px(1.5));
 
-        for line in prepared.iter().step_by(step) {
+        for (sample_idx, line) in prepared.iter().enumerate().step_by(step) {
+            let chunk_end = (sample_idx + step).min(prepared.len());
+            let has_chunk_match = prepared[sample_idx..chunk_end]
+                .iter()
+                .any(|l| !l.matches.is_empty());
             let indent = (line.indent_cols as f32 * 0.7).min(22.0);
             let mut row_bar = div()
                 .flex()
@@ -290,6 +322,9 @@ where
                 .flex_shrink_0()
                 .gap(px(1.5))
                 .pl(px(indent));
+            if has_chunk_match {
+                row_bar = row_bar.bg(Hsla::from(rgb(0xF59E0B)).opacity(0.42));
+            }
 
             if line.minimap_segs.is_empty() {
                 let w = ((line.cols as f32) * 0.5).clamp(0.0, 48.0);
@@ -422,10 +457,13 @@ where
         .child(workspace_row);
 
     let mut notes = Vec::new();
-    if !search_query.is_empty() {
+    if search.error().is_some() {
+        notes.push(strings.search_invalid_regex.to_string());
+    } else if search.is_active() {
         notes.push(format!(
-            "{match_count} {} (\"{search_query}\")",
-            strings.unit_matches
+            "{match_count} {} (\"{}\")",
+            strings.unit_matches,
+            search.query()
         ));
     }
     if truncated {

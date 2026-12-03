@@ -206,7 +206,7 @@ fn spawn_keyboard_worker(
                         }
                     }
                     HookKey::Left | HookKey::Right | HookKey::Up | HookKey::Down => {
-                        if !supervisor.is_running() {
+                        if !supervisor.is_running() || !platform.is_file_manager_ready() {
                             continue;
                         }
                         // Coalesce burst arrow navigation and allow Explorer to settle selection.
@@ -218,7 +218,9 @@ fn spawn_keyboard_worker(
                             }
                         }
                         if latest_was_cancel {
-                            let _ = supervisor.send_if_running(&DaemonCommand::Close);
+                            if platform.is_file_manager_ready() {
+                                let _ = supervisor.send_if_running(&DaemonCommand::Close);
+                            }
                             continue;
                         }
 
@@ -235,7 +237,11 @@ fn spawn_keyboard_worker(
                         }
                     }
                     HookKey::Escape | HookKey::Enter => {
-                        let _ = supervisor.send_if_running(&DaemonCommand::Close);
+                        // Only dismiss preview when Esc/Enter happened directly in Explorer/Desktop,
+                        // NEVER when typing in Glimpse search/inputs, Chinese IME, or other apps.
+                        if platform.is_file_manager_ready() {
+                            let _ = supervisor.send_if_running(&DaemonCommand::Close);
+                        }
                     }
                 }
             }

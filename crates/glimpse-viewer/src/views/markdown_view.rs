@@ -11,7 +11,7 @@ use gpui_kit::{
     *,
 };
 
-use super::{contains_ci, text_view::render_text_view};
+use super::{SearchMatcher, merge_search_highlights, text_view::render_text_view};
 use crate::selectable_text::SelectableText;
 
 /// Cached loaded inline image with its decoded natural dimensions for accurate GPUI layout & Lightbox.
@@ -34,11 +34,12 @@ pub fn wrappable_url(raw: &str) -> String {
     out
 }
 
-/// Renders rich inline spans using [`SelectableText`] (native drag-select + clickable hyperlinks).
+/// Renders rich inline spans using [`SelectableText`] (native drag-select + clickable hyperlinks + inline search highlights).
 #[allow(clippy::too_many_arguments)]
 fn render_rich_inline<FOpenUrl>(
     spans: &[InlineSpan],
-    search_query: &str,
+    search: &SearchMatcher,
+    is_active_match: bool,
     selection_handle: Option<&TextSelectionHandle>,
     document_order: u64,
     on_open_url: &FOpenUrl,
@@ -136,16 +137,26 @@ where
         }
     }
 
+    let match_ranges = search.find_ranges(&full_text);
+    let has_match = !match_ranges.is_empty();
+    let span_bg = if is_active_match {
+        Hsla::from(rgb(0xF97316)).opacity(0.48)
+    } else {
+        Hsla::from(rgb(0xF59E0B)).opacity(0.32)
+    };
+    let merged_highlights = merge_search_highlights(highlights, &match_ranges, span_bg);
+
     let mut wrapper = div().w_full().min_w(px(0.0));
-    if contains_ci(&full_text, search_query) {
+    if has_match && is_active_match {
         wrapper = wrapper
-            .bg(cx.theme().accent.opacity(0.22))
+            .bg(Hsla::from(rgb(0xF97316)).opacity(0.12))
             .rounded_sm()
             .px_1();
     }
 
     let text_el: AnyElement = if let Some(handle) = selection_handle {
-        let mut st = SelectableText::new(handle.clone(), full_text, highlights, document_order);
+        let mut st =
+            SelectableText::new(handle.clone(), full_text, merged_highlights, document_order);
         if !link_ranges.is_empty() {
             let cb = on_open_url.clone();
             st = st.with_links(link_ranges, move |range_idx, _, _| {
@@ -157,7 +168,7 @@ where
         st.into_any_element()
     } else {
         StyledText::new(full_text)
-            .with_highlights(highlights)
+            .with_highlights(merged_highlights)
             .into_any_element()
     };
 
@@ -307,7 +318,8 @@ pub fn render_markdown_view<FOpenUrl, FCopyCode, FOpenImage, FMinimapBounds, FMi
     raw_source: &str,
     source_highlighted_lines: Option<&[Vec<StyledSpan>]>,
     truncated: bool,
-    search_query: &str,
+    search: &SearchMatcher,
+    active_match_index: Option<usize>,
     source_mode: bool,
     word_wrap: bool,
     show_minimap: bool,
@@ -339,7 +351,8 @@ where
             source_highlighted_lines,
             truncated,
             raw_source.len() as u64,
-            search_query,
+            search,
+            active_match_index,
             word_wrap,
             show_minimap,
             text_scroll_handle,
@@ -356,23 +369,40 @@ where
     let muted = cx.theme().muted_foreground;
     let secondary = cx.theme().secondary.opacity(0.72);
     let primary = cx.theme().primary;
-    let accent_bg = cx.theme().accent.opacity(0.22);
+    let span_match_bg = Hsla::from(rgb(0xF59E0B)).opacity(0.32);
+    let active_span_bg = Hsla::from(rgb(0xF97316)).opacity(0.48);
+    let active_block_bg = Hsla::from(rgb(0xF97316)).opacity(0.12);
     let mono = cx.theme().mono_font_family.clone();
 
     let mut block_elements: Vec<AnyElement> = Vec::with_capacity(blocks.len() + 1);
 
     for (block_idx, block) in blocks.iter().enumerate() {
         let is_selected_heading = active_heading_block == Some(block_idx);
+        let is_active_match = active_match_index == Some(block_idx);
         let sel_handle = selection_handles.get(block_idx);
         let order = block_idx as u64;
 
         let block_el: AnyElement = match block {
             MarkdownBlock::Heading { level, text } => {
+                let heading_matches = search.find_ranges(text);
+                let heading_hl = merge_search_highlights(
+                    Vec::new(),
+                    &heading_matches,
+                    if is_active_match {
+                        active_span_bg
+                    } else {
+                        span_match_bg
+                    },
+                );
                 let heading_child: AnyElement = if let Some(h) = sel_handle {
-                    SelectableText::new(h.clone(), text.clone(), Vec::new(), order)
+                    SelectableText::new(h.clone(), text.clone(), heading_hl, order)
                         .into_any_element()
-                } else {
+                } else if heading_hl.is_empty() {
                     div().child(text.clone()).into_any_element()
+                } else {
+                    StyledText::new(text.clone())
+                        .with_highlights(heading_hl)
+                        .into_any_element()
                 };
                 let mut el = div()
                     .w_full()
@@ -397,8 +427,8 @@ where
                     3 => el.text_lg().font_weight(FontWeight::SEMIBOLD).pt_1(),
                     _ => el.text_base().font_weight(FontWeight::MEDIUM).pt_1(),
                 };
-                if contains_ci(text, search_query) {
-                    el = el.bg(accent_bg).rounded_sm().px_1();
+                if !heading_matches.is_empty() && is_active_match {
+                    el = el.bg(active_block_bg).rounded_sm().px_1();
                 } else if is_selected_heading {
                     el = el.text_color(primary);
                 }
@@ -411,7 +441,8 @@ where
                 .text_sm()
                 .child(render_rich_inline(
                     spans,
-                    search_query,
+                    search,
+                    is_active_match,
                     sel_handle,
                     order,
                     &on_open_url,
@@ -483,14 +514,26 @@ where
                     (code.clone(), Vec::new())
                 };
 
+                let code_matches = search.find_ranges(&full_code);
+                let has_code_match = !code_matches.is_empty();
+                let merged_code_hl = merge_search_highlights(
+                    code_highlights,
+                    &code_matches,
+                    if is_active_match {
+                        active_span_bg
+                    } else {
+                        span_match_bg
+                    },
+                );
+
                 let code_el: AnyElement = if let Some(h) = sel_handle {
-                    SelectableText::new(h.clone(), full_code, code_highlights, order)
+                    SelectableText::new(h.clone(), full_code, merged_code_hl, order)
                         .into_any_element()
-                } else if code_highlights.is_empty() {
+                } else if merged_code_hl.is_empty() {
                     div().child(full_code).into_any_element()
                 } else {
                     StyledText::new(full_code)
-                        .with_highlights(code_highlights)
+                        .with_highlights(merged_code_hl)
                         .into_any_element()
                 };
 
@@ -501,8 +544,8 @@ where
                     .font_family(mono.clone())
                     .text_xs()
                     .child(code_el);
-                if contains_ci(code, search_query) {
-                    code_body = code_body.bg(accent_bg);
+                if has_code_match && is_active_match {
+                    code_body = code_body.bg(active_block_bg);
                 }
 
                 div()
@@ -514,7 +557,11 @@ where
                     .rounded_lg()
                     .bg(secondary)
                     .border_1()
-                    .border_color(border)
+                    .border_color(if has_code_match && is_active_match {
+                        Hsla::from(rgb(0xF97316)).opacity(0.75)
+                    } else {
+                        border
+                    })
                     .overflow_hidden()
                     .child(header)
                     .child(code_body)
@@ -582,7 +629,8 @@ where
                     .child(marker_el)
                     .child(div().flex_1().min_w(px(0.0)).child(render_rich_inline(
                         spans,
-                        search_query,
+                        search,
+                        is_active_match,
                         sel_handle,
                         order,
                         &on_open_url,
@@ -605,7 +653,8 @@ where
                 .text_color(muted)
                 .child(render_rich_inline(
                     spans,
-                    search_query,
+                    search,
+                    is_active_match,
                     sel_handle,
                     order,
                     &on_open_url,

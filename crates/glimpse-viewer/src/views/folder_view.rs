@@ -11,7 +11,7 @@ use gpui_kit::{
     *,
 };
 
-use super::{contains_ci, render_file_icon};
+use super::{SearchMatcher, render_file_icon};
 
 struct FolderTreeRow {
     name: String,
@@ -29,13 +29,13 @@ fn flatten_folder_tree(
     depth: usize,
     children_cache: &HashMap<PathBuf, Vec<DirectoryEntry>>,
     expanded_dirs: &HashSet<PathBuf>,
-    search_query: &str,
+    search: &SearchMatcher,
     out: &mut Vec<FolderTreeRow>,
 ) {
     for entry in entries {
         let full_path = dir_path.join(&entry.name);
         let is_expanded = entry.is_dir && expanded_dirs.contains(&full_path);
-        let matches_self = search_query.is_empty() || contains_ci(&entry.name, search_query);
+        let matches_self = !search.is_active() || search.is_match(&entry.name);
 
         let mut child_rows = Vec::new();
         if is_expanded && let Some(kids) = children_cache.get(&full_path) {
@@ -45,7 +45,7 @@ fn flatten_folder_tree(
                 depth + 1,
                 children_cache,
                 expanded_dirs,
-                search_query,
+                search,
                 &mut child_rows,
             );
         }
@@ -61,7 +61,7 @@ fn flatten_folder_tree(
             is_expanded,
             depth,
             size: entry.size,
-            is_direct_match: !search_query.is_empty() && matches_self,
+            is_direct_match: search.is_active() && matches_self,
         });
         out.extend(child_rows);
     }
@@ -79,7 +79,7 @@ pub fn render_folder_view<FToggle, FSelect>(
     dir_count: u64,
     total_bytes: u64,
     truncated: bool,
-    search_query: &str,
+    search: &SearchMatcher,
     strings: &Strings,
     mut on_toggle_dir: FToggle,
     mut on_select_file: FSelect,
@@ -105,7 +105,7 @@ where
         0,
         children_cache,
         expanded_dirs,
-        search_query,
+        search,
         &mut visible_rows,
     );
 
@@ -270,7 +270,7 @@ where
         strings.unit_files,
         format_bytes(total_bytes)
     );
-    if !search_query.is_empty() {
+    if search.is_active() {
         note.push_str(&format!(" · {matched_count} {}", strings.unit_matches));
     } else if truncated {
         note.push_str(&format!(" · {}", strings.folder_truncated));

@@ -35,11 +35,11 @@ use glimpse_plugin::{
 };
 use gpui_kit::{
     assets::{Assets, IconName, icon_assets},
-    base::{Scrollbar, TextSelection, TextSelectionHandle},
+    base::{Disableable as _, Scrollbar, TextSelection, TextSelectionHandle},
     component::{
         ActiveTheme, Icon, Sizable,
         button::{Button, ButtonCustomVariant, ButtonVariants},
-        input::{Input, InputEvent, InputState},
+        input::{Escape as InputEscape, Input, InputEvent, InputState},
         label::Label,
         menu::{ContextMenuExt, PopupMenuItem},
         scroll::ScrollbarMode,
@@ -54,6 +54,7 @@ use tracing::{debug, info, warn};
 use crate::{
     islands::{ActivePaneResize, IslandPane, island_card, render_island_workspace},
     views::{
+        SearchMatcher, SearchOptions,
         archive_view::{
             collect_all_archive_dirs, default_expanded_archive_dirs, render_archive_view,
         },
@@ -427,6 +428,11 @@ struct GlimpseViewer {
     show_search: bool,
     search_input: Entity<InputState>,
     search_query: String,
+    search_options: SearchOptions,
+    search_matcher: SearchMatcher,
+    search_match_positions: Vec<usize>,
+    active_search_match: usize,
+    last_ime_composing_at: Option<Instant>,
     show_spotter: bool,
     inspector_scroll_handle: ScrollHandle,
     pinned: bool,
@@ -459,15 +465,34 @@ impl GlimpseViewer {
         let search_input =
             cx.new(|cx| InputState::new(window, cx).placeholder(s.search_placeholder));
         let search_sub = cx.subscribe(&search_input, |this, input, event: &InputEvent, cx| {
-            if matches!(event, InputEvent::Change) {
-                this.search_query = input.read(cx).value().to_string();
-                cx.notify();
+            let composing = input.read(cx).is_composing();
+            if composing {
+                this.last_ime_composing_at = Some(Instant::now());
+            }
+            match event {
+                InputEvent::Change => {
+                    this.search_query = input.read(cx).value().to_string();
+                    this.rebuild_search(cx);
+                }
+                InputEvent::PressEnter { shift, .. } => {
+                    let recently_composing = composing
+                        || this
+                            .last_ime_composing_at
+                            .is_some_and(|t| t.elapsed() < Duration::from_millis(160));
+                    if !recently_composing {
+                        this.step_search_match(if *shift { -1 } else { 1 }, cx);
+                    }
+                }
+                _ => {}
             }
         });
 
         let font_sample_input =
             cx.new(|cx| InputState::new(window, cx).placeholder(s.font_sample_placeholder));
         let font_sub = cx.subscribe(&font_sample_input, |this, input, event: &InputEvent, cx| {
+            if input.read(cx).is_composing() {
+                this.last_ime_composing_at = Some(Instant::now());
+            }
             if matches!(event, InputEvent::Change) {
                 this.font_custom_sample = input.read(cx).value().to_string();
                 cx.notify();
@@ -556,6 +581,11 @@ impl GlimpseViewer {
             show_search: false,
             search_input,
             search_query: String::new(),
+            search_options: SearchOptions::default(),
+            search_matcher: SearchMatcher::default(),
+            search_match_positions: Vec::new(),
+            active_search_match: 0,
+            last_ime_composing_at: None,
             show_spotter: false,
             inspector_scroll_handle: ScrollHandle::new(),
             pinned: false,
@@ -711,7 +741,10 @@ impl GlimpseViewer {
                 true
             }
             DaemonCommand::Close => {
-                self.dismiss_or_hide(window, cx);
+                if !self.pinned && !self.show_search && !self.is_any_text_input_focused(window, cx)
+                {
+                    self.dismiss_or_hide(window, cx);
+                }
                 true
             }
             DaemonCommand::ToggleFullscreen => {
@@ -801,6 +834,11 @@ impl GlimpseViewer {
         self.idle_since = None;
         self.show_search = false;
         self.search_query.clear();
+        self.search_matcher = SearchMatcher::default();
+        self.search_match_positions.clear();
+        self.active_search_match = 0;
+        self.search_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
 
         self.load_current(Some(window), cx);
         if !neighbors.is_empty() {
@@ -1157,6 +1195,7 @@ impl GlimpseViewer {
                 }
                 self.prepare_document_surfaces(&doc, Some(&path), cx);
                 self.document = Some(doc);
+                self.refresh_search_matches();
                 self.spawn_preloader();
             }
             Err(err) => {
@@ -1216,6 +1255,7 @@ impl GlimpseViewer {
                 self.split_selected_file = Some(file_path.clone());
                 self.prepare_document_surfaces(&doc, Some(&file_path), cx);
                 self.split_doc = Some(doc);
+                self.refresh_search_matches();
             }
             Err(err) => {
                 self.status_notice = Some(err.to_string());
@@ -1266,6 +1306,7 @@ impl GlimpseViewer {
                         self.split_temp_file = Some(temp_file.clone());
                         self.prepare_document_surfaces(&doc, Some(&temp_file), cx);
                         self.split_doc = Some(doc);
+                        self.refresh_search_matches();
                     }
                     Err(err) => {
                         let _ = fs::remove_file(&temp_file);
@@ -1793,15 +1834,239 @@ impl GlimpseViewer {
         }
     }
 
+    fn is_any_text_input_focused(&self, window: &Window, cx: &App) -> bool {
+        self.search_input.focus_handle(cx).is_focused(window)
+            || self.font_sample_input.focus_handle(cx).is_focused(window)
+    }
+
+    fn is_any_ime_composing(&self, cx: &App) -> bool {
+        self.search_input.read(cx).is_composing() || self.font_sample_input.read(cx).is_composing()
+    }
+
+    fn rebuild_search(&mut self, cx: &mut Context<Self>) {
+        self.search_matcher = SearchMatcher::compile(&self.search_query, self.search_options);
+        self.active_search_match = 0;
+        self.refresh_search_matches();
+        self.scroll_to_active_search_match();
+        cx.notify();
+    }
+
+    fn refresh_search_matches(&mut self) {
+        if !self.search_matcher.is_active() {
+            self.search_match_positions.clear();
+            self.active_search_match = 0;
+            return;
+        }
+        let Some(doc) = self.active_doc() else {
+            self.search_match_positions.clear();
+            self.active_search_match = 0;
+            return;
+        };
+
+        let mut positions = Vec::new();
+        let is_source_text = match &doc.body {
+            PreviewBody::Text {
+                content,
+                highlighted_lines,
+                ..
+            } => Some((content.as_str(), highlighted_lines.as_deref())),
+            PreviewBody::Markdown {
+                raw_markdown,
+                source_highlighted_lines,
+                ..
+            } if self.markdown_source_mode => {
+                Some((raw_markdown.as_str(), source_highlighted_lines.as_deref()))
+            }
+            PreviewBody::Html {
+                raw_html,
+                source_highlighted_lines,
+                ..
+            } if self.html_mode == HtmlViewMode::Source => {
+                Some((raw_html.as_str(), source_highlighted_lines.as_deref()))
+            }
+            _ => None,
+        };
+
+        if let Some((content, hl_lines)) = is_source_text {
+            if let Some(lines) = hl_lines {
+                for (idx, spans) in lines.iter().take(MAX_RENDERED_LINES).enumerate() {
+                    let mut plain = String::new();
+                    for span in spans {
+                        plain.push_str(&span.text);
+                    }
+                    if self.search_matcher.is_match(&plain) {
+                        positions.push(idx);
+                    }
+                }
+            } else {
+                for (idx, line) in content.lines().take(MAX_RENDERED_LINES).enumerate() {
+                    if self.search_matcher.is_match(line) {
+                        positions.push(idx);
+                    }
+                }
+            }
+        } else {
+            match &doc.body {
+                PreviewBody::Markdown { blocks, .. } | PreviewBody::Html { blocks, .. } => {
+                    for (idx, block) in blocks.iter().enumerate() {
+                        if self.search_matcher.is_match(&block.plain_text()) {
+                            positions.push(idx);
+                        }
+                    }
+                }
+                PreviewBody::Folder { entries, .. } => {
+                    for (idx, entry) in entries.iter().enumerate() {
+                        if self.search_matcher.is_match(&entry.name) {
+                            positions.push(idx);
+                        }
+                    }
+                }
+                PreviewBody::Archive { entries, .. } => {
+                    for (idx, entry) in entries.iter().enumerate() {
+                        if self.search_matcher.is_match(&entry.path) {
+                            positions.push(idx);
+                        }
+                    }
+                }
+                PreviewBody::Table { sheets, .. } => {
+                    if let Some(sheet) = sheets.get(self.active_sheet).or_else(|| sheets.first()) {
+                        for (idx, row) in sheet.rows.iter().enumerate() {
+                            if row.iter().any(|c| self.search_matcher.is_match(c)) {
+                                positions.push(idx);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        self.search_match_positions = positions;
+        if self.search_match_positions.is_empty()
+            || self.active_search_match >= self.search_match_positions.len()
+        {
+            self.active_search_match = 0;
+        }
+    }
+
+    fn active_search_target_index(&self) -> Option<usize> {
+        self.search_match_positions
+            .get(self.active_search_match)
+            .copied()
+    }
+
+    fn step_search_match(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let total = self.search_match_positions.len();
+        if total == 0 {
+            return;
+        }
+        let next =
+            ((self.active_search_match as isize + delta).rem_euclid(total as isize)) as usize;
+        self.active_search_match = next;
+        self.scroll_to_active_search_match();
+        cx.notify();
+    }
+
+    fn scroll_to_active_search_match(&self) {
+        let Some(target_idx) = self.active_search_target_index() else {
+            return;
+        };
+        let Some(doc) = self.active_doc() else {
+            return;
+        };
+
+        let text_line_count = match &doc.body {
+            PreviewBody::Text {
+                content,
+                highlighted_lines,
+                ..
+            } => Some(
+                highlighted_lines
+                    .as_ref()
+                    .map(|l| l.len().min(MAX_RENDERED_LINES))
+                    .unwrap_or_else(|| content.lines().take(MAX_RENDERED_LINES).count()),
+            ),
+            PreviewBody::Markdown {
+                raw_markdown,
+                source_highlighted_lines,
+                ..
+            } if self.markdown_source_mode => Some(
+                source_highlighted_lines
+                    .as_ref()
+                    .map(|l| l.len().min(MAX_RENDERED_LINES))
+                    .unwrap_or_else(|| raw_markdown.lines().take(MAX_RENDERED_LINES).count()),
+            ),
+            PreviewBody::Html {
+                raw_html,
+                source_highlighted_lines,
+                ..
+            } if self.html_mode == HtmlViewMode::Source => Some(
+                source_highlighted_lines
+                    .as_ref()
+                    .map(|l| l.len().min(MAX_RENDERED_LINES))
+                    .unwrap_or_else(|| raw_html.lines().take(MAX_RENDERED_LINES).count()),
+            ),
+            _ => None,
+        };
+
+        if let Some(total_lines) = text_line_count {
+            let max_off: f32 = self.text_scroll_handle.max_offset().y.into();
+            if max_off > 1.0 {
+                let target_y = if self.word_wrap {
+                    let ratio = (target_idx as f32 / total_lines.max(1) as f32).clamp(0.0, 1.0);
+                    (ratio * max_off).clamp(0.0, max_off)
+                } else {
+                    let vp_h: f32 = self.text_scroll_handle.bounds().size.height.into();
+                    (target_idx as f32 * 21.0 - vp_h * 0.30).clamp(0.0, max_off)
+                };
+                self.text_scroll_handle
+                    .set_offset(point(self.text_scroll_handle.offset().x, px(-target_y)));
+            }
+            return;
+        }
+
+        if matches!(
+            &doc.body,
+            PreviewBody::Markdown { .. } | PreviewBody::Html { .. }
+        ) {
+            self.rich_scroll_handle.scroll_to_top_of_item(target_idx);
+        }
+    }
+
+    fn close_search_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_search = false;
+        self.search_query.clear();
+        self.search_matcher = SearchMatcher::default();
+        self.search_match_positions.clear();
+        self.active_search_match = 0;
+        self.search_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
+    fn on_input_escape(&mut self, _: &InputEscape, window: &mut Window, cx: &mut Context<Self>) {
+        let recently_composing = self.is_any_ime_composing(cx)
+            || self
+                .last_ime_composing_at
+                .is_some_and(|t| t.elapsed() < Duration::from_millis(160));
+        if recently_composing {
+            return;
+        }
+        if self.search_input.focus_handle(cx).is_focused(window) && self.show_search {
+            self.close_search_bar(window, cx);
+        } else if self.font_sample_input.focus_handle(cx).is_focused(window) {
+            window.focus(&self.focus_handle, cx);
+            cx.notify();
+        }
+    }
+
     fn on_dismiss(&mut self, _: &Dismiss, window: &mut Window, cx: &mut Context<Self>) {
         if self.lightbox.is_some() {
             self.lightbox = None;
             cx.notify();
         } else if self.show_search {
-            self.show_search = false;
-            self.search_query.clear();
-            window.focus(&self.focus_handle, cx);
-            cx.notify();
+            self.close_search_bar(window, cx);
         } else if self.split_doc.is_some() {
             self.close_split_preview(window, cx);
         } else {
@@ -1810,7 +2075,7 @@ impl GlimpseViewer {
     }
 
     fn on_space_dismiss(&mut self, _: &SpaceDismiss, window: &mut Window, cx: &mut Context<Self>) {
-        if self.show_search || self.font_sample_input.focus_handle(cx).is_focused(window) {
+        if self.is_any_text_input_focused(window, cx) {
             return;
         }
         if self.lightbox.is_some() {
@@ -1822,7 +2087,7 @@ impl GlimpseViewer {
     }
 
     fn on_open_current(&mut self, _: &OpenCurrent, window: &mut Window, cx: &mut Context<Self>) {
-        if self.show_search || self.font_sample_input.focus_handle(cx).is_focused(window) {
+        if self.is_any_text_input_focused(window, cx) {
             return;
         }
         if let Some(path) = self.active_display_path() {
@@ -1834,37 +2099,37 @@ impl GlimpseViewer {
     }
 
     fn on_prev_file(&mut self, _: &PrevFile, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.show_search && !self.font_sample_input.focus_handle(cx).is_focused(window) {
+        if !self.is_any_text_input_focused(window, cx) {
             self.navigate_delta(-1, window, cx);
         }
     }
 
     fn on_next_file(&mut self, _: &NextFile, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.show_search && !self.font_sample_input.focus_handle(cx).is_focused(window) {
+        if !self.is_any_text_input_focused(window, cx) {
             self.navigate_delta(1, window, cx);
         }
     }
 
     fn on_toggle_search(&mut self, _: &ToggleSearch, window: &mut Window, cx: &mut Context<Self>) {
-        self.show_search = !self.show_search;
-        if self.show_search {
+        if self.show_search && self.search_input.focus_handle(cx).is_focused(window) {
+            self.close_search_bar(window, cx);
+        } else {
+            self.show_search = true;
+            self.refresh_search_matches();
             self.search_input
                 .update(cx, |input, cx| input.focus(window, cx));
-        } else {
-            self.search_query.clear();
-            window.focus(&self.focus_handle, cx);
+            cx.notify();
         }
-        cx.notify();
     }
 
     fn on_copy_current(&mut self, _: &CopyCurrent, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.show_search && !self.font_sample_input.focus_handle(cx).is_focused(window) {
+        if !self.is_any_text_input_focused(window, cx) {
             self.copy_current(Some(window), cx);
         }
     }
 
     fn on_select_all(&mut self, _: &SelectAllText, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.show_search && !self.font_sample_input.focus_handle(cx).is_focused(window) {
+        if !self.is_any_text_input_focused(window, cx) {
             TextSelection::select_all(window, cx);
             cx.notify();
         }
@@ -1918,7 +2183,8 @@ impl GlimpseViewer {
                     highlighted_lines.as_deref(),
                     *truncated,
                     *total_bytes,
-                    &self.search_query,
+                    &self.search_matcher,
+                    self.active_search_target_index(),
                     self.word_wrap,
                     self.show_minimap,
                     &self.text_scroll_handle,
@@ -2023,7 +2289,8 @@ impl GlimpseViewer {
                     raw_markdown,
                     source_highlighted_lines.as_deref(),
                     *truncated,
-                    &self.search_query,
+                    &self.search_matcher,
+                    self.active_search_target_index(),
                     self.markdown_source_mode,
                     self.word_wrap,
                     self.show_minimap,
@@ -2082,7 +2349,8 @@ impl GlimpseViewer {
                     source_highlighted_lines.as_deref(),
                     link_url.as_deref(),
                     *truncated,
-                    &self.search_query,
+                    &self.search_matcher,
+                    self.active_search_target_index(),
                     self.html_mode,
                     self.word_wrap,
                     self.show_minimap,
@@ -2141,6 +2409,7 @@ impl GlimpseViewer {
                                 this.active_sheet = idx;
                                 this.table_selected_cell = None;
                                 this.table_sort = None;
+                                this.refresh_search_matches();
                                 cx.notify();
                             }));
                         btn = if active { btn.primary() } else { btn.ghost() };
@@ -2158,7 +2427,7 @@ impl GlimpseViewer {
                     sheets,
                     self.active_sheet,
                     *truncated,
-                    &self.search_query,
+                    &self.search_matcher,
                     self.table_selected_cell,
                     self.table_sort,
                     &self.table_scroll_handle,
@@ -2852,10 +3121,11 @@ impl GlimpseViewer {
                     .unwrap_or_else(|| PathBuf::from("."));
                 let e_toggle = cx.weak_entity();
                 let e_select = cx.weak_entity();
+                let empty_search = SearchMatcher::default();
                 let tree_search = if has_split {
-                    ""
+                    &empty_search
                 } else {
-                    self.search_query.as_str()
+                    &self.search_matcher
                 };
                 let tree_el = render_folder_view(
                     &root_path,
@@ -2917,10 +3187,11 @@ impl GlimpseViewer {
                 let e_open = cx.weak_entity();
                 let e_exp = cx.weak_entity();
                 let e_col = cx.weak_entity();
+                let empty_search = SearchMatcher::default();
                 let tree_search = if has_split {
-                    ""
+                    &empty_search
                 } else {
-                    self.search_query.as_str()
+                    &self.search_matcher
                 };
                 let tree_el = render_archive_view(
                     &doc.title,
@@ -3695,6 +3966,7 @@ impl Render for GlimpseViewer {
                             if let Some(d) = this.active_doc().cloned() {
                                 this.rebuild_selection_handles(&d, cx);
                             }
+                            this.refresh_search_matches();
                             cx.notify();
                         })),
                 )
@@ -3711,6 +3983,7 @@ impl Render for GlimpseViewer {
                             if let Some(d) = this.active_doc().cloned() {
                                 this.rebuild_selection_handles(&d, cx);
                             }
+                            this.refresh_search_matches();
                             cx.notify();
                         })),
                 );
@@ -3760,6 +4033,7 @@ impl Render for GlimpseViewer {
                             if let Some(d) = this.active_doc().cloned() {
                                 this.rebuild_selection_handles(&d, cx);
                             }
+                            this.refresh_search_matches();
                             cx.notify();
                         })),
                 )
@@ -3773,6 +4047,7 @@ impl Render for GlimpseViewer {
                         .when(self.html_mode != HtmlViewMode::WebView, |b| b.ghost())
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.html_mode = HtmlViewMode::WebView;
+                            this.refresh_search_matches();
                             cx.notify();
                         })),
                 )
@@ -3790,6 +4065,7 @@ impl Render for GlimpseViewer {
                             if let Some(d) = this.active_doc().cloned() {
                                 this.rebuild_selection_handles(&d, cx);
                             }
+                            this.refresh_search_matches();
                             cx.notify();
                         })),
                 );
@@ -3822,7 +4098,15 @@ impl Render for GlimpseViewer {
                     cx,
                 )
                 .on_click(cx.listener(|this, _, window, cx| {
-                    this.on_toggle_search(&ToggleSearch, window, cx);
+                    if this.show_search {
+                        this.close_search_bar(window, cx);
+                    } else {
+                        this.show_search = true;
+                        this.refresh_search_matches();
+                        this.search_input
+                            .update(cx, |input, cx| input.focus(window, cx));
+                        cx.notify();
+                    }
                 })),
             )
             .child(
@@ -3916,6 +4200,7 @@ impl Render for GlimpseViewer {
             .text_color(cx.theme().foreground)
             .track_focus(&self.focus_handle)
             .key_context("GlimpseViewer")
+            .on_action(cx.listener(Self::on_input_escape))
             .on_action(cx.listener(Self::on_dismiss))
             .on_action(cx.listener(Self::on_space_dismiss))
             .on_action(cx.listener(Self::on_open_current))
@@ -3949,36 +4234,200 @@ impl Render for GlimpseViewer {
             .child(header_island);
 
         if self.show_search {
-            root = root.child(
-                island_card(cx)
-                    .flex_row()
-                    .items_center()
-                    .w_full()
-                    .px_3()
-                    .py(px(5.0))
-                    .gap_2()
-                    .flex_shrink_0()
-                    .child(
-                        Icon::new(IconName::Search)
-                            .w(px(14.0))
-                            .h(px(14.0))
-                            .text_color(muted),
-                    )
-                    .child(div().flex_1().child(Input::new(&self.search_input).small()))
-                    .child(
-                        toolbar_icon_btn(
-                            "close-search",
-                            IconName::Close,
-                            s.tip_close_search,
-                            false,
-                            false,
-                            cx,
+            let has_regex_err = self.search_matcher.error().is_some();
+            let total_matches = self.search_match_positions.len();
+            let search_opts = self.search_options;
+            let search_box_border = if has_regex_err {
+                Hsla::from(rgb(0xDC2626)).opacity(0.85)
+            } else {
+                cx.theme().border.opacity(0.65)
+            };
+
+            let make_opt_btn =
+                |id: &'static str, label: &'static str, tip: &'static str, active: bool| {
+                    let mut btn = Button::new(id).xsmall().label(label).tooltip(tip);
+                    btn = if active {
+                        btn.custom(
+                            ButtonCustomVariant::new(cx)
+                                .color(cx.theme().primary.opacity(0.18))
+                                .foreground(cx.theme().primary)
+                                .hover(cx.theme().primary.opacity(0.26))
+                                .active(cx.theme().primary.opacity(0.32)),
                         )
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.on_dismiss(&Dismiss, window, cx);
-                        })),
+                    } else {
+                        btn.ghost()
+                    };
+                    btn
+                };
+
+            let opt_case = make_opt_btn(
+                "search-opt-case",
+                "Cc",
+                s.tip_search_case,
+                search_opts.case_sensitive,
+            )
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.search_options.case_sensitive = !this.search_options.case_sensitive;
+                this.rebuild_search(cx);
+                this.search_input
+                    .update(cx, |input, cx| input.focus(window, cx));
+            }));
+
+            let opt_word = make_opt_btn(
+                "search-opt-word",
+                "W",
+                s.tip_search_whole_word,
+                search_opts.whole_word,
+            )
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.search_options.whole_word = !this.search_options.whole_word;
+                this.rebuild_search(cx);
+                this.search_input
+                    .update(cx, |input, cx| input.focus(window, cx));
+            }));
+
+            let opt_regex = make_opt_btn(
+                "search-opt-regex",
+                ".*",
+                s.tip_search_regex,
+                search_opts.use_regex,
+            )
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.search_options.use_regex = !this.search_options.use_regex;
+                this.rebuild_search(cx);
+                this.search_input
+                    .update(cx, |input, cx| input.focus(window, cx));
+            }));
+
+            let search_input_box = div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .flex_1()
+                .min_w(px(160.0))
+                .px_2()
+                .py(px(2.0))
+                .gap_1()
+                .rounded_lg()
+                .bg(cx.theme().secondary.opacity(0.55))
+                .border_1()
+                .border_color(search_box_border)
+                .child(
+                    Icon::new(IconName::Search)
+                        .w(px(14.0))
+                        .h(px(14.0))
+                        .flex_shrink_0()
+                        .text_color(muted),
+                )
+                .child(
+                    div().flex_1().min_w(px(0.0)).child(
+                        Input::new(&self.search_input)
+                            .small()
+                            .appearance(false)
+                            .cleanable(true),
                     ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(2.0))
+                        .pl_1()
+                        .border_l_1()
+                        .border_color(border.opacity(0.7))
+                        .flex_shrink_0()
+                        .child(opt_case)
+                        .child(opt_word)
+                        .child(opt_regex),
+                );
+
+            let mut search_bar = island_card(cx)
+                .flex_row()
+                .items_center()
+                .w_full()
+                .px_2()
+                .py(px(5.0))
+                .gap_2()
+                .flex_shrink_0()
+                .child(search_input_box);
+
+            if has_regex_err {
+                search_bar = search_bar.child(
+                    div()
+                        .px_2()
+                        .py(px(2.0))
+                        .rounded_md()
+                        .bg(Hsla::from(rgb(0xDC2626)).opacity(0.14))
+                        .text_xs()
+                        .text_color(Hsla::from(rgb(0xDC2626)))
+                        .flex_shrink_0()
+                        .child(s.search_invalid_regex),
+                );
+            } else if !self.search_matcher.is_empty() {
+                let (badge_text, badge_color) = if total_matches > 0 {
+                    (
+                        format!("{} / {total_matches}", self.active_search_match + 1),
+                        muted,
+                    )
+                } else {
+                    (
+                        s.search_no_matches.to_string(),
+                        Hsla::from(rgb(0xDC2626)).opacity(0.85),
+                    )
+                };
+                search_bar = search_bar.child(
+                    div()
+                        .px_2()
+                        .py(px(2.0))
+                        .text_xs()
+                        .text_color(badge_color)
+                        .flex_shrink_0()
+                        .child(badge_text),
+                );
+            }
+
+            let prev_btn = toolbar_icon_btn(
+                "search-prev",
+                IconName::ChevronUp,
+                s.tip_search_prev,
+                false,
+                false,
+                cx,
+            )
+            .disabled(total_matches == 0)
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.step_search_match(-1, cx);
+            }));
+
+            let next_btn = toolbar_icon_btn(
+                "search-next",
+                IconName::ChevronDown,
+                s.tip_search_next,
+                false,
+                false,
+                cx,
+            )
+            .disabled(total_matches == 0)
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.step_search_match(1, cx);
+            }));
+
+            search_bar = search_bar.child(prev_btn).child(next_btn).child(
+                toolbar_icon_btn(
+                    "close-search",
+                    IconName::Close,
+                    s.tip_close_search,
+                    false,
+                    false,
+                    cx,
+                )
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.close_search_bar(window, cx);
+                })),
             );
+
+            root = root.child(search_bar);
         }
 
         root = root.child(workspace);
@@ -4188,36 +4637,44 @@ fn spawn_viewer_ipc_listener(server: IpcServer) -> Receiver<DaemonCommand> {
 }
 
 fn bind_shortcuts(cx: &mut App) {
+    // Preview-level navigation & dismissal keys MUST NOT match inside focused `Input` widgets
+    // so Space, Enter, Escape, Left/Right, Ctrl+A, Ctrl+C, and CJK IME work 100% natively.
+    const VIEWER_NO_INPUT: Option<&str> = Some("GlimpseViewer && !Input");
+    const VIEWER_ANY: Option<&str> = Some("GlimpseViewer");
+    const VIEWER_IN_INPUT: Option<&str> = Some("GlimpseViewer && Input");
+
     cx.bind_keys([
-        KeyBinding::new("escape", Dismiss, None),
-        KeyBinding::new("space", SpaceDismiss, None),
-        KeyBinding::new("enter", OpenCurrent, None),
-        KeyBinding::new("left", PrevFile, None),
-        KeyBinding::new("right", NextFile, None),
+        KeyBinding::new("escape", Dismiss, VIEWER_NO_INPUT),
+        KeyBinding::new("space", SpaceDismiss, VIEWER_NO_INPUT),
+        KeyBinding::new("enter", OpenCurrent, VIEWER_NO_INPUT),
+        KeyBinding::new("left", PrevFile, VIEWER_NO_INPUT),
+        KeyBinding::new("right", NextFile, VIEWER_NO_INPUT),
     ]);
 
     #[cfg(target_os = "macos")]
     cx.bind_keys([
-        KeyBinding::new("cmd-f", ToggleSearch, None),
-        KeyBinding::new("cmd-c", CopyCurrent, None),
-        KeyBinding::new("cmd-a", SelectAllText, None),
-        KeyBinding::new("cmd-i", ToggleSpotter, None),
-        KeyBinding::new("cmd-p", TogglePin, None),
-        KeyBinding::new("cmd-=", ZoomIn, None),
-        KeyBinding::new("cmd--", ZoomOut, None),
-        KeyBinding::new("cmd-0", ZoomReset, None),
+        KeyBinding::new("cmd-f", ToggleSearch, VIEWER_ANY),
+        KeyBinding::new("cmd-f", ToggleSearch, VIEWER_IN_INPUT),
+        KeyBinding::new("cmd-c", CopyCurrent, VIEWER_NO_INPUT),
+        KeyBinding::new("cmd-a", SelectAllText, VIEWER_NO_INPUT),
+        KeyBinding::new("cmd-i", ToggleSpotter, VIEWER_ANY),
+        KeyBinding::new("cmd-p", TogglePin, VIEWER_ANY),
+        KeyBinding::new("cmd-=", ZoomIn, VIEWER_ANY),
+        KeyBinding::new("cmd--", ZoomOut, VIEWER_ANY),
+        KeyBinding::new("cmd-0", ZoomReset, VIEWER_ANY),
     ]);
 
     #[cfg(not(target_os = "macos"))]
     cx.bind_keys([
-        KeyBinding::new("ctrl-f", ToggleSearch, None),
-        KeyBinding::new("ctrl-c", CopyCurrent, None),
-        KeyBinding::new("ctrl-a", SelectAllText, None),
-        KeyBinding::new("ctrl-i", ToggleSpotter, None),
-        KeyBinding::new("ctrl-p", TogglePin, None),
-        KeyBinding::new("ctrl-=", ZoomIn, None),
-        KeyBinding::new("ctrl--", ZoomOut, None),
-        KeyBinding::new("ctrl-0", ZoomReset, None),
+        KeyBinding::new("ctrl-f", ToggleSearch, VIEWER_ANY),
+        KeyBinding::new("ctrl-f", ToggleSearch, VIEWER_IN_INPUT),
+        KeyBinding::new("ctrl-c", CopyCurrent, VIEWER_NO_INPUT),
+        KeyBinding::new("ctrl-a", SelectAllText, VIEWER_NO_INPUT),
+        KeyBinding::new("ctrl-i", ToggleSpotter, VIEWER_ANY),
+        KeyBinding::new("ctrl-p", TogglePin, VIEWER_ANY),
+        KeyBinding::new("ctrl-=", ZoomIn, VIEWER_ANY),
+        KeyBinding::new("ctrl--", ZoomOut, VIEWER_ANY),
+        KeyBinding::new("ctrl-0", ZoomReset, VIEWER_ANY),
     ]);
 }
 

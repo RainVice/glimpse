@@ -44,6 +44,11 @@ pub struct SelectionSnapshot {
 /// Platform-specific native integration boundary.
 pub trait PlatformBridge: Send + Sync {
     fn platform_name(&self) -> &'static str;
+    /// Returns `true` only when the OS file manager (Explorer/Desktop/Finder) is the active
+    /// foreground window and NOT focused inside a text input / rename / IME control.
+    fn is_file_manager_ready(&self) -> bool {
+        false
+    }
     fn resolve_selection(&self) -> Result<Option<SelectionSnapshot>>;
     fn open_with_default(&self, path: &Path) -> Result<()>;
     fn is_autostart_enabled(&self) -> bool;
