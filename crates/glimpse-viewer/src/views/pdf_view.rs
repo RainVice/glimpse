@@ -15,6 +15,11 @@ pub const PDF_VIEWPORT_PAD_Y: f32 = 20.0;
 pub const PDF_CARD_GAP_Y: f32 = 20.0;
 const PDF_CARD_CHROME_H: f32 = 22.0;
 
+pub const PDF_NAV_PAD_Y: f32 = 8.0;
+pub const PDF_NAV_GAP_Y: f32 = 8.0;
+const PDF_THUMB_IMG_W: f32 = 128.0;
+const PDF_THUMB_CHROME_H: f32 = 34.0;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PdfNavTab {
     Thumbnails,
@@ -32,23 +37,119 @@ pub fn pdf_page_card_height(meta: &PdfPagePreview, zoom_percent: Option<u32>) ->
     disp_h + PDF_CARD_CHROME_H
 }
 
-/// Renders the draggable left PDF navigation island (Thumbnails | Outlines switcher).
+/// Computes the exact fixed height of a PDF thumbnail card in the left navigation island
+/// so the proportional VS Code-style viewport frame aligns pixel-for-pixel with rendered pages.
+pub fn pdf_thumb_card_height(meta: &PdfPagePreview) -> f32 {
+    let aspect = (meta.height as f32 / (meta.width as f32).max(1.0)).clamp(0.5, 2.0);
+    let thumb_h = (PDF_THUMB_IMG_W * aspect).clamp(64.0, 200.0);
+    thumb_h + PDF_THUMB_CHROME_H
+}
+
+/// Maps a continuous scroll position + viewport height in the main PDF canvas into exact
+/// fractional page indices `(start_page_f, end_page_f)` in `[0.0, pages.len() as f32]`.
+pub fn compute_pdf_visible_page_range(
+    pages: &[PdfPagePreview],
+    zoom_percent: Option<u32>,
+    scroll_y: f32,
+    viewport_h: f32,
+) -> (f32, f32) {
+    if pages.is_empty() {
+        return (0.0, 0.0);
+    }
+    let vis_top = scroll_y.max(0.0);
+    let vis_bottom = vis_top + viewport_h.max(1.0);
+
+    let map_y = |target_y: f32| -> f32 {
+        let mut cursor_y = PDF_VIEWPORT_PAD_Y;
+        for (idx, meta) in pages.iter().enumerate() {
+            let card_h = pdf_page_card_height(meta, zoom_percent).max(1.0);
+            let card_bottom = cursor_y + card_h;
+            if target_y <= cursor_y {
+                return idx as f32;
+            }
+            if target_y <= card_bottom {
+                return idx as f32 + ((target_y - cursor_y) / card_h).clamp(0.0, 1.0);
+            }
+            if target_y <= card_bottom + PDF_CARD_GAP_Y {
+                return (idx + 1) as f32;
+            }
+            cursor_y = card_bottom + PDF_CARD_GAP_Y;
+        }
+        pages.len() as f32
+    };
+
+    let start_f = map_y(vis_top).clamp(0.0, pages.len() as f32);
+    let end_f = map_y(vis_bottom).clamp(start_f, pages.len() as f32);
+    (start_f, end_f)
+}
+
+/// Maps a fractional page position in `[0.0, pages.len() as f32]` into an exact Y coordinate
+/// in the thumbnail scroll content space (strictly bounded to `[PDF_NAV_PAD_Y, last_thumb_bottom]`).
+fn map_page_fraction_to_thumb_y(pages: &[PdfPagePreview], page_f: f32) -> f32 {
+    if pages.is_empty() {
+        return PDF_NAV_PAD_Y;
+    }
+    let clamped = page_f.clamp(0.0, pages.len() as f32);
+    let mut cursor_y = PDF_NAV_PAD_Y;
+    for (idx, meta) in pages.iter().enumerate() {
+        let card_h = pdf_thumb_card_height(meta);
+        let next_idx = (idx + 1) as f32;
+        if clamped <= next_idx || idx + 1 == pages.len() {
+            let local = (clamped - idx as f32).clamp(0.0, 1.0);
+            return cursor_y + local * card_h;
+        }
+        cursor_y += card_h + PDF_NAV_GAP_Y;
+    }
+    cursor_y
+}
+
+/// Maps a pointer Y coordinate in thumbnail scroll content space back to a fractional page index.
+fn map_thumb_y_to_page_fraction(thumb_heights: &[f32], content_y: f32) -> f32 {
+    if thumb_heights.is_empty() {
+        return 0.0;
+    }
+    let mut cursor_y = PDF_NAV_PAD_Y;
+    for (idx, &card_h) in thumb_heights.iter().enumerate() {
+        let h = card_h.max(1.0);
+        let bottom = cursor_y + h;
+        if content_y <= cursor_y {
+            return idx as f32;
+        }
+        if content_y <= bottom {
+            return idx as f32 + ((content_y - cursor_y) / h).clamp(0.0, 1.0);
+        }
+        if content_y <= bottom + PDF_NAV_GAP_Y {
+            return (idx + 1) as f32;
+        }
+        cursor_y = bottom + PDF_NAV_GAP_Y;
+    }
+    thumb_heights.len() as f32
+}
+
+/// Renders the draggable left PDF navigation island (Thumbnails | Outlines switcher)
+/// with a VS Code-style proportional viewport indicator frame and continuous drag scrubbing.
 #[allow(clippy::too_many_arguments)]
-pub fn render_pdf_nav_island<FSelectTab, FSelectPage>(
+pub fn render_pdf_nav_island<FSelectTab, FSelectPage, FNavBounds, FScrubPage>(
     pages: &[PdfPagePreview],
     cached_pages: &[Arc<Image>],
     outlines: &[PdfOutlineItem],
     active_page: usize,
+    visible_page_range: (f32, f32),
     nav_tab: PdfNavTab,
     nav_scroll_handle: &ScrollHandle,
+    nav_bounds: Option<Bounds<Pixels>>,
     strings: &Strings,
     on_select_tab: FSelectTab,
     on_select_page: FSelectPage,
+    on_nav_bounds: FNavBounds,
+    on_scrub_page_fraction: FScrubPage,
     cx: &App,
 ) -> AnyElement
 where
     FSelectTab: Fn(PdfNavTab, &mut Window, &mut App) + Clone + 'static,
     FSelectPage: Fn(usize, &mut Window, &mut App) + Clone + 'static,
+    FNavBounds: Fn(Bounds<Pixels>) + Clone + 'static,
+    FScrubPage: Fn(f32, &mut Window, &mut App) + Clone + 'static,
 {
     let border = cx.theme().border.opacity(0.45);
     let muted = cx.theme().muted_foreground;
@@ -139,6 +240,7 @@ where
         );
 
     let mut nav_items: Vec<AnyElement> = Vec::new();
+    let mut thumb_heights: Vec<f32> = Vec::new();
 
     match nav_tab {
         PdfNavTab::Thumbnails => {
@@ -146,14 +248,17 @@ where
                 let is_active = idx == active_page;
                 let cb = on_select_page.clone();
                 let aspect = (meta.height as f32 / (meta.width as f32).max(1.0)).clamp(0.5, 2.0);
-                let thumb_w = 128.0f32;
-                let thumb_h = (thumb_w * aspect).clamp(64.0, 200.0);
+                let thumb_h = (PDF_THUMB_IMG_W * aspect).clamp(64.0, 200.0);
+                let card_h = thumb_h + PDF_THUMB_CHROME_H;
+                thumb_heights.push(card_h);
 
                 let mut item = div()
                     .id(ElementId::Name(format!("pdf-thumb-{idx}").into()))
                     .flex()
                     .flex_col()
                     .items_center()
+                    .justify_between()
+                    .h(px(card_h))
                     .gap_1()
                     .p(px(6.0))
                     .rounded_lg()
@@ -166,7 +271,7 @@ where
                         border.opacity(0.6)
                     })
                     .bg(if is_active {
-                        active_bg
+                        active_bg.opacity(0.65)
                     } else {
                         cx.theme().secondary.opacity(0.35)
                     })
@@ -183,7 +288,7 @@ where
                             .border_color(border.opacity(0.5))
                             .child(
                                 img(page_img.clone())
-                                    .w(px(thumb_w))
+                                    .w(px(PDF_THUMB_IMG_W))
                                     .h(px(thumb_h))
                                     .object_fit(ObjectFit::Contain),
                             ),
@@ -286,6 +391,103 @@ where
         }
     }
 
+    let nav_scroll_offset_y: f32 = nav_scroll_handle.offset().y.into();
+
+    let mut list_container = div()
+        .relative()
+        .flex()
+        .flex_1()
+        .w_full()
+        .min_h(px(0.0))
+        .overflow_hidden();
+
+    let mut viewport = div()
+        .id("pdf-nav-viewport")
+        .flex()
+        .flex_col()
+        .flex_1()
+        .w_full()
+        .min_h(px(0.0))
+        .h_full()
+        .p(px(PDF_NAV_PAD_Y))
+        .gap(px(PDF_NAV_GAP_Y))
+        .overflow_y_scroll()
+        .track_scroll(nav_scroll_handle)
+        .children(nav_items);
+
+    // Support VS Code-style continuous vertical drag scrubbing along the thumbnail strip.
+    if nav_tab == PdfNavTab::Thumbnails && !thumb_heights.is_empty() {
+        let nav_scroll_y = (-nav_scroll_offset_y).max(0.0);
+        let heights_for_drag = thumb_heights;
+        viewport = viewport.on_mouse_move(move |ev: &MouseMoveEvent, window, cx| {
+            if ev.pressed_button == Some(MouseButton::Left)
+                && let Some(b) = nav_bounds
+            {
+                let top: f32 = b.origin.y.into();
+                let py: f32 = ev.position.y.into();
+                let content_y = (py - top) + nav_scroll_y;
+                let page_f = map_thumb_y_to_page_fraction(&heights_for_drag, content_y);
+                on_scrub_page_fraction(page_f, window, cx);
+            }
+        });
+    }
+
+    list_container = list_container.child(viewport);
+
+    // Paint the VS Code-style proportional viewport indicator frame cleanly OVER the thumbnails
+    // (zero hitbox so clicks/hovers/wheel pass straight through, strictly bounded to rendered thumbnails).
+    if nav_tab == PdfNavTab::Thumbnails && !pages.is_empty() {
+        let box_top_content = map_page_fraction_to_thumb_y(pages, visible_page_range.0);
+        let box_bottom_content =
+            map_page_fraction_to_thumb_y(pages, visible_page_range.1).max(box_top_content + 14.0);
+        let max_content_bottom = map_page_fraction_to_thumb_y(pages, pages.len() as f32);
+        let clamped_top = box_top_content.clamp(PDF_NAV_PAD_Y, max_content_bottom);
+        let clamped_bottom = box_bottom_content.clamp(clamped_top, max_content_bottom);
+
+        let fill_color = accent_base.opacity(0.14);
+        let stroke_color = accent_base.opacity(0.75);
+
+        let viewport_frame_canvas = canvas(
+            move |bounds, _window, _cx| {
+                on_nav_bounds(bounds);
+                bounds
+            },
+            move |bounds, _, window, _cx| {
+                let origin_y: f32 = bounds.origin.y.into();
+                let container_h: f32 = bounds.size.height.into();
+                let container_w: f32 = bounds.size.width.into();
+                if container_h <= 2.0 || container_w <= 12.0 {
+                    return;
+                }
+                let raw_top = origin_y + clamped_top + nav_scroll_offset_y;
+                let raw_bottom = origin_y + clamped_bottom + nav_scroll_offset_y;
+                let vis_top = raw_top.max(origin_y);
+                let vis_bottom = raw_bottom.min(origin_y + container_h);
+                if vis_bottom <= vis_top + 2.0 {
+                    return;
+                }
+                let left = bounds.origin.x + px(4.0);
+                let right = bounds.origin.x + bounds.size.width - px(8.0);
+                let frame_bounds =
+                    Bounds::from_corners(point(left, px(vis_top)), point(right, px(vis_bottom)));
+                window.paint_quad(PaintQuad {
+                    bounds: frame_bounds,
+                    corner_radii: Corners::all(px(8.0)),
+                    background: fill_color.into(),
+                    border_widths: Edges::all(px(1.5)),
+                    border_color: stroke_color,
+                    border_style: BorderStyle::default(),
+                });
+            },
+        )
+        .absolute()
+        .inset_0();
+
+        list_container = list_container.child(viewport_frame_canvas);
+    }
+
+    list_container = list_container.child(Scrollbar::vertical(nav_scroll_handle));
+
     div()
         .flex()
         .flex_col()
@@ -294,33 +496,7 @@ where
         .min_h(px(0.0))
         .overflow_hidden()
         .child(tab_bar)
-        .child(
-            div()
-                .relative()
-                .flex()
-                .flex_1()
-                .w_full()
-                .min_h(px(0.0))
-                .overflow_hidden()
-                .child(
-                    // Thumbnails/outline items are direct children of `pdf-nav-viewport` so
-                    // `nav_scroll_handle.scroll_to_item(active_page)` synchronizes natively!
-                    div()
-                        .id("pdf-nav-viewport")
-                        .flex()
-                        .flex_col()
-                        .flex_1()
-                        .w_full()
-                        .min_h(px(0.0))
-                        .h_full()
-                        .p_2()
-                        .gap_2()
-                        .overflow_y_scroll()
-                        .track_scroll(nav_scroll_handle)
-                        .children(nav_items),
-                )
-                .child(Scrollbar::vertical(nav_scroll_handle)),
-        )
+        .child(list_container)
         .into_any_element()
 }
 

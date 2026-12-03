@@ -41,6 +41,21 @@ pub fn wrappable_url(raw: &str) -> String {
     out
 }
 
+/// Counts the exact number of `TextSelectionHandle` instances required to render `blocks`
+/// (1 per standard text block, 1 per header/cell inside every `MarkdownBlock::Table`, 0 for images/rules).
+pub fn count_markdown_selection_handles(blocks: &[MarkdownBlock]) -> usize {
+    blocks
+        .iter()
+        .map(|b| match b {
+            MarkdownBlock::Table { headers, rows } => {
+                headers.len() + rows.iter().map(Vec::len).sum::<usize>()
+            }
+            MarkdownBlock::Image { .. } | MarkdownBlock::Rule => 0,
+            _ => 1,
+        })
+        .sum()
+}
+
 /// Renders rich inline spans using [`SelectableText`] (native drag-select + clickable hyperlinks + inline search highlights).
 #[allow(clippy::too_many_arguments)]
 fn render_rich_inline<FOpenUrl>(
@@ -56,7 +71,7 @@ where
     FOpenUrl: Fn(String) + Clone + 'static,
 {
     let primary = cx.theme().primary;
-    let code_bg = cx.theme().secondary.opacity(0.9);
+    let code_bg = cx.theme().secondary.opacity(0.62);
     let code_fg = Hsla::from(rgb(0xB42318));
     let strike_fg = cx.theme().muted_foreground;
 
@@ -394,12 +409,21 @@ where
     let mono = cx.theme().mono_font_family.clone();
 
     let mut block_elements: Vec<AnyElement> = Vec::with_capacity(blocks.len() + 1);
+    let mut handle_cursor = 0usize;
 
     for (block_idx, block) in blocks.iter().enumerate() {
         let is_selected_heading = active_heading_block == Some(block_idx);
         let is_active_match = active_match_index == Some(block_idx);
-        let sel_handle = selection_handles.get(block_idx);
-        let order = block_idx as u64;
+        let (sel_handle, order) = match block {
+            MarkdownBlock::Table { .. } | MarkdownBlock::Image { .. } | MarkdownBlock::Rule => {
+                (None, handle_cursor as u64)
+            }
+            _ => {
+                let idx = handle_cursor;
+                handle_cursor += 1;
+                (selection_handles.get(idx), idx as u64)
+            }
+        };
 
         let block_el: AnyElement = match block {
             MarkdownBlock::Heading { level, text } => {
@@ -784,6 +808,12 @@ where
                 ))
                 .into_any_element(),
             MarkdownBlock::Table { headers, rows } => {
+                let match_bg = if is_active_match {
+                    active_span_bg
+                } else {
+                    span_match_bg
+                };
+
                 let mut tbl = div()
                     .flex()
                     .flex_col()
@@ -809,7 +839,27 @@ where
                         .text_xs()
                         .font_weight(FontWeight::SEMIBOLD);
                     for h in headers {
-                        hrow = hrow.child(div().flex_1().min_w(px(0.0)).child(h.clone()));
+                        let cell_order = handle_cursor;
+                        handle_cursor += 1;
+                        let cell_handle = selection_handles.get(cell_order);
+                        let display = if h.is_empty() {
+                            " ".to_string()
+                        } else {
+                            h.clone()
+                        };
+                        let cell_matches = search.find_ranges(&display);
+                        let cell_hl = merge_search_highlights(Vec::new(), &cell_matches, match_bg);
+                        let cell_el: AnyElement = if let Some(handle) = cell_handle {
+                            SelectableText::new(handle.clone(), display, cell_hl, cell_order as u64)
+                                .into_any_element()
+                        } else if cell_hl.is_empty() {
+                            div().child(display).into_any_element()
+                        } else {
+                            StyledText::new(display)
+                                .with_highlights(cell_hl)
+                                .into_any_element()
+                        };
+                        hrow = hrow.child(div().flex_1().min_w(px(0.0)).child(cell_el));
                     }
                     tbl = tbl.child(hrow);
                 }
@@ -826,7 +876,27 @@ where
                         r = r.bg(cx.theme().table_even.opacity(0.45));
                     }
                     for cell in row {
-                        r = r.child(div().flex_1().min_w(px(0.0)).child(cell.clone()));
+                        let cell_order = handle_cursor;
+                        handle_cursor += 1;
+                        let cell_handle = selection_handles.get(cell_order);
+                        let display = if cell.is_empty() {
+                            " ".to_string()
+                        } else {
+                            cell.clone()
+                        };
+                        let cell_matches = search.find_ranges(&display);
+                        let cell_hl = merge_search_highlights(Vec::new(), &cell_matches, match_bg);
+                        let cell_el: AnyElement = if let Some(handle) = cell_handle {
+                            SelectableText::new(handle.clone(), display, cell_hl, cell_order as u64)
+                                .into_any_element()
+                        } else if cell_hl.is_empty() {
+                            div().child(display).into_any_element()
+                        } else {
+                            StyledText::new(display)
+                                .with_highlights(cell_hl)
+                                .into_any_element()
+                        };
+                        r = r.child(div().flex_1().min_w(px(0.0)).child(cell_el));
                     }
                     tbl = tbl.child(r);
                 }

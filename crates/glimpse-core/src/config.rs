@@ -9,7 +9,8 @@ pub struct AppConfig {
     #[serde(default)]
     pub language: Option<String>,
     /// Seconds to keep the hidden viewer process warm before exiting to reclaim
-    /// all GPU and allocator memory back to the OS.
+    /// GPU and allocator memory back to the OS (`0` keeps the warm viewer resident
+    /// for instant <40ms Spacebar launch while still clearing documents/caches on hide).
     #[serde(default = "default_idle_exit_secs")]
     pub idle_exit_secs: u64,
     /// Number of adjacent sibling files cached by the background preloader.
@@ -27,7 +28,7 @@ pub struct AppConfig {
 }
 
 const fn default_idle_exit_secs() -> u64 {
-    45
+    0
 }
 
 const fn default_preloader_capacity() -> usize {

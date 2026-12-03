@@ -83,6 +83,26 @@ impl ViewerSupervisor {
 
         Ok(())
     }
+
+    /// Pre-warms `glimpse-viewer --serve --hidden` in the background so GPU/GPUI, fonts,
+    /// plugin manifests, and IPC pipe are already hot before the first Spacebar press.
+    fn prewarm(&self) {
+        if self.is_running() {
+            return;
+        }
+        let _guard = self.spawn_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if self.is_running() {
+            return;
+        }
+        let viewer_bin = resolve_viewer_binary();
+        info!(viewer = %viewer_bin.display(), "pre-warming glimpse-viewer in background");
+        if let Err(err) = Command::new(&viewer_bin)
+            .args(["--serve", "--hidden"])
+            .spawn()
+        {
+            warn!(error = %err, viewer = %viewer_bin.display(), "failed to pre-warm glimpse-viewer");
+        }
+    }
 }
 
 fn absolutize(path: PathBuf) -> PathBuf {
@@ -329,6 +349,21 @@ fn main() -> Result<()> {
     if let Some(rx) = platform.start_keyboard_hook()? {
         spawn_keyboard_worker(rx, supervisor.clone(), shutdown.clone())?;
         info!("native global keyboard hook active");
+    }
+
+    // Background pre-warm: launch hidden viewer shortly after daemon starts so the very first
+    // Spacebar press hits an already-initialized GPU/GPUI/plugin process (<40ms popup).
+    {
+        let prewarm_sup = supervisor.clone();
+        let prewarm_shutdown = shutdown.clone();
+        let _ = std::thread::Builder::new()
+            .name("glimpse-prewarm".to_string())
+            .spawn(move || {
+                std::thread::sleep(Duration::from_millis(450));
+                if !prewarm_shutdown.load(Ordering::Relaxed) {
+                    prewarm_sup.prewarm();
+                }
+            });
     }
 
     let tray_supervisor = supervisor.clone();

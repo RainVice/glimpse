@@ -137,26 +137,33 @@ impl FileProbe {
         let mut siblings: Vec<PathBuf> = read_dir
             .filter_map(|entry| entry.ok().map(|e| e.path()))
             .collect();
-        siblings.sort_by(|a, b| {
-            let a_name = a
-                .file_name()
+        siblings.sort_by_cached_key(|p| {
+            p.file_name()
                 .map(|n| n.to_string_lossy().to_ascii_lowercase())
-                .unwrap_or_default();
-            let b_name = b
-                .file_name()
-                .map(|n| n.to_string_lossy().to_ascii_lowercase())
-                .unwrap_or_default();
-            a_name.cmp(&b_name)
+                .unwrap_or_default()
         });
 
-        let target_canonical = fs::canonicalize(&self.path).unwrap_or_else(|_| self.path.clone());
+        let target_name = self.path.file_name();
+        let target_name_lower = target_name.map(|n| n.to_string_lossy().to_ascii_lowercase());
         let index = siblings
             .iter()
             .position(|p| {
-                p == &self.path
-                    || fs::canonicalize(p)
+                p == &self.path || (target_name.is_some() && p.file_name() == target_name)
+            })
+            .or_else(|| {
+                let target_lower = target_name_lower.as_deref()?;
+                siblings.iter().position(|p| {
+                    p.file_name()
+                        .is_some_and(|n| n.to_string_lossy().to_ascii_lowercase() == target_lower)
+                })
+            })
+            .or_else(|| {
+                let target_canonical = fs::canonicalize(&self.path).ok()?;
+                siblings.iter().position(|p| {
+                    fs::canonicalize(p)
                         .map(|c| c == target_canonical)
                         .unwrap_or(false)
+                })
             })
             .unwrap_or(0);
 

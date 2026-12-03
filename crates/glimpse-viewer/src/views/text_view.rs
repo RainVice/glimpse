@@ -299,14 +299,44 @@ where
         .child(scroll_layer);
 
     if show_minimap && total_lines > 0 {
-        let step = total_lines.div_ceil(MINIMAP_MAX_BARS).max(1);
+        const MINIMAP_PAD_Y: f32 = 6.0;
+        const MINIMAP_BAR_H: f32 = 2.5;
+        const MINIMAP_BAR_GAP: f32 = 1.5;
+        const MINIMAP_BAR_PITCH: f32 = MINIMAP_BAR_H + MINIMAP_BAR_GAP;
+
+        let vp_h: f32 = scroll_handle.bounds().size.height.into();
+        let max_off: f32 = scroll_handle.max_offset().y.into();
+        let cur_off: f32 = (-scroll_handle.offset().y).into();
+        let rail_h: f32 = minimap_bounds
+            .map(|b| {
+                let h: f32 = b.size.height.into();
+                h
+            })
+            .unwrap_or(vp_h)
+            .max(80.0);
+        let avail_h = (rail_h - MINIMAP_PAD_Y * 2.0).max(24.0);
+        let max_bars =
+            ((avail_h / MINIMAP_BAR_PITCH).floor() as usize).clamp(16, MINIMAP_MAX_BARS.max(220));
+        let step = total_lines.div_ceil(max_bars).max(1);
+        let sampled_count = total_lines.div_ceil(step);
+
+        // Exact rendered vertical height of the minimap code lines so the viewport frame
+        // strictly matches the displayed code and NEVER slides into blank space below it.
+        let bars_h = if sampled_count == 0 {
+            0.0
+        } else {
+            (sampled_count as f32 * MINIMAP_BAR_H
+                + sampled_count.saturating_sub(1) as f32 * MINIMAP_BAR_GAP)
+                .min(avail_h)
+        };
+
         let mut bars = div()
             .flex()
             .flex_col()
             .w_full()
             .px(px(6.0))
-            .py(px(6.0))
-            .gap(px(1.5));
+            .py(px(MINIMAP_PAD_Y))
+            .gap(px(MINIMAP_BAR_GAP));
 
         for (sample_idx, line) in prepared.iter().enumerate().step_by(step) {
             let chunk_end = (sample_idx + step).min(prepared.len());
@@ -318,7 +348,7 @@ where
                 .flex()
                 .flex_row()
                 .items_center()
-                .h(px(2.5))
+                .h(px(MINIMAP_BAR_H))
                 .w_full()
                 .flex_shrink_0()
                 .gap(px(1.5))
@@ -361,26 +391,18 @@ where
             bars = bars.child(row_bar);
         }
 
-        // Compute viewport highlight indicator rect inside the minimap rail
-        let vp_h: f32 = scroll_handle.bounds().size.height.into();
-        let max_off: f32 = scroll_handle.max_offset().y.into();
-        let cur_off: f32 = (-scroll_handle.offset().y).into();
-        let rail_h: f32 = minimap_bounds
-            .map(|b| {
-                let h: f32 = b.size.height.into();
-                h
-            })
-            .unwrap_or(vp_h)
-            .max(120.0);
-        let content_h = (vp_h + max_off).max(1.0);
-        let thumb_ratio = (vp_h / content_h).clamp(0.08, 1.0);
-        let thumb_h = (rail_h * thumb_ratio).clamp(24.0, rail_h);
-        let scroll_ratio = if max_off > 1.0 {
-            (cur_off / max_off).clamp(0.0, 1.0)
+        // Compute VS Code-accurate viewport frame tightly bounded to [MINIMAP_PAD_Y, MINIMAP_PAD_Y + bars_h].
+        let (thumb_h, thumb_top) = if max_off <= 1.0 || vp_h <= 1.0 {
+            (bars_h.max(12.0), MINIMAP_PAD_Y)
         } else {
-            0.0
+            let visible_ratio = (vp_h / (vp_h + max_off)).clamp(0.05, 1.0);
+            let th = (bars_h * visible_ratio).clamp(14.0, bars_h.max(14.0));
+            let scroll_ratio = (cur_off / max_off).clamp(0.0, 1.0);
+            let travel = (bars_h - th).max(0.0);
+            (th, MINIMAP_PAD_Y + scroll_ratio * travel)
         };
-        let thumb_top = scroll_ratio * (rail_h - thumb_h).max(0.0);
+        let travel = (bars_h - thumb_h).max(0.0);
+        let (accent_base, _, _) = super::active_accent_colors(cx);
 
         let jump_down = on_minimap_jump.clone();
         let jump_move = on_minimap_jump;
@@ -412,35 +434,36 @@ where
             .child(
                 div()
                     .absolute()
-                    .left_0()
-                    .right_0()
+                    .left(px(2.0))
+                    .right(px(2.0))
                     .top(px(thumb_top))
                     .h(px(thumb_h))
-                    .bg(cx.theme().primary.opacity(0.16))
-                    .border_t_1()
-                    .border_b_1()
-                    .border_color(cx.theme().primary.opacity(0.38)),
+                    .rounded(px(3.0))
+                    .bg(accent_base.opacity(0.18))
+                    .border_1()
+                    .border_color(accent_base.opacity(0.55)),
             )
             .on_mouse_down(MouseButton::Left, move |ev: &MouseDownEvent, window, cx| {
-                if let Some(b) = bounds_for_down {
+                if let Some(b) = bounds_for_down
+                    && travel > 0.5
+                {
                     let top: f32 = b.origin.y.into();
-                    let h: f32 = b.size.height.into();
                     let py: f32 = ev.position.y.into();
-                    if h > 1.0 {
-                        jump_down(((py - top) / h).clamp(0.0, 1.0), window, cx);
-                    }
+                    let ratio =
+                        ((py - top - MINIMAP_PAD_Y - thumb_h * 0.5) / travel).clamp(0.0, 1.0);
+                    jump_down(ratio, window, cx);
                 }
             })
             .on_mouse_move(move |ev: &MouseMoveEvent, window, cx| {
                 if ev.pressed_button == Some(MouseButton::Left)
                     && let Some(b) = bounds_for_move
+                    && travel > 0.5
                 {
                     let top: f32 = b.origin.y.into();
-                    let h: f32 = b.size.height.into();
                     let py: f32 = ev.position.y.into();
-                    if h > 1.0 {
-                        jump_move(((py - top) / h).clamp(0.0, 1.0), window, cx);
-                    }
+                    let ratio =
+                        ((py - top - MINIMAP_PAD_Y - thumb_h * 0.5) / travel).clamp(0.0, 1.0);
+                    jump_move(ratio, window, cx);
                 }
             });
 

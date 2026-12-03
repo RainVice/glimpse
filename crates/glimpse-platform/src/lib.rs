@@ -60,6 +60,10 @@ pub trait PlatformBridge: Send + Sync {
     /// (hidden from taskbar, rounded corners, topmost without stealing focus).
     fn configure_floating_overlay(&self, _raw_handle: isize, _topmost: bool) {}
 
+    /// Configures a pre-warmed preview window as a hidden floating overlay
+    /// (toolwindow + rounded corners + alpha=0, WITHOUT showing or activating it).
+    fn configure_floating_overlay_hidden(&self, _raw_handle: isize, _topmost: bool) {}
+
     /// Shows/raises the overlay at alpha=0 (visually invisible, yet presentable so GPUI renders
     /// frame 1 of the new document without flashing the previous file's stale GPU backbuffer).
     fn show_overlay_prepare_transparent(&self, _raw_handle: isize, _topmost: bool) {}

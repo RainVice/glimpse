@@ -22,6 +22,7 @@ pub struct SelectableText {
     text: SharedString,
     styled_text: StyledText,
     document_order: u64,
+    bg_highlight_ranges: Vec<Range<usize>>,
     link_ranges: Vec<Range<usize>>,
     on_link_click: Option<LinkClickFn>,
 }
@@ -34,6 +35,11 @@ impl SelectableText {
         document_order: u64,
     ) -> Self {
         let text = text.into();
+        let bg_highlight_ranges: Vec<Range<usize>> = highlights
+            .iter()
+            .filter(|(r, style)| style.background_color.is_some() && r.start < r.end)
+            .map(|(r, _)| r.clone())
+            .collect();
         let styled_text = if highlights.is_empty() {
             StyledText::new(text.clone())
         } else {
@@ -44,6 +50,7 @@ impl SelectableText {
             text,
             styled_text,
             document_order,
+            bg_highlight_ranges,
             link_ranges: Vec::new(),
             on_link_click: None,
         }
@@ -125,15 +132,22 @@ impl Element for SelectableText {
         let projection = self.selection.update_runs(
             &[
                 TextSelectionRun::new(self.text.clone(), layout.clone(), bounds)
-                    .with_document_order(0),
+                    .with_document_order(self.document_order),
             ],
             cx,
         );
 
-        if let Some(Some(range)) = projection.ranges().first()
-            && range.start < range.end
-        {
-            paint_selection_range(&layout, bounds, range.clone(), cx.theme().selection, window);
+        let sel_color = cx.theme().selection;
+        let selected_range = projection
+            .ranges()
+            .first()
+            .and_then(|r| r.as_ref())
+            .filter(|r| r.start < r.end)
+            .cloned();
+
+        // Paint base selection behind text glyphs for crisp contrast on regular text.
+        if let Some(ref range) = selected_range {
+            paint_selection_range(&layout, bounds, range.clone(), sel_color, window);
         }
 
         // Optional hyperlink click detection (only fires on a clean click without dragging).
@@ -168,6 +182,22 @@ impl Element for SelectableText {
 
         self.styled_text
             .paint(id, inspector_id, bounds, &mut (), &mut (), window, cx);
+
+        // Background-styled spans (e.g. Markdown inline `code` pills and search highlights) paint
+        // their own opaque/semi-opaque background quads inside `StyledText::paint`, burying the
+        // selection quad painted behind them. Overlay a translucent selection tint strictly on the
+        // intersecting subranges so inline `code` selection stays unmistakably visible & continuous.
+        if let Some(ref range) = selected_range
+            && !self.bg_highlight_ranges.is_empty()
+        {
+            for bg_r in &self.bg_highlight_ranges {
+                let start = range.start.max(bg_r.start);
+                let end = range.end.min(bg_r.end);
+                if start < end {
+                    paint_selection_range(&layout, bounds, start..end, sel_color, window);
+                }
+            }
+        }
     }
 }
 

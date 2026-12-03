@@ -1,4 +1,5 @@
 use std::{
+    cell::RefCell,
     ffi::OsStr,
     os::windows::{ffi::OsStrExt, process::CommandExt},
     path::{Path, PathBuf},
@@ -86,22 +87,47 @@ static TRAY_HANDLER: OnceLock<Mutex<TrayCallback>> = OnceLock::new();
 
 pub struct WindowsPlatform;
 
-struct ComGuard {
+/// Per-thread cached COM STA + `IUIAutomation` + `IShellWindows` handles.
+/// Eliminates repeated `CoInitializeEx` / `CoCreateInstance` overhead on every Spacebar press.
+struct ThreadComContext {
     should_uninit: bool,
+    uia: Option<IUIAutomation>,
+    shell_windows: Option<IShellWindows>,
 }
 
-impl ComGuard {
-    fn init_sta() -> Self {
-        // SAFETY: Initializes COM STA on the current worker thread; uninitializes only if S_OK/S_FALSE.
+impl ThreadComContext {
+    fn new() -> Self {
+        // SAFETY: Initializes COM STA once on the calling worker thread.
         let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
         Self {
             should_uninit: hr.is_ok(),
+            uia: None,
+            shell_windows: None,
         }
+    }
+
+    fn uia(&mut self) -> Option<IUIAutomation> {
+        if self.uia.is_none() {
+            self.uia = unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }.ok();
+        }
+        self.uia.clone()
+    }
+
+    fn shell_windows(&mut self) -> windows_core::Result<IShellWindows> {
+        if let Some(sw) = &self.shell_windows {
+            return Ok(sw.clone());
+        }
+        let sw: IShellWindows = unsafe { CoCreateInstance(&ShellWindows, None, CLSCTX_ALL) }?;
+        self.shell_windows = Some(sw.clone());
+        Ok(sw)
     }
 }
 
-impl Drop for ComGuard {
+impl Drop for ThreadComContext {
     fn drop(&mut self) {
+        // Always release COM interface proxies BEFORE calling CoUninitialize.
+        self.uia = None;
+        self.shell_windows = None;
         if self.should_uninit {
             // SAFETY: Balanced with `CoInitializeEx` on the same thread.
             unsafe {
@@ -111,38 +137,50 @@ impl Drop for ComGuard {
     }
 }
 
+thread_local! {
+    static THREAD_COM: RefCell<Option<ThreadComContext>> = const { RefCell::new(None) };
+}
+
+fn with_thread_com<R>(f: impl FnOnce(&mut ThreadComContext) -> R) -> R {
+    THREAD_COM.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let ctx = slot.get_or_insert_with(ThreadComContext::new);
+        f(ctx)
+    })
+}
+
 impl PlatformBridge for WindowsPlatform {
     fn platform_name(&self) -> &'static str {
         "windows"
     }
 
     fn is_file_manager_ready(&self) -> bool {
-        let _com = ComGuard::init_sta();
-        foreground_file_manager().is_some()
+        with_thread_com(|com| foreground_file_manager(com).is_some())
     }
 
     fn resolve_selection(&self) -> Result<Option<SelectionSnapshot>> {
-        let _com = ComGuard::init_sta();
+        with_thread_com(|com| {
+            let Some((fg, is_desktop)) = foreground_file_manager(com) else {
+                return Ok(None);
+            };
 
-        let Some((fg, is_desktop)) = foreground_file_manager() else {
-            return Ok(None);
-        };
+            let selected = if is_desktop {
+                query_desktop_selection(com)?
+            } else {
+                query_explorer_selection(com, fg)?
+            };
 
-        let selected = if is_desktop {
-            query_desktop_selection()?
-        } else {
-            query_explorer_selection(fg)?
-        };
+            if selected.is_empty() {
+                return Ok(None);
+            }
 
-        if selected.is_empty() {
-            return Ok(None);
-        }
-
-        let neighbors = discover_adjacent_neighbors(&selected[0]);
-        Ok(Some(SelectionSnapshot {
-            selected,
-            neighbors,
-        }))
+            // Do not block the Spacebar IPC hot path scanning large directories;
+            // the viewer resolves sorted siblings fast and preloads asynchronously.
+            Ok(Some(SelectionSnapshot {
+                selected,
+                neighbors: Vec::new(),
+            }))
+        })
     }
 
     fn open_with_default(&self, path: &Path) -> Result<()> {
@@ -368,6 +406,33 @@ impl PlatformBridge for WindowsPlatform {
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
             );
             let _ = ShowWindowAsync(hwnd, SW_SHOWNOACTIVATE);
+        }
+    }
+
+    fn configure_floating_overlay_hidden(&self, raw_handle: isize, _topmost: bool) {
+        if raw_handle == 0 {
+            return;
+        }
+        let hwnd = HWND(raw_handle as *mut core::ffi::c_void);
+        // SAFETY: Configures toolwindow + rounded corners + alpha=0 WITHOUT showing or activating,
+        // keeping pre-warmed background viewers 100% invisible with zero taskbar icon or flash.
+        unsafe {
+            let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            let next_ex = (ex & !(WS_EX_APPWINDOW.0 as isize))
+                | (WS_EX_TOOLWINDOW.0 as isize)
+                | (WS_EX_LAYERED.0 as isize);
+            if next_ex != ex {
+                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next_ex);
+            }
+            let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 0, LWA_ALPHA);
+
+            let corner = DWMWCP_ROUND;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                (&raw const corner).cast(),
+                std::mem::size_of_val(&corner) as u32,
+            );
         }
     }
 
@@ -698,7 +763,7 @@ fn has_child_class(parent: HWND, class_name: PCWSTR) -> bool {
         .is_ok_and(|h| !h.is_invalid())
 }
 
-fn foreground_file_manager() -> Option<(HWND, bool)> {
+fn foreground_file_manager(com: &mut ThreadComContext) -> Option<(HWND, bool)> {
     // SAFETY: Standard Win32 query of current foreground window.
     let fg = unsafe { GetForegroundWindow() };
     if fg.is_invalid() {
@@ -715,7 +780,7 @@ fn foreground_file_manager() -> Option<(HWND, bool)> {
     }
 
     // Anti-false-trigger guard: reject when typing in rename box, search box, address bar, or IME.
-    if is_text_input_focused(fg) {
+    if is_text_input_focused(com, fg) {
         debug!(class = %class_name, "ignoring trigger while text input / caret is active");
         return None;
     }
@@ -723,7 +788,7 @@ fn foreground_file_manager() -> Option<(HWND, bool)> {
     Some((fg, is_desktop))
 }
 
-fn is_text_input_focused(fg_hwnd: HWND) -> bool {
+fn is_text_input_focused(com: &mut ThreadComContext, fg_hwnd: HWND) -> bool {
     // 1. Fast caret check via GetGUIThreadInfo (blocks F2 rename & search box typing).
     let thread_id = unsafe { GetWindowThreadProcessId(fg_hwnd, None) };
     if thread_id != 0 {
@@ -738,15 +803,20 @@ fn is_text_input_focused(fg_hwnd: HWND) -> bool {
     }
 
     // 2. UI Automation focused control check (blocks Win11 Explorer search/address Edit controls).
-    let uia: windows_core::Result<IUIAutomation> =
-        unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) };
-    if let Ok(uia) = uia
-        && let Ok(elem) = unsafe { uia.GetFocusedElement() }
-        && let Ok(ctrl_type) = unsafe { elem.CurrentControlType() }
-    {
-        return ctrl_type == UIA_EditControlTypeId
-            || ctrl_type == UIA_ComboBoxControlTypeId
-            || ctrl_type == UIA_DocumentControlTypeId;
+    if let Some(uia) = com.uia() {
+        match unsafe { uia.GetFocusedElement() } {
+            Ok(elem) => {
+                if let Ok(ctrl_type) = unsafe { elem.CurrentControlType() } {
+                    return ctrl_type == UIA_EditControlTypeId
+                        || ctrl_type == UIA_ComboBoxControlTypeId
+                        || ctrl_type == UIA_DocumentControlTypeId;
+                }
+            }
+            Err(_) => {
+                // Reset cached UIA handle if Explorer / RPC restarted.
+                com.uia = None;
+            }
+        }
     }
 
     false
@@ -754,7 +824,7 @@ fn is_text_input_focused(fg_hwnd: HWND) -> bool {
 
 /// Resolves selected paths in Windows Explorer with explicit Windows 11 multi-tab
 /// (`ShellTabWindowClass`) disambiguation.
-fn query_explorer_selection(fg_hwnd: HWND) -> Result<Vec<PathBuf>> {
+fn query_explorer_selection(com: &mut ThreadComContext, fg_hwnd: HWND) -> Result<Vec<PathBuf>> {
     // On Win11 tabbed Explorer, the first `ShellTabWindowClass` child is the active visible tab.
     let active_tab_hwnd = unsafe {
         FindWindowExW(
@@ -767,9 +837,16 @@ fn query_explorer_selection(fg_hwnd: HWND) -> Result<Vec<PathBuf>> {
     .ok()
     .filter(|h| !h.is_invalid());
 
-    let shell_windows: IShellWindows =
-        unsafe { CoCreateInstance(&ShellWindows, None, CLSCTX_ALL) }?;
-    let count = unsafe { shell_windows.Count() }?;
+    let shell_windows = com.shell_windows()?;
+    let count = match unsafe { shell_windows.Count() } {
+        Ok(c) => c,
+        Err(_) => {
+            com.shell_windows = None;
+            let fresh = com.shell_windows()?;
+            unsafe { fresh.Count() }?
+        }
+    };
+    let shell_windows = com.shell_windows()?;
 
     for i in 0..count {
         let index = VARIANT::from(i);
@@ -811,13 +888,12 @@ fn query_explorer_selection(fg_hwnd: HWND) -> Result<Vec<PathBuf>> {
     Ok(Vec::new())
 }
 
-fn query_desktop_selection() -> Result<Vec<PathBuf>> {
-    let shell_windows: IShellWindows =
-        unsafe { CoCreateInstance(&ShellWindows, None, CLSCTX_ALL) }?;
+fn query_desktop_selection(com: &mut ThreadComContext) -> Result<Vec<PathBuf>> {
+    let shell_windows = com.shell_windows()?;
     let empty = VARIANT::default();
     let mut desktop_hwnd = 0i32;
 
-    let disp = unsafe {
+    let disp = match unsafe {
         shell_windows.FindWindowSW(
             &empty,
             &empty,
@@ -825,7 +901,22 @@ fn query_desktop_selection() -> Result<Vec<PathBuf>> {
             &mut desktop_hwnd,
             SWFO_NEEDDISPATCH,
         )
-    }?;
+    } {
+        Ok(d) => d,
+        Err(_) => {
+            com.shell_windows = None;
+            let fresh = com.shell_windows()?;
+            unsafe {
+                fresh.FindWindowSW(
+                    &empty,
+                    &empty,
+                    SWC_DESKTOP,
+                    &mut desktop_hwnd,
+                    SWFO_NEEDDISPATCH,
+                )
+            }?
+        }
+    };
     let sp: IServiceProvider = disp.cast()?;
     let browser: IShellBrowser = unsafe { sp.QueryService(&SID_STopLevelBrowser) }?;
     extract_paths_from_browser(&browser)
@@ -852,31 +943,4 @@ fn extract_paths_from_browser(browser: &IShellBrowser) -> Result<Vec<PathBuf>> {
         }
     }
     Ok(paths)
-}
-
-fn discover_adjacent_neighbors(target: &Path) -> Vec<PathBuf> {
-    let Some(parent) = target.parent() else {
-        return Vec::new();
-    };
-    let Ok(rd) = std::fs::read_dir(parent) else {
-        return Vec::new();
-    };
-    let mut entries: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|x| x.path())).collect();
-    entries.sort_by_cached_key(|p| {
-        p.file_name()
-            .map(|n| n.to_string_lossy().to_ascii_lowercase())
-            .unwrap_or_default()
-    });
-
-    let Some(pos) = entries.iter().position(|p| p == target) else {
-        return Vec::new();
-    };
-    let mut out = Vec::with_capacity(2);
-    if pos + 1 < entries.len() {
-        out.push(entries[pos + 1].clone());
-    }
-    if pos > 0 {
-        out.push(entries[pos - 1].clone());
-    }
-    out
 }
