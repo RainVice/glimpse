@@ -14,22 +14,25 @@ pub struct TableSort {
     pub ascending: bool,
 }
 
+pub struct TableViewProps<'a> {
+    pub format: &'a str,
+    pub sheets: &'a [TableSheet],
+    pub active_sheet: usize,
+    pub truncated: bool,
+    pub search: &'a SearchMatcher,
+    pub selected_cell: Option<(usize, usize)>,
+    pub sort: Option<TableSort>,
+    pub scroll_handle: &'a ScrollHandle,
+    pub sheet_tabs: Option<AnyElement>,
+    pub strings: &'a Strings,
+}
+
 /// Interactive spreadsheet & CSV table preview with:
 /// - Smooth 2D scrolling (explicit `ScrollHandle` + computed content width, zero layout conflicts)
 /// - Click-to-sort column headers (`▲` / `▼`)
 /// - Clickable cell & row selection highlight for `Ctrl+C` and right-click Copy Cell / Row / Table
-#[allow(clippy::too_many_arguments)]
 pub fn render_table_view<FSelectCell, FSortCol>(
-    format: &str,
-    sheets: &[TableSheet],
-    active_sheet: usize,
-    truncated: bool,
-    search: &SearchMatcher,
-    selected_cell: Option<(usize, usize)>,
-    sort: Option<TableSort>,
-    scroll_handle: &ScrollHandle,
-    sheet_tabs: Option<AnyElement>,
-    strings: &Strings,
+    props: TableViewProps<'_>,
     on_select_cell: FSelectCell,
     on_sort_col: FSortCol,
     cx: &App,
@@ -38,6 +41,18 @@ where
     FSelectCell: Fn(usize, usize, &mut Window, &mut App) + Clone + 'static,
     FSortCol: Fn(usize, &mut Window, &mut App) + Clone + 'static,
 {
+    let TableViewProps {
+        format,
+        sheets,
+        active_sheet,
+        truncated,
+        search,
+        selected_cell,
+        sort,
+        scroll_handle,
+        sheet_tabs,
+        strings,
+    } = props;
     let border = cx.theme().border.opacity(0.38);
     let muted = cx.theme().muted_foreground;
     let primary = cx.theme().primary;

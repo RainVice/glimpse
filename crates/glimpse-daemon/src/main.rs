@@ -17,7 +17,9 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use glimpse_core::{AppConfig, RequestId, RequestIdGenerator};
+use glimpse_core::{
+    AppConfig, RequestId, RequestIdGenerator, absolutize_path, resolve_sibling_binary,
+};
 use glimpse_ipc::{
     DaemonCommand, IpcError, IpcServer, daemon_endpoint, is_endpoint_alive, read_message,
     send_message, viewer_endpoint,
@@ -75,7 +77,7 @@ impl ViewerSupervisor {
             return Ok(());
         }
 
-        let viewer_bin = resolve_viewer_binary();
+        let viewer_bin = resolve_sibling_binary("glimpse-viewer");
         info!(viewer = %viewer_bin.display(), "spawning glimpse-viewer on demand");
         Command::new(&viewer_bin)
             .arg("--serve")
@@ -100,7 +102,7 @@ impl ViewerSupervisor {
         if last_spawn.is_some_and(|t| t.elapsed() < VIEWER_SPAWN_COOLDOWN) {
             return;
         }
-        let viewer_bin = resolve_viewer_binary();
+        let viewer_bin = resolve_sibling_binary("glimpse-viewer");
         info!(viewer = %viewer_bin.display(), "pre-warming glimpse-viewer for file manager session");
         match Command::new(&viewer_bin)
             .args(["--serve", "--hidden"])
@@ -114,42 +116,6 @@ impl ViewerSupervisor {
             }
         }
     }
-}
-
-fn absolutize(path: PathBuf) -> PathBuf {
-    if path.is_absolute() {
-        return path;
-    }
-    std::env::current_dir()
-        .map(|cwd| cwd.join(&path))
-        .unwrap_or(path)
-}
-
-/// Locates the internal `glimpse-viewer` helper binary:
-/// 1. `<exe_dir>/bin/glimpse-viewer(.exe)` (installed / portable clean root layout)
-/// 2. `<exe_dir>/glimpse-viewer(.exe)` (Cargo target / macOS Contents/MacOS layout)
-/// 3. `PATH` fallback
-fn resolve_viewer_binary() -> PathBuf {
-    let viewer_name = if cfg!(target_os = "windows") {
-        "glimpse-viewer.exe"
-    } else {
-        "glimpse-viewer"
-    };
-
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(dir) = exe.parent()
-    {
-        let in_bin = dir.join("bin").join(viewer_name);
-        if in_bin.is_file() {
-            return in_bin;
-        }
-        let sibling = dir.join(viewer_name);
-        if sibling.is_file() {
-            return sibling;
-        }
-    }
-
-    PathBuf::from(viewer_name)
 }
 
 fn spawn_ipc_server(
@@ -224,7 +190,6 @@ fn spawn_keyboard_worker(
                                 let cmd = DaemonCommand::Toggle {
                                     req_id: req_gen.next_id(),
                                     paths: snapshot.selected,
-                                    neighbors: snapshot.neighbors,
                                 };
                                 if let Err(err) = supervisor.dispatch(&cmd) {
                                     warn!(error = %err, "failed to toggle preview on Space");
@@ -261,7 +226,6 @@ fn spawn_keyboard_worker(
                             let cmd = DaemonCommand::Preview {
                                 req_id: req_gen.next_id(),
                                 paths: snapshot.selected,
-                                neighbors: snapshot.neighbors,
                                 only_if_visible: true,
                             };
                             let _ = supervisor.send_if_running(&cmd);
@@ -323,11 +287,10 @@ fn spawn_foreground_worker(
 }
 
 fn dispatch_direct_files(paths: Vec<PathBuf>) -> Result<()> {
-    let abs_paths: Vec<PathBuf> = paths.into_iter().map(absolutize).collect();
+    let abs_paths: Vec<PathBuf> = paths.into_iter().map(absolutize_path).collect();
     let cmd = DaemonCommand::Preview {
         req_id: RequestId(1),
         paths: abs_paths.clone(),
-        neighbors: Vec::new(),
         only_if_visible: false,
     };
 
@@ -338,7 +301,7 @@ fn dispatch_direct_files(paths: Vec<PathBuf>) -> Result<()> {
         return Ok(());
     }
 
-    let viewer_bin = resolve_viewer_binary();
+    let viewer_bin = resolve_sibling_binary("glimpse-viewer");
     Command::new(&viewer_bin)
         .arg("--serve")
         .args(&abs_paths)
@@ -380,9 +343,7 @@ fn main() -> Result<()> {
         Err(err) => return Err(err.into()),
     };
 
-    let mut plugins = PluginRegistry::new();
-    let plugins_dir = default_plugins_dir();
-    let plugin_count = plugins.scan_dir(&plugins_dir).unwrap_or(0);
+    let plugin_count = PluginRegistry::load_default().list().len();
 
     info!(
         platform = platform.platform_name(),

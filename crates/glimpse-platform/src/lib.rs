@@ -37,8 +37,6 @@ pub enum TrayCommand {
 pub struct SelectionSnapshot {
     /// Selected file or directory paths (supports multi-select preview).
     pub selected: Vec<PathBuf>,
-    /// Adjacent sibling paths in the same folder for background preloading.
-    pub neighbors: Vec<PathBuf>,
 }
 
 /// Platform-specific native integration boundary.

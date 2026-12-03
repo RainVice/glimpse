@@ -67,20 +67,23 @@ fn flatten_folder_tree(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+pub struct FolderViewProps<'a> {
+    pub root_path: &'a Path,
+    pub entries: &'a [DirectoryEntry],
+    pub children_cache: &'a HashMap<PathBuf, Vec<DirectoryEntry>>,
+    pub expanded_dirs: &'a HashSet<PathBuf>,
+    pub selected_file: Option<&'a Path>,
+    pub compact_sidebar: bool,
+    pub file_count: u64,
+    pub dir_count: u64,
+    pub total_bytes: u64,
+    pub truncated: bool,
+    pub search: &'a SearchMatcher,
+    pub strings: &'a Strings,
+}
+
 pub fn render_folder_view<FToggle, FSelect>(
-    root_path: &Path,
-    entries: &[DirectoryEntry],
-    children_cache: &HashMap<PathBuf, Vec<DirectoryEntry>>,
-    expanded_dirs: &HashSet<PathBuf>,
-    selected_file: Option<&Path>,
-    compact_sidebar: bool,
-    file_count: u64,
-    dir_count: u64,
-    total_bytes: u64,
-    truncated: bool,
-    search: &SearchMatcher,
-    strings: &Strings,
+    props: FolderViewProps<'_>,
     mut on_toggle_dir: FToggle,
     mut on_select_file: FSelect,
     cx: &App,
@@ -89,6 +92,20 @@ where
     FToggle: FnMut(PathBuf) -> Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>,
     FSelect: FnMut(PathBuf) -> Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>,
 {
+    let FolderViewProps {
+        root_path,
+        entries,
+        children_cache,
+        expanded_dirs,
+        selected_file,
+        compact_sidebar,
+        file_count,
+        dir_count,
+        total_bytes,
+        truncated,
+        search,
+        strings,
+    } = props;
     let border = cx.theme().border.opacity(0.35);
     let muted = cx.theme().muted_foreground;
     let primary = cx.theme().primary;

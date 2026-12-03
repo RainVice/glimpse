@@ -302,16 +302,6 @@ pub fn send_message<T: Serialize>(endpoint: &str, msg: &T) -> Result<(), IpcErro
     write_frame(&mut stream, msg)
 }
 
-/// Connects to an active Glimpse IPC server, sends a request, and reads one reply frame.
-pub fn request_reply<Req: Serialize, Resp: DeserializeOwned>(
-    endpoint: &str,
-    req: &Req,
-) -> Result<Resp, IpcError> {
-    let mut stream = imp::connect(endpoint)?;
-    write_frame(&mut stream, req)?;
-    read_frame(&mut stream)
-}
-
 pub fn read_message<T: DeserializeOwned>(stream: &mut IpcStream) -> Result<T, IpcError> {
     read_frame(stream)
 }

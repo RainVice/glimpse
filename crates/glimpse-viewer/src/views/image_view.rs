@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{cell::Cell, rc::Rc, sync::Arc};
 
 use glimpse_core::{ImageFormatKind, Strings};
 use gpui_kit::{
@@ -10,6 +10,127 @@ use gpui_kit::{
     },
     *,
 };
+
+/// Discrete zoom steps shared by main image preview and inline image Lightbox.
+pub const IMAGE_ZOOM_STEPS: &[u32] = &[
+    15, 25, 33, 50, 67, 75, 100, 125, 150, 200, 300, 400, 600, 800,
+];
+
+/// Reusable interactive pan/zoom/drag state shared by the main Image viewer and Lightbox overlay.
+#[derive(Clone)]
+pub struct ImageStageState {
+    pub zoom_percent: Option<u32>,
+    pub pan: (f32, f32),
+    pub dragging: bool,
+    pub drag_origin: (f32, f32),
+    pub pan_origin: (f32, f32),
+    pub bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+}
+
+impl Default for ImageStageState {
+    fn default() -> Self {
+        Self {
+            zoom_percent: None,
+            pan: (0.0, 0.0),
+            dragging: false,
+            drag_origin: (0.0, 0.0),
+            pan_origin: (0.0, 0.0),
+            bounds: Rc::new(Cell::new(None)),
+        }
+    }
+}
+
+impl ImageStageState {
+    pub fn reset(&mut self) {
+        self.zoom_percent = None;
+        self.pan = (0.0, 0.0);
+        self.dragging = false;
+    }
+
+    pub fn begin_drag(&mut self, pos: Point<Pixels>) -> bool {
+        if self.zoom_percent.is_none() {
+            return false;
+        }
+        self.dragging = true;
+        self.drag_origin = (pos.x.into(), pos.y.into());
+        self.pan_origin = self.pan;
+        true
+    }
+
+    pub fn update_drag(&mut self, pos: Point<Pixels>, left_pressed: bool) -> bool {
+        if !self.dragging {
+            return false;
+        }
+        if !left_pressed {
+            self.dragging = false;
+            return true;
+        }
+        let mx: f32 = pos.x.into();
+        let my: f32 = pos.y.into();
+        self.pan = (
+            self.pan_origin.0 + (mx - self.drag_origin.0),
+            self.pan_origin.1 + (my - self.drag_origin.1),
+        );
+        true
+    }
+
+    pub fn end_drag(&mut self) -> bool {
+        if self.dragging {
+            self.dragging = false;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Cursor-anchored zoom step used identically by main image view and Lightbox.
+    pub fn zoom_at(
+        &mut self,
+        img_w: u32,
+        img_h: u32,
+        direction: isize,
+        cursor_pos: Option<Point<Pixels>>,
+    ) {
+        let stage_bounds = self.bounds.get();
+        let fit_scale = fit_scale_for_stage(img_w, img_h, stage_bounds);
+        let old_scale = self
+            .zoom_percent
+            .map(|pct| pct as f32 / 100.0)
+            .unwrap_or(fit_scale);
+
+        let cur_pct = (old_scale * 100.0).round() as u32;
+        let next_pct = if direction > 0 {
+            IMAGE_ZOOM_STEPS
+                .iter()
+                .copied()
+                .find(|&step| step > cur_pct.saturating_add(2))
+                .unwrap_or(*IMAGE_ZOOM_STEPS.last().unwrap_or(&800))
+        } else {
+            IMAGE_ZOOM_STEPS
+                .iter()
+                .rev()
+                .copied()
+                .find(|&step| step < cur_pct.saturating_sub(2))
+                .unwrap_or(*IMAGE_ZOOM_STEPS.first().unwrap_or(&15))
+        };
+
+        let new_scale = next_pct as f32 / 100.0;
+        if let (Some(cursor), Some(bounds)) = (cursor_pos, stage_bounds)
+            && old_scale > 0.001
+        {
+            let center_x: f32 = (bounds.origin.x + bounds.size.width * 0.5).into();
+            let center_y: f32 = (bounds.origin.y + bounds.size.height * 0.5).into();
+            let cx_pos: f32 = cursor.x.into();
+            let cy_pos: f32 = cursor.y.into();
+            let rel_x = cx_pos - center_x;
+            let rel_y = cy_pos - center_y;
+            let ratio = 1.0 - (new_scale / old_scale);
+            self.pan.0 += (rel_x - self.pan.0) * ratio;
+            self.pan.1 += (rel_y - self.pan.1) * ratio;
+        }
+        self.zoom_percent = Some(next_pct);
+    }
+}
 
 pub fn to_gpui_image_format(kind: ImageFormatKind) -> ImageFormat {
     match kind {
@@ -39,24 +160,8 @@ pub fn fit_scale_for_stage(img_w: u32, img_h: u32, stage_bounds: Option<Bounds<P
     (avail_w / iw).min(avail_h / ih).min(1.0)
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn render_image_view<FBounds, FWheel, FDragStart, FDragMove, FDragEnd>(
-    cached_image: Option<&Arc<Image>>,
-    width: Option<u32>,
-    height: Option<u32>,
-    zoom_percent: Option<u32>,
-    pan_offset: (f32, f32),
-    dragging: bool,
-    show_checkerboard: bool,
-    source_note: Option<&str>,
-    strings: &Strings,
-    on_stage_bounds: FBounds,
-    on_wheel_zoom: FWheel,
-    on_drag_start: FDragStart,
-    on_drag_move: FDragMove,
-    on_drag_end: FDragEnd,
-    cx: &App,
-) -> AnyElement
+/// Interactive callbacks shared by both main Image view and Lightbox stage.
+pub struct ImageStageCallbacks<FBounds, FWheel, FDragStart, FDragMove, FDragEnd>
 where
     FBounds: Fn(Bounds<Pixels>) + 'static,
     FWheel: Fn(&ScrollEvent, &mut Window, &mut App) + 'static,
@@ -64,25 +169,99 @@ where
     FDragMove: Fn(&MouseMoveEvent, &mut Window, &mut App) + 'static,
     FDragEnd: Fn(&MouseUpEvent, &mut Window, &mut App) + 'static,
 {
-    let Some(image) = cached_image else {
-        return div()
-            .flex()
-            .flex_1()
-            .min_w(px(0.0))
-            .min_h(px(0.0))
-            .h_full()
-            .items_center()
-            .justify_center()
-            .child(Label::new(strings.image_prepare_error))
-            .into_any_element();
-    };
+    pub on_bounds: FBounds,
+    pub on_wheel: FWheel,
+    pub on_drag_start: FDragStart,
+    pub on_drag_move: FDragMove,
+    pub on_drag_end: FDragEnd,
+}
 
-    let (pan_x, pan_y) = pan_offset;
-    let is_zoomed = zoom_percent.is_some();
+pub struct ImageViewProps<'a> {
+    pub cached_image: Option<&'a Arc<Image>>,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub stage: &'a ImageStageState,
+    pub show_checkerboard: bool,
+    pub source_note: Option<&'a str>,
+    pub strings: &'a Strings,
+}
+
+pub struct ImageLightboxProps<'a> {
+    pub image: &'a Arc<Image>,
+    pub caption: &'a str,
+    pub width: u32,
+    pub height: u32,
+    pub stage: &'a ImageStageState,
+    pub strings: &'a Strings,
+}
+
+/// GPU-accelerated transparency checkerboard drawn directly via GPUI `canvas` quads
+/// (zero child Flexbox DOM nodes; paints only the visible stage bounds).
+fn render_checkerboard_canvas() -> impl IntoElement {
+    canvas(
+        |_, _, _| {},
+        |bounds, _, window, _| {
+            let light = Hsla::from(rgb(0xF5F6F8));
+            let dark = Hsla::from(rgb(0xD4D8DF));
+            window.paint_quad(fill(bounds, light));
+            let tile = 14.0f32;
+            let x0: f32 = bounds.origin.x.into();
+            let y0: f32 = bounds.origin.y.into();
+            let w: f32 = bounds.size.width.into();
+            let h: f32 = bounds.size.height.into();
+            if w <= 0.0 || h <= 0.0 {
+                return;
+            }
+            let cols = (w / tile).ceil() as usize;
+            let rows = (h / tile).ceil() as usize;
+            for row in 0..rows {
+                let ry0 = y0 + row as f32 * tile;
+                let ry1 = (ry0 + tile).min(y0 + h);
+                let mut col = usize::from(row.is_multiple_of(2));
+                while col < cols {
+                    let rx0 = x0 + col as f32 * tile;
+                    let rx1 = (rx0 + tile).min(x0 + w);
+                    window.paint_quad(fill(
+                        Bounds::from_corners(point(px(rx0), px(ry0)), point(px(rx1), px(ry1))),
+                        dark,
+                    ));
+                    col += 2;
+                }
+            }
+        },
+    )
+    .absolute()
+    .inset_0()
+}
+
+struct StageRenderConfig<'a> {
+    id: &'static str,
+    image: &'a Arc<Image>,
+    width: Option<u32>,
+    height: Option<u32>,
+    stage: &'a ImageStageState,
+    show_checkerboard: bool,
+    fit_padding: Pixels,
+    min_scaled_dim: f32,
+}
+
+fn render_image_stage<FBounds, FWheel, FDragStart, FDragMove, FDragEnd>(
+    cfg: StageRenderConfig<'_>,
+    callbacks: ImageStageCallbacks<FBounds, FWheel, FDragStart, FDragMove, FDragEnd>,
+) -> Stateful<Div>
+where
+    FBounds: Fn(Bounds<Pixels>) + 'static,
+    FWheel: Fn(&ScrollEvent, &mut Window, &mut App) + 'static,
+    FDragStart: Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+    FDragMove: Fn(&MouseMoveEvent, &mut Window, &mut App) + 'static,
+    FDragEnd: Fn(&MouseUpEvent, &mut Window, &mut App) + 'static,
+{
+    let (pan_x, pan_y) = cfg.stage.pan;
+    let on_bounds = callbacks.on_bounds;
 
     let bounds_probe = canvas(
         move |bounds, _window, _cx| {
-            on_stage_bounds(bounds);
+            on_bounds(bounds);
         },
         |_, _, _, _| {},
     )
@@ -90,7 +269,7 @@ where
     .inset_0();
 
     let mut stage = div()
-        .id("image-interactive-stage")
+        .id(cfg.id)
         .relative()
         .flex()
         .flex_1()
@@ -102,55 +281,35 @@ where
         .justify_center()
         .overflow_hidden()
         .child(bounds_probe)
-        .on_scroll(on_wheel_zoom)
-        .on_mouse_down(MouseButton::Left, on_drag_start)
-        .on_mouse_move(on_drag_move)
-        .on_mouse_up(MouseButton::Left, on_drag_end);
+        .on_scroll(callbacks.on_wheel)
+        .on_mouse_down(MouseButton::Left, callbacks.on_drag_start)
+        .on_mouse_move(callbacks.on_drag_move)
+        .on_mouse_up(MouseButton::Left, callbacks.on_drag_end);
 
-    if is_zoomed {
-        stage = if dragging {
+    if cfg.stage.zoom_percent.is_some() {
+        stage = if cfg.stage.dragging {
             stage.cursor_grabbing()
         } else {
             stage.cursor_grab()
         };
     }
 
-    if show_checkerboard {
-        let mut grid = div()
-            .absolute()
-            .inset_0()
-            .flex()
-            .flex_col()
-            .overflow_hidden()
-            .bg(rgb(0xE8EAEE));
-        let tile = px(14.0);
-        for row in 0..72usize {
-            let mut line = div().flex().flex_row().h(tile).flex_shrink_0();
-            for col in 0..110usize {
-                let dark = (row + col) % 2 == 1;
-                line = line.child(div().w(tile).h(tile).flex_shrink_0().bg(if dark {
-                    rgb(0xD4D8DF)
-                } else {
-                    rgb(0xF5F6F8)
-                }));
-            }
-            grid = grid.child(line);
-        }
-        stage = stage.child(grid);
+    if cfg.show_checkerboard {
+        stage = stage.child(render_checkerboard_canvas());
     }
 
-    let image_el: AnyElement = match (zoom_percent, width, height) {
+    let image_el: AnyElement = match (cfg.stage.zoom_percent, cfg.width, cfg.height) {
         (Some(pct), Some(w), Some(h)) => {
             let scale = pct as f32 / 100.0;
-            let scaled_w = (w as f32 * scale).max(24.0);
-            let scaled_h = (h as f32 * scale).max(24.0);
+            let scaled_w = (w as f32 * scale).max(cfg.min_scaled_dim);
+            let scaled_h = (h as f32 * scale).max(cfg.min_scaled_dim);
             div()
                 .relative()
                 .left(px(pan_x))
                 .top(px(pan_y))
                 .flex_shrink_0()
                 .child(
-                    img(image.clone())
+                    img(cfg.image.clone())
                         .w(px(scaled_w))
                         .h(px(scaled_h))
                         .object_fit(ObjectFit::Contain),
@@ -167,9 +326,9 @@ where
             .h_full()
             .items_center()
             .justify_center()
-            .p_2()
+            .p(cfg.fit_padding)
             .child(
-                img(image.clone())
+                img(cfg.image.clone())
                     .max_w_full()
                     .max_h_full()
                     .size_full()
@@ -178,7 +337,47 @@ where
             .into_any_element(),
     };
 
-    stage = stage.child(image_el);
+    stage.child(image_el)
+}
+
+pub fn render_image_view<FBounds, FWheel, FDragStart, FDragMove, FDragEnd>(
+    props: ImageViewProps<'_>,
+    callbacks: ImageStageCallbacks<FBounds, FWheel, FDragStart, FDragMove, FDragEnd>,
+    cx: &App,
+) -> AnyElement
+where
+    FBounds: Fn(Bounds<Pixels>) + 'static,
+    FWheel: Fn(&ScrollEvent, &mut Window, &mut App) + 'static,
+    FDragStart: Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+    FDragMove: Fn(&MouseMoveEvent, &mut Window, &mut App) + 'static,
+    FDragEnd: Fn(&MouseUpEvent, &mut Window, &mut App) + 'static,
+{
+    let Some(image) = props.cached_image else {
+        return div()
+            .flex()
+            .flex_1()
+            .min_w(px(0.0))
+            .min_h(px(0.0))
+            .h_full()
+            .items_center()
+            .justify_center()
+            .child(Label::new(props.strings.image_prepare_error))
+            .into_any_element();
+    };
+
+    let stage = render_image_stage(
+        StageRenderConfig {
+            id: "image-interactive-stage",
+            image,
+            width: props.width,
+            height: props.height,
+            stage: props.stage,
+            show_checkerboard: props.show_checkerboard,
+            fit_padding: px(8.0),
+            min_scaled_dim: 24.0,
+        },
+        callbacks,
+    );
 
     let mut wrapper = div()
         .flex()
@@ -190,7 +389,7 @@ where
         .overflow_hidden()
         .child(stage);
 
-    if let Some(note) = source_note {
+    if let Some(note) = props.source_note {
         wrapper = wrapper.child(
             div().flex().flex_row().justify_center().py_1().child(
                 div()
@@ -211,22 +410,10 @@ where
 }
 
 /// Full-window translucent Lightbox overlay for inspecting clicked inline images
-/// inside Markdown or HTML previews (supports cursor-anchored wheel zoom, drag pan, copy & Esc close).
-#[allow(clippy::too_many_arguments)]
+/// inside Markdown or HTML previews (reuses [`render_image_stage`] for pan/zoom/drag).
 pub fn render_image_lightbox<FBounds, FWheel, FDragStart, FDragMove, FDragEnd, FCopy, FClose>(
-    image: &Arc<Image>,
-    caption: &str,
-    width: u32,
-    height: u32,
-    zoom_percent: Option<u32>,
-    pan_offset: (f32, f32),
-    dragging: bool,
-    strings: &Strings,
-    on_bounds: FBounds,
-    on_wheel: FWheel,
-    on_drag_start: FDragStart,
-    on_drag_move: FDragMove,
-    on_drag_end: FDragEnd,
+    props: ImageLightboxProps<'_>,
+    stage_callbacks: ImageStageCallbacks<FBounds, FWheel, FDragStart, FDragMove, FDragEnd>,
     on_copy: FCopy,
     on_close: FClose,
     cx: &App,
@@ -240,81 +427,27 @@ where
     FCopy: Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     FClose: Fn(&ClickEvent, &mut Window, &mut App) + Clone + 'static,
 {
-    let (pan_x, pan_y) = pan_offset;
     let close_bg = on_close.clone();
 
-    let bounds_probe = canvas(
-        move |bounds, _window, _cx| {
-            on_bounds(bounds);
+    let stage = render_image_stage(
+        StageRenderConfig {
+            id: "lightbox-image-stage",
+            image: props.image,
+            width: Some(props.width),
+            height: Some(props.height),
+            stage: props.stage,
+            show_checkerboard: false,
+            fit_padding: px(24.0),
+            min_scaled_dim: 32.0,
         },
-        |_, _, _, _| {},
-    )
-    .absolute()
-    .inset_0();
+        stage_callbacks,
+    );
 
-    let img_body: AnyElement = if let Some(pct) = zoom_percent {
-        let scale = pct as f32 / 100.0;
-        let sw = (width as f32 * scale).max(32.0);
-        let sh = (height as f32 * scale).max(32.0);
-        div()
-            .relative()
-            .left(px(pan_x))
-            .top(px(pan_y))
-            .flex_shrink_0()
-            .child(
-                img(image.clone())
-                    .w(px(sw))
-                    .h(px(sh))
-                    .object_fit(ObjectFit::Contain),
-            )
-            .into_any_element()
-    } else {
-        div()
-            .w_full()
-            .h_full()
-            .flex()
-            .items_center()
-            .justify_center()
-            .p_6()
-            .child(
-                img(image.clone())
-                    .max_w_full()
-                    .max_h_full()
-                    .size_full()
-                    .object_fit(ObjectFit::Contain),
-            )
-            .into_any_element()
-    };
-
-    let mut stage = div()
-        .id("lightbox-image-stage")
-        .relative()
-        .flex()
-        .flex_1()
-        .w_full()
-        .min_w(px(0.0))
-        .min_h(px(0.0))
-        .items_center()
-        .justify_center()
-        .overflow_hidden()
-        .child(bounds_probe)
-        .on_scroll(on_wheel)
-        .on_mouse_down(MouseButton::Left, on_drag_start)
-        .on_mouse_move(on_drag_move)
-        .on_mouse_up(MouseButton::Left, on_drag_end)
-        .child(img_body);
-
-    if zoom_percent.is_some() {
-        stage = if dragging {
-            stage.cursor_grabbing()
-        } else {
-            stage.cursor_grab()
-        };
-    }
-
-    let zoom_tag = zoom_percent
+    let zoom_tag = props
+        .stage
+        .zoom_percent
         .map(|z| format!("{z}%"))
-        .unwrap_or_else(|| strings.zoom_fit.to_string());
+        .unwrap_or_else(|| props.strings.zoom_fit.to_string());
 
     div()
         .id("image-lightbox-backdrop")
@@ -354,7 +487,7 @@ where
                                 .text_xs()
                                 .font_weight(FontWeight::MEDIUM)
                                 .truncate()
-                                .child(caption.to_string()),
+                                .child(props.caption.to_string()),
                         )
                         .child(
                             div()
@@ -364,7 +497,7 @@ where
                                 .bg(cx.theme().secondary)
                                 .text_xs()
                                 .text_color(cx.theme().muted_foreground)
-                                .child(format!("{width} × {height} · {zoom_tag}")),
+                                .child(format!("{} × {} · {zoom_tag}", props.width, props.height)),
                         ),
                 )
                 .child(
@@ -378,7 +511,7 @@ where
                                 .ghost()
                                 .xsmall()
                                 .icon(Icon::new(IconName::Copy).w(px(13.0)).h(px(13.0)))
-                                .label(strings.ctx_copy_image)
+                                .label(props.strings.ctx_copy_image)
                                 .on_click(on_copy),
                         )
                         .child(
@@ -386,7 +519,7 @@ where
                                 .ghost()
                                 .xsmall()
                                 .icon(Icon::new(IconName::Close).w(px(14.0)).h(px(14.0)))
-                                .tooltip(strings.tip_close)
+                                .tooltip(props.strings.tip_close)
                                 .on_click(on_close),
                         ),
                 ),
@@ -408,7 +541,7 @@ where
                 .justify_center()
                 .text_xs()
                 .text_color(Hsla::from(rgb(0xE2E8F0)).opacity(0.85))
-                .child(strings.lightbox_hint),
+                .child(props.strings.lightbox_hint),
         )
         .into_any_element()
 }

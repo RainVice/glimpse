@@ -57,7 +57,6 @@ pub fn count_markdown_selection_handles(blocks: &[MarkdownBlock]) -> usize {
 }
 
 /// Renders rich inline spans using [`SelectableText`] (native drag-select + clickable hyperlinks + inline search highlights).
-#[allow(clippy::too_many_arguments)]
 fn render_rich_inline<FOpenUrl>(
     spans: &[InlineSpan],
     search: &SearchMatcher,
@@ -331,9 +330,53 @@ where
         .into_any_element()
 }
 
+pub struct MarkdownViewProps<'a> {
+    pub blocks: &'a [MarkdownBlock],
+    pub raw_source: &'a str,
+    pub source_language_hint: Option<&'a str>,
+    pub source_highlighted_lines: Option<&'a [Vec<StyledSpan>]>,
+    pub prepared_source: Option<&'a super::text_view::PreparedTextView>,
+    pub truncated: bool,
+    pub search: &'a SearchMatcher,
+    pub active_match_index: Option<usize>,
+    pub source_mode: bool,
+    pub word_wrap: bool,
+    pub show_minimap: bool,
+    pub active_heading_block: Option<usize>,
+    pub scroll_handle: &'a ScrollHandle,
+    pub text_scroll_handle: &'a ScrollHandle,
+    pub selection_handles: &'a [TextSelectionHandle],
+    pub minimap_bounds: Option<Bounds<Pixels>>,
+    pub inline_images: &'a HashMap<String, LoadedInlineImage>,
+    pub mermaid_source_blocks: &'a HashSet<usize>,
+    pub strings: &'a Strings,
+}
+
+pub struct MarkdownCallbacks<
+    FOpenUrl,
+    FCopyCode,
+    FOpenImage,
+    FToggleMermaid,
+    FMinimapBounds,
+    FMinimapJump,
+> where
+    FOpenUrl: Fn(String) + Clone + 'static,
+    FCopyCode: Fn(String, &mut Window, &mut App) + Clone + 'static,
+    FOpenImage: Fn(String, String, &mut Window, &mut App) + Clone + 'static,
+    FToggleMermaid: Fn(usize, &mut Window, &mut App) + Clone + 'static,
+    FMinimapBounds: Fn(Bounds<Pixels>) + Clone + 'static,
+    FMinimapJump: Fn(f32, &mut Window, &mut App) + Clone + 'static,
+{
+    pub on_open_url: FOpenUrl,
+    pub on_copy_code: FCopyCode,
+    pub on_open_image: FOpenImage,
+    pub on_toggle_mermaid: FToggleMermaid,
+    pub on_minimap_bounds: FMinimapBounds,
+    pub on_minimap_jump: FMinimapJump,
+}
+
 /// Renders the main Markdown content canvas (or source code view when `source_mode == true`).
 /// The TOC sidebar is rendered separately via [`render_toc_island`] inside the universal Islands dock.
-#[allow(clippy::too_many_arguments)]
 pub fn render_markdown_view<
     FOpenUrl,
     FCopyCode,
@@ -342,30 +385,15 @@ pub fn render_markdown_view<
     FMinimapBounds,
     FMinimapJump,
 >(
-    blocks: &[MarkdownBlock],
-    raw_source: &str,
-    source_language_hint: Option<&str>,
-    source_highlighted_lines: Option<&[Vec<StyledSpan>]>,
-    truncated: bool,
-    search: &SearchMatcher,
-    active_match_index: Option<usize>,
-    source_mode: bool,
-    word_wrap: bool,
-    show_minimap: bool,
-    active_heading_block: Option<usize>,
-    scroll_handle: &ScrollHandle,
-    text_scroll_handle: &ScrollHandle,
-    selection_handles: &[TextSelectionHandle],
-    minimap_bounds: Option<Bounds<Pixels>>,
-    inline_images: &HashMap<String, LoadedInlineImage>,
-    mermaid_source_blocks: &HashSet<usize>,
-    strings: &Strings,
-    on_open_url: FOpenUrl,
-    on_copy_code: FCopyCode,
-    on_open_image: FOpenImage,
-    on_toggle_mermaid: FToggleMermaid,
-    on_minimap_bounds: FMinimapBounds,
-    on_minimap_jump: FMinimapJump,
+    props: MarkdownViewProps<'_>,
+    callbacks: MarkdownCallbacks<
+        FOpenUrl,
+        FCopyCode,
+        FOpenImage,
+        FToggleMermaid,
+        FMinimapBounds,
+        FMinimapJump,
+    >,
     cx: &App,
 ) -> AnyElement
 where
@@ -376,24 +404,59 @@ where
     FMinimapBounds: Fn(Bounds<Pixels>) + Clone + 'static,
     FMinimapJump: Fn(f32, &mut Window, &mut App) + Clone + 'static,
 {
+    let MarkdownViewProps {
+        blocks,
+        raw_source,
+        source_language_hint,
+        source_highlighted_lines,
+        prepared_source,
+        truncated,
+        search,
+        active_match_index,
+        source_mode,
+        word_wrap,
+        show_minimap,
+        active_heading_block,
+        scroll_handle,
+        text_scroll_handle,
+        selection_handles,
+        minimap_bounds,
+        inline_images,
+        mermaid_source_blocks,
+        strings,
+    } = props;
+    let MarkdownCallbacks {
+        on_open_url,
+        on_copy_code,
+        on_open_image,
+        on_toggle_mermaid,
+        on_minimap_bounds,
+        on_minimap_jump,
+    } = callbacks;
+
     if source_mode {
         return render_text_view(
-            raw_source,
-            "UTF-8",
-            source_language_hint,
-            source_highlighted_lines,
-            truncated,
-            raw_source.len() as u64,
-            search,
-            active_match_index,
-            word_wrap,
-            show_minimap,
-            text_scroll_handle,
-            selection_handles,
-            minimap_bounds,
-            strings,
-            on_minimap_bounds,
-            on_minimap_jump,
+            super::text_view::TextViewProps {
+                content: raw_source,
+                encoding: "UTF-8",
+                language_hint: source_language_hint,
+                highlighted_lines: source_highlighted_lines,
+                prepared: prepared_source,
+                truncated,
+                total_bytes: raw_source.len() as u64,
+                search,
+                active_match_line: active_match_index,
+                word_wrap,
+                show_minimap,
+                scroll_handle: text_scroll_handle,
+                selection_handles,
+                minimap_bounds,
+                strings,
+            },
+            super::text_view::MinimapCallbacks {
+                on_bounds: on_minimap_bounds,
+                on_jump: on_minimap_jump,
+            },
             cx,
         );
     }

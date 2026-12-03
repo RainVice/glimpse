@@ -2,18 +2,16 @@
 
 use std::{
     io::{BufReader, BufWriter},
-    path::{Path, PathBuf},
     sync::mpsc::{self, RecvTimeoutError},
     time::Duration,
 };
 
-use anyhow::Result;
-use glimpse_core::{CancelToken, DecoderRegistry, FileProbe, PreviewBody, PreviewDocument};
+use glimpse_core::{CancelToken, FileProbe};
 use glimpse_decoders::core_registry;
 use glimpse_highlight::enrich_document_highlights;
 use glimpse_ipc::{WorkerRequest, WorkerResponse, read_worker_request, write_worker_response};
-use glimpse_plugin::{PluginHost, PluginRegistry, bundled_plugins_dirs, default_plugins_dir};
-use tracing::{debug, info, warn};
+use glimpse_plugin::{PluginHost, PluginRegistry};
+use tracing::info;
 
 const DEFAULT_IDLE_SECS: u64 = 15;
 
@@ -30,86 +28,6 @@ fn parse_idle_secs() -> u64 {
     DEFAULT_IDLE_SECS
 }
 
-fn load_plugin_registry() -> PluginRegistry {
-    let mut reg = PluginRegistry::new();
-    for dir in bundled_plugins_dirs() {
-        match reg.scan_dir(&dir) {
-            Ok(count) if count > 0 => {
-                debug!(count, dir = %dir.display(), "worker loaded bundled plugin manifests");
-            }
-            Ok(_) => {}
-            Err(err) => {
-                warn!(error = %err, dir = %dir.display(), "worker failed to scan bundled plugins");
-            }
-        }
-    }
-
-    let user_dir = default_plugins_dir();
-    match reg.scan_dir(&user_dir) {
-        Ok(count) if count > 0 => {
-            debug!(count, dir = %user_dir.display(), "worker loaded user plugin manifests");
-        }
-        Ok(_) => {}
-        Err(err) => {
-            warn!(error = %err, dir = %user_dir.display(), "worker failed to scan user plugins");
-        }
-    }
-    reg
-}
-
-fn decode_once(
-    path: &Path,
-    registry: &DecoderRegistry,
-    plugins: &PluginRegistry,
-    host: &PluginHost,
-) -> Result<PreviewDocument> {
-    let probe = FileProbe::from_path(path)?;
-    let cancel = CancelToken::new();
-    let core_prio = registry
-        .match_decoder(&probe)
-        .map(|d| d.priority())
-        .unwrap_or(i32::MIN);
-
-    let mut doc = if let Some(plugin_doc) =
-        plugins.try_render_format(host, &probe, core_prio.saturating_add(1), &cancel)
-    {
-        plugin_doc
-    } else {
-        registry.decode(&probe, &cancel)?
-    };
-
-    enrich_document_highlights(&mut doc, &probe, &cancel);
-
-    let extra_props = plugins.collect_inspector_properties(host, &probe, &cancel);
-    if !extra_props.is_empty() {
-        doc.properties.extend(extra_props);
-    }
-
-    Ok(doc)
-}
-
-fn decode_with_redirects(
-    path: &Path,
-    registry: &DecoderRegistry,
-    plugins: &PluginRegistry,
-    host: &PluginHost,
-    max_redirects: u8,
-) -> Result<PreviewDocument> {
-    let mut current_path = path.to_path_buf();
-    for _ in 0..=max_redirects {
-        let doc = decode_once(&current_path, registry, plugins, host)?;
-        if let PreviewBody::Redirect { target_path, .. } = &doc.body {
-            let next = PathBuf::from(target_path);
-            if next.exists() && next != current_path {
-                current_path = next;
-                continue;
-            }
-        }
-        return Ok(doc);
-    }
-    decode_once(&current_path, registry, plugins, host)
-}
-
 fn main() {
     // Always write logs to stderr; stdout carries binary-framed WorkerResponse packets exclusively.
     tracing_subscriber::fmt()
@@ -124,7 +42,7 @@ fn main() {
     let idle_timeout = Duration::from_secs(idle_secs);
 
     let registry = core_registry();
-    let mut plugins = load_plugin_registry();
+    let mut plugins = PluginRegistry::load_default();
     let host = PluginHost::new();
 
     let (tx, rx) = mpsc::channel::<WorkerRequest>();
@@ -150,15 +68,22 @@ fn main() {
                 path,
                 max_redirects,
             }) => {
-                let resp =
-                    match decode_with_redirects(&path, &registry, &plugins, &host, max_redirects) {
-                        Ok(doc) => WorkerResponse::Document {
-                            document: Box::new(doc),
-                        },
-                        Err(err) => WorkerResponse::Error {
-                            message: err.to_string(),
-                        },
-                    };
+                let cancel = CancelToken::new();
+                let resp = match plugins.decode_with_fallback(
+                    &host,
+                    &registry,
+                    &path,
+                    max_redirects,
+                    &cancel,
+                    enrich_document_highlights,
+                ) {
+                    Ok((_, doc)) => WorkerResponse::Document {
+                        document: Box::new(doc),
+                    },
+                    Err(err) => WorkerResponse::Error {
+                        message: err.to_string(),
+                    },
+                };
                 if write_worker_response(&mut writer, resp).is_err() {
                     break;
                 }
@@ -208,7 +133,7 @@ fn main() {
                 }
             }
             Ok(WorkerRequest::ReloadPlugins) => {
-                plugins = load_plugin_registry();
+                plugins = PluginRegistry::load_default();
                 if write_worker_response(&mut writer, WorkerResponse::Ok).is_err() {
                     break;
                 }

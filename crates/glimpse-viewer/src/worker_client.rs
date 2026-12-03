@@ -155,7 +155,7 @@ impl WorkerClient {
 }
 
 fn spawn_worker_process(idle_secs: u64) -> Result<WorkerProcess> {
-    let bin = resolve_worker_binary();
+    let bin = glimpse_core::resolve_sibling_binary("glimpse-worker");
     debug!(worker = %bin.display(), idle_secs, "spawning disposable glimpse-worker");
 
     let mut cmd = Command::new(&bin);
@@ -163,13 +163,7 @@ fn spawn_worker_process(idle_secs: u64) -> Result<WorkerProcess> {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
+    glimpse_core::configure_no_window(&mut cmd);
 
     let mut child = cmd
         .spawn()
@@ -189,31 +183,4 @@ fn spawn_worker_process(idle_secs: u64) -> Result<WorkerProcess> {
         stdin: BufWriter::with_capacity(64 * 1024, stdin),
         stdout: BufReader::with_capacity(256 * 1024, stdout),
     })
-}
-
-/// Locates `glimpse-worker` next to `glimpse-viewer`:
-/// 1. `<exe_dir>/glimpse-worker(.exe)` (Windows `bin/`, macOS `Contents/MacOS/`, Cargo `target/`)
-/// 2. `<exe_dir>/bin/glimpse-worker(.exe)`
-/// 3. `PATH` fallback
-fn resolve_worker_binary() -> PathBuf {
-    let name = if cfg!(target_os = "windows") {
-        "glimpse-worker.exe"
-    } else {
-        "glimpse-worker"
-    };
-
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(dir) = exe.parent()
-    {
-        let sibling = dir.join(name);
-        if sibling.is_file() {
-            return sibling;
-        }
-        let in_bin = dir.join("bin").join(name);
-        if in_bin.is_file() {
-            return in_bin;
-        }
-    }
-
-    PathBuf::from(name)
 }

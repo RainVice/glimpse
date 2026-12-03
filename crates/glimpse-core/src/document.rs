@@ -369,6 +369,80 @@ pub enum PreviewBody {
     },
 }
 
+impl PreviewDocument {
+    /// Hoists heavy binary payloads (`Image`, `Font`, `Pdf` pages, `Audio` cover art) out of
+    /// the document so the metadata can be serialized compactly as JSON while raw bytes travel
+    /// as zero-JSON-overhead binary sidecar blobs across plugin C-ABI and worker IPC pipes.
+    pub fn detach_binary_blobs(&mut self) -> Vec<Vec<u8>> {
+        let mut blobs = Vec::new();
+        match &mut self.body {
+            PreviewBody::Image { encoded_bytes, .. } => {
+                blobs.push(std::mem::take(encoded_bytes));
+            }
+            PreviewBody::Font {
+                font_bytes: Some(bytes),
+                ..
+            } => {
+                blobs.push(std::mem::take(bytes));
+            }
+            PreviewBody::Pdf { pages, .. } => {
+                blobs.reserve(pages.len());
+                for page in pages.iter_mut() {
+                    blobs.push(std::mem::take(&mut page.png_bytes));
+                }
+            }
+            PreviewBody::Audio {
+                cover_art: Some((_, bytes)),
+                ..
+            } => {
+                blobs.push(std::mem::take(bytes));
+            }
+            _ => {}
+        }
+        blobs
+    }
+
+    /// Reattaches raw sidecar binary blobs previously produced by [`Self::detach_binary_blobs`],
+    /// strictly verifying that the blob count matches the document structure.
+    pub fn reattach_binary_blobs(&mut self, blobs: Vec<Vec<u8>>) -> Result<(), String> {
+        let mut iter = blobs.into_iter();
+        let next_blob =
+            |it: &mut std::vec::IntoIter<Vec<u8>>, ctx: &str| -> Result<Vec<u8>, String> {
+                it.next()
+                    .ok_or_else(|| format!("missing binary sidecar blob for {ctx}"))
+            };
+
+        match &mut self.body {
+            PreviewBody::Image { encoded_bytes, .. } => {
+                *encoded_bytes = next_blob(&mut iter, "Image")?;
+            }
+            PreviewBody::Font {
+                font_bytes: Some(bytes),
+                ..
+            } => {
+                *bytes = next_blob(&mut iter, "Font")?;
+            }
+            PreviewBody::Pdf { pages, .. } => {
+                for page in pages.iter_mut() {
+                    page.png_bytes = next_blob(&mut iter, "Pdf page")?;
+                }
+            }
+            PreviewBody::Audio {
+                cover_art: Some((_, bytes)),
+                ..
+            } => {
+                *bytes = next_blob(&mut iter, "Audio cover art")?;
+            }
+            _ => {}
+        }
+
+        if iter.next().is_some() {
+            return Err("unexpected extra binary sidecar blob in document envelope".to_string());
+        }
+        Ok(())
+    }
+}
+
 /// Human-readable byte size formatting helper (IEC units).
 pub fn format_bytes(bytes: u64) -> String {
     const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
@@ -394,5 +468,54 @@ mod tests {
         assert_eq!(format_bytes(512), "512 B");
         assert_eq!(format_bytes(1536), "1.5 KiB");
         assert_eq!(format_bytes(5 * 1024 * 1024), "5.0 MiB");
+    }
+
+    #[test]
+    fn detaches_and_reattaches_binary_blobs_with_strict_validation() {
+        let mut doc = PreviewDocument {
+            title: "demo.pdf".into(),
+            subtitle: None,
+            decoder_id: "dev.glimpse.pdf".into(),
+            body: PreviewBody::Pdf {
+                page_count: 2,
+                pages: vec![
+                    PdfPagePreview {
+                        page_number: 1,
+                        width: 100,
+                        height: 200,
+                        png_bytes: vec![1, 2, 3],
+                    },
+                    PdfPagePreview {
+                        page_number: 2,
+                        width: 100,
+                        height: 200,
+                        png_bytes: vec![4, 5, 6, 7],
+                    },
+                ],
+                outlines: Vec::new(),
+                truncated: false,
+            },
+            properties: Vec::new(),
+            actions: Vec::new(),
+        };
+
+        let blobs = doc.detach_binary_blobs();
+        assert_eq!(blobs, vec![vec![1, 2, 3], vec![4, 5, 6, 7]]);
+        // Missing blob must fail cleanly
+        assert!(doc.reattach_binary_blobs(vec![vec![1]]).is_err());
+        // Extra blob must fail cleanly
+        assert!(
+            doc.reattach_binary_blobs(vec![vec![1], vec![2], vec![3]])
+                .is_err()
+        );
+        // Exact count succeeds
+        doc.reattach_binary_blobs(blobs).unwrap();
+        match doc.body {
+            PreviewBody::Pdf { pages, .. } => {
+                assert_eq!(pages[0].png_bytes, vec![1, 2, 3]);
+                assert_eq!(pages[1].png_bytes, vec![4, 5, 6, 7]);
+            }
+            _ => unreachable!(),
+        }
     }
 }

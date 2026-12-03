@@ -1,0 +1,168 @@
+use std::sync::{
+    OnceLock,
+    atomic::{AtomicBool, Ordering},
+    mpsc::{self, Receiver, SyncSender},
+};
+
+use anyhow::Result;
+use tracing::warn;
+use windows::Win32::{
+    Foundation::{HWND, LPARAM, LRESULT, WPARAM},
+    UI::{
+        Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent},
+        Input::KeyboardAndMouse::{
+            GetAsyncKeyState, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_LWIN, VK_MENU, VK_RETURN,
+            VK_RIGHT, VK_RWIN, VK_SPACE, VK_UP,
+        },
+        WindowsAndMessaging::{
+            CallNextHookEx, DispatchMessageW, EVENT_SYSTEM_FOREGROUND, GetForegroundWindow,
+            GetMessageW, HHOOK, KBDLLHOOKSTRUCT, MSG, SetWindowsHookExW, TranslateMessage,
+            UnhookWindowsHookEx, WH_KEYBOARD_LL, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
+            WM_KEYDOWN,
+        },
+    },
+};
+
+use super::explorer::is_file_manager_hwnd;
+use crate::HookKey;
+
+static HOOK_SENDER: OnceLock<SyncSender<HookKey>> = OnceLock::new();
+static FG_SENDER: OnceLock<SyncSender<bool>> = OnceLock::new();
+static FG_LAST_IN_FILE_MANAGER: AtomicBool = AtomicBool::new(false);
+
+pub(super) fn start_foreground_watcher() -> Result<Option<Receiver<bool>>> {
+    let (tx, rx) = mpsc::sync_channel::<bool>(16);
+    if FG_SENDER.set(tx).is_err() {
+        warn!("foreground watcher sender already initialized");
+    }
+
+    std::thread::Builder::new()
+        .name("glimpse-fg-watch".to_string())
+        .spawn(|| {
+            // SAFETY: Event-driven OS foreground hook (zero polling, out-of-context).
+            let hook = unsafe {
+                SetWinEventHook(
+                    EVENT_SYSTEM_FOREGROUND,
+                    EVENT_SYSTEM_FOREGROUND,
+                    None,
+                    Some(fg_event_proc),
+                    0,
+                    0,
+                    WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+                )
+            };
+            if hook.is_invalid() {
+                warn!("failed to install EVENT_SYSTEM_FOREGROUND hook");
+                return;
+            }
+
+            // Emit initial foreground state once so daemon reacts if launched inside Explorer.
+            let initial = is_file_manager_hwnd(unsafe { GetForegroundWindow() });
+            FG_LAST_IN_FILE_MANAGER.store(initial, Ordering::Relaxed);
+            if initial && let Some(tx) = FG_SENDER.get() {
+                let _ = tx.try_send(true);
+            }
+
+            let mut msg = MSG::default();
+            while unsafe { GetMessageW(&mut msg, None, 0, 0) }.as_bool() {
+                unsafe {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+
+            unsafe {
+                let _ = UnhookWinEvent(hook);
+            }
+        })?;
+
+    Ok(Some(rx))
+}
+
+pub(super) fn start_keyboard_hook() -> Result<Option<Receiver<HookKey>>> {
+    let (tx, rx) = mpsc::sync_channel::<HookKey>(64);
+    if HOOK_SENDER.set(tx).is_err() {
+        warn!("keyboard hook sender already initialized");
+    }
+
+    std::thread::Builder::new()
+        .name("glimpse-ll-hook".to_string())
+        .spawn(|| {
+            // SAFETY: Installs a lightweight WH_KEYBOARD_LL hook on a dedicated Win32 message loop.
+            let hook: HHOOK =
+                match unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_keyboard_proc), None, 0) }
+                {
+                    Ok(h) => h,
+                    Err(err) => {
+                        warn!(error = %err, "failed to install WH_KEYBOARD_LL hook");
+                        return;
+                    }
+                };
+
+            let mut msg = MSG::default();
+            while unsafe { GetMessageW(&mut msg, None, 0, 0) }.as_bool() {
+                unsafe {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+
+            unsafe {
+                let _ = UnhookWindowsHookEx(hook);
+            }
+        })?;
+
+    Ok(Some(rx))
+}
+
+/// Out-of-context WinEvent callback fired by Windows whenever foreground focus changes.
+unsafe extern "system" fn fg_event_proc(
+    _hook: HWINEVENTHOOK,
+    _event: u32,
+    hwnd: HWND,
+    _id_object: i32,
+    _id_child: i32,
+    _id_event_thread: u32,
+    _dwms_event_time: u32,
+) {
+    let in_fm = is_file_manager_hwnd(hwnd);
+    let prev = FG_LAST_IN_FILE_MANAGER.swap(in_fm, Ordering::Relaxed);
+    if in_fm != prev
+        && let Some(tx) = FG_SENDER.get()
+    {
+        let _ = tx.try_send(in_fm);
+    }
+}
+
+/// Ultra-fast low-level keyboard hook callback (< 50µs, ZERO COM/UIA/IO).
+unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code >= 0 && (wparam.0 as u32) == WM_KEYDOWN {
+        // SAFETY: `lparam` points to `KBDLLHOOKSTRUCT` for WH_KEYBOARD_LL.
+        let kb = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
+        let has_modifier = unsafe {
+            GetAsyncKeyState(VK_CONTROL.0 as i32) < 0
+                || GetAsyncKeyState(VK_MENU.0 as i32) < 0
+                || GetAsyncKeyState(VK_LWIN.0 as i32) < 0
+                || GetAsyncKeyState(VK_RWIN.0 as i32) < 0
+        };
+
+        if !has_modifier {
+            let mapped = match kb.vkCode as u16 {
+                v if v == VK_SPACE.0 => Some(HookKey::Space),
+                v if v == VK_ESCAPE.0 => Some(HookKey::Escape),
+                v if v == VK_RETURN.0 => Some(HookKey::Enter),
+                v if v == VK_LEFT.0 => Some(HookKey::Left),
+                v if v == VK_RIGHT.0 => Some(HookKey::Right),
+                v if v == VK_UP.0 => Some(HookKey::Up),
+                v if v == VK_DOWN.0 => Some(HookKey::Down),
+                _ => None,
+            };
+            if let (Some(key), Some(tx)) = (mapped, HOOK_SENDER.get()) {
+                let _ = tx.try_send(key);
+            }
+        }
+    }
+
+    // SAFETY: Always chain to the next hook immediately.
+    unsafe { CallNextHookEx(None, code, wparam, lparam) }
+}

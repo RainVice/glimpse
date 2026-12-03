@@ -39,34 +39,172 @@ fn leading_whitespace_cols(text: &str) -> usize {
     cols
 }
 
+/// Pre-parsed display line cached across scroll frames so 60fps scrolling never re-allocates
+/// `String`s, `HighlightStyle` vectors, or re-runs search regexes.
+pub struct PreparedLine {
+    pub plain: String,
+    pub highlights: Vec<(Range<usize>, HighlightStyle)>,
+    pub matches: Vec<Range<usize>>,
+    pub indent_cols: usize,
+    pub minimap_segs: Vec<(usize, u32)>,
+    pub cols: usize,
+}
+
+/// Cached text/source representation rebuilt only when the active document or search query changes.
+pub struct PreparedTextView {
+    pub lines: Vec<PreparedLine>,
+    pub max_cols: usize,
+    pub match_count: usize,
+}
+
+impl PreparedTextView {
+    pub fn build(
+        content: &str,
+        highlighted_lines: Option<&[Vec<StyledSpan>]>,
+        search: &SearchMatcher,
+    ) -> Self {
+        let mut lines = Vec::new();
+        let mut max_cols = 40usize;
+        let mut match_count = 0usize;
+
+        if let Some(hl_lines) = highlighted_lines {
+            lines.reserve(hl_lines.len().min(MAX_RENDERED_LINES));
+            for spans in hl_lines.iter().take(MAX_RENDERED_LINES) {
+                let mut plain = String::new();
+                let mut highlights = Vec::new();
+                let mut minimap_segs = Vec::new();
+                for span in spans {
+                    let start = plain.len();
+                    plain.push_str(&span.text);
+                    let end = plain.len();
+                    if start < end {
+                        highlights.push((
+                            start..end,
+                            HighlightStyle {
+                                color: Some(Hsla::from(rgb(span.rgb))),
+                                ..Default::default()
+                            },
+                        ));
+                        let trimmed = span.text.trim();
+                        if !trimmed.is_empty() && minimap_segs.len() < 4 {
+                            minimap_segs.push((trimmed.chars().count(), span.rgb));
+                        }
+                    }
+                }
+                let matches = search.find_ranges(&plain);
+                if !matches.is_empty() {
+                    match_count += 1;
+                }
+                let cols = visual_line_cols(&plain);
+                if cols > max_cols {
+                    max_cols = cols;
+                }
+                let indent_cols = leading_whitespace_cols(&plain);
+                lines.push(PreparedLine {
+                    plain,
+                    highlights,
+                    matches,
+                    indent_cols,
+                    minimap_segs,
+                    cols,
+                });
+            }
+        } else {
+            for line in content.lines().take(MAX_RENDERED_LINES) {
+                let matches = search.find_ranges(line);
+                if !matches.is_empty() {
+                    match_count += 1;
+                }
+                let cols = visual_line_cols(line);
+                if cols > max_cols {
+                    max_cols = cols;
+                }
+                let indent_cols = leading_whitespace_cols(line);
+                let trimmed_len = line.trim().chars().count();
+                let minimap_segs = if trimmed_len > 0 {
+                    vec![(trimmed_len, 0x6B7280)]
+                } else {
+                    Vec::new()
+                };
+                lines.push(PreparedLine {
+                    plain: line.to_string(),
+                    highlights: Vec::new(),
+                    matches,
+                    indent_cols,
+                    minimap_segs,
+                    cols,
+                });
+            }
+        }
+
+        Self {
+            lines,
+            max_cols,
+            match_count,
+        }
+    }
+}
+
+pub struct TextViewProps<'a> {
+    pub content: &'a str,
+    pub encoding: &'a str,
+    pub language_hint: Option<&'a str>,
+    pub highlighted_lines: Option<&'a [Vec<StyledSpan>]>,
+    pub prepared: Option<&'a PreparedTextView>,
+    pub truncated: bool,
+    pub total_bytes: u64,
+    pub search: &'a SearchMatcher,
+    pub active_match_line: Option<usize>,
+    pub word_wrap: bool,
+    pub show_minimap: bool,
+    pub scroll_handle: &'a ScrollHandle,
+    pub selection_handles: &'a [TextSelectionHandle],
+    pub minimap_bounds: Option<Bounds<Pixels>>,
+    pub strings: &'a Strings,
+}
+
+pub struct MinimapCallbacks<FMinimapBounds, FMinimapJump>
+where
+    FMinimapBounds: Fn(Bounds<Pixels>) + Clone + 'static,
+    FMinimapJump: Fn(f32, &mut Window, &mut App) + Clone + 'static,
+{
+    pub on_bounds: FMinimapBounds,
+    pub on_jump: FMinimapJump,
+}
+
 /// Renders a bug-free, selectable, syntax-highlighted text/code view with:
 /// - Explicit `ScrollHandle` + native `Scrollbar` (no `.overflow_scrollbar()` layout conflicts)
 /// - Toggleable Word Wrap (vertical-only scroll when wrapped; exact longest-line 2D scroll when unwrapped)
 /// - Optional VS Code-style syntax-colored Code Minimap with click & drag viewport scrubbing and search match markers
-#[allow(clippy::too_many_arguments)]
-pub fn render_text_view<FMinimapJump, FMinimapBounds>(
-    content: &str,
-    encoding: &str,
-    language_hint: Option<&str>,
-    highlighted_lines: Option<&[Vec<StyledSpan>]>,
-    truncated: bool,
-    total_bytes: u64,
-    search: &SearchMatcher,
-    active_match_line: Option<usize>,
-    word_wrap: bool,
-    show_minimap: bool,
-    scroll_handle: &ScrollHandle,
-    selection_handles: &[TextSelectionHandle],
-    minimap_bounds: Option<Bounds<Pixels>>,
-    strings: &Strings,
-    on_minimap_bounds: FMinimapBounds,
-    on_minimap_jump: FMinimapJump,
+pub fn render_text_view<FMinimapBounds, FMinimapJump>(
+    props: TextViewProps<'_>,
+    callbacks: MinimapCallbacks<FMinimapBounds, FMinimapJump>,
     cx: &App,
 ) -> AnyElement
 where
     FMinimapBounds: Fn(Bounds<Pixels>) + Clone + 'static,
     FMinimapJump: Fn(f32, &mut Window, &mut App) + Clone + 'static,
 {
+    let TextViewProps {
+        content,
+        encoding,
+        language_hint,
+        highlighted_lines,
+        prepared: cached_prepared,
+        truncated,
+        total_bytes,
+        search,
+        active_match_line,
+        word_wrap,
+        show_minimap,
+        scroll_handle,
+        selection_handles,
+        minimap_bounds,
+        strings,
+    } = props;
+    let on_minimap_bounds = callbacks.on_bounds;
+    let on_minimap_jump = callbacks.on_jump;
+
     let mono_font = cx.theme().mono_font_family.clone();
     let gutter_fg = cx.theme().muted_foreground.opacity(0.55);
     let gutter_border = cx.theme().border.opacity(0.28);
@@ -78,88 +216,18 @@ where
     let fg_default = cx.theme().foreground;
     let border = cx.theme().border.opacity(0.35);
 
-    struct PreparedLine {
-        plain: String,
-        highlights: Vec<(Range<usize>, HighlightStyle)>,
-        matches: Vec<Range<usize>>,
-        indent_cols: usize,
-        minimap_segs: Vec<(usize, u32)>,
-        cols: usize,
-    }
-
-    let mut prepared: Vec<PreparedLine> = Vec::new();
-    let mut max_cols = 40usize;
-    let mut match_count = 0usize;
-
-    if let Some(hl_lines) = highlighted_lines {
-        for spans in hl_lines.iter().take(MAX_RENDERED_LINES) {
-            let mut plain = String::new();
-            let mut highlights = Vec::new();
-            let mut minimap_segs = Vec::new();
-            for span in spans {
-                let start = plain.len();
-                plain.push_str(&span.text);
-                let end = plain.len();
-                if start < end {
-                    highlights.push((
-                        start..end,
-                        HighlightStyle {
-                            color: Some(Hsla::from(rgb(span.rgb))),
-                            ..Default::default()
-                        },
-                    ));
-                    let trimmed = span.text.trim();
-                    if !trimmed.is_empty() && minimap_segs.len() < 4 {
-                        minimap_segs.push((trimmed.chars().count(), span.rgb));
-                    }
-                }
-            }
-            let matches = search.find_ranges(&plain);
-            if !matches.is_empty() {
-                match_count += 1;
-            }
-            let cols = visual_line_cols(&plain);
-            if cols > max_cols {
-                max_cols = cols;
-            }
-            let indent_cols = leading_whitespace_cols(&plain);
-            prepared.push(PreparedLine {
-                plain,
-                highlights,
-                matches,
-                indent_cols,
-                minimap_segs,
-                cols,
-            });
+    let fallback_prepared;
+    let view = match cached_prepared {
+        Some(cached) => cached,
+        None => {
+            fallback_prepared = PreparedTextView::build(content, highlighted_lines, search);
+            &fallback_prepared
         }
-    } else {
-        for line in content.lines().take(MAX_RENDERED_LINES) {
-            let matches = search.find_ranges(line);
-            if !matches.is_empty() {
-                match_count += 1;
-            }
-            let cols = visual_line_cols(line);
-            if cols > max_cols {
-                max_cols = cols;
-            }
-            let indent_cols = leading_whitespace_cols(line);
-            let trimmed_len = line.trim().chars().count();
-            let minimap_segs = if trimmed_len > 0 {
-                vec![(trimmed_len, 0x6B7280)]
-            } else {
-                Vec::new()
-            };
-            prepared.push(PreparedLine {
-                plain: line.to_string(),
-                highlights: Vec::new(),
-                matches,
-                indent_cols,
-                minimap_segs,
-                cols,
-            });
-        }
-    }
+    };
 
+    let prepared = &view.lines;
+    let max_cols = view.max_cols;
+    let match_count = view.match_count;
     let total_lines = prepared.len();
     let exact_content_width = (max_cols as f32 * 8.2 + 88.0).max(320.0);
 

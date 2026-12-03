@@ -3,7 +3,7 @@ use std::{
     path::PathBuf,
 };
 
-use glimpse_core::{PreviewBody, PreviewDocument};
+use glimpse_core::PreviewDocument;
 use serde::{Deserialize, Serialize};
 
 use crate::{IpcError, read_frame, write_frame};
@@ -59,15 +59,14 @@ pub fn read_worker_request<R: Read>(reader: &mut R) -> Result<WorkerRequest, Ipc
 /// Writes a [`WorkerResponse`] using compact binary sidecar framing:
 /// `[4B magic "GW01"][4B json_len][json][4B blob_count]([4B blob_len][raw blob bytes])*`.
 ///
-/// Heavy binary payloads inside [`PreviewBody`] (images, PDF page PNGs, font binaries, audio
-/// cover art) are detached from JSON and streamed verbatim as raw byte blobs (zero base64 /
-/// JSON array inflation).
+/// Heavy binary payloads inside [`PreviewDocument`] are detached via
+/// [`PreviewDocument::detach_binary_blobs`] and streamed verbatim as raw byte blobs.
 pub fn write_worker_response<W: Write>(
     writer: &mut W,
     mut resp: WorkerResponse,
 ) -> Result<(), IpcError> {
     let blobs = match &mut resp {
-        WorkerResponse::Document { document } => detach_document_blobs(document),
+        WorkerResponse::Document { document } => document.detach_binary_blobs(),
         _ => Vec::new(),
     };
 
@@ -143,7 +142,9 @@ pub fn read_worker_response<R: Read>(reader: &mut R) -> Result<WorkerResponse, I
     }
 
     if let WorkerResponse::Document { document } = &mut resp {
-        reattach_document_blobs(document, blobs)?;
+        document
+            .reattach_binary_blobs(blobs)
+            .map_err(IpcError::Protocol)?;
     } else if !blobs.is_empty() {
         return Err(IpcError::Protocol(format!(
             "unexpected {} trailing blobs for non-document worker response",
@@ -152,74 +153,6 @@ pub fn read_worker_response<R: Read>(reader: &mut R) -> Result<WorkerResponse, I
     }
 
     Ok(resp)
-}
-
-fn detach_document_blobs(doc: &mut PreviewDocument) -> Vec<Vec<u8>> {
-    let mut blobs = Vec::new();
-    match &mut doc.body {
-        PreviewBody::Image { encoded_bytes, .. } => {
-            blobs.push(std::mem::take(encoded_bytes));
-        }
-        PreviewBody::Pdf { pages, .. } => {
-            blobs.reserve(pages.len());
-            for page in pages {
-                blobs.push(std::mem::take(&mut page.png_bytes));
-            }
-        }
-        PreviewBody::Font {
-            font_bytes: Some(bytes),
-            ..
-        } => {
-            blobs.push(std::mem::take(bytes));
-        }
-        PreviewBody::Audio {
-            cover_art: Some((_, bytes)),
-            ..
-        } => {
-            blobs.push(std::mem::take(bytes));
-        }
-        _ => {}
-    }
-    blobs
-}
-
-fn reattach_document_blobs(doc: &mut PreviewDocument, blobs: Vec<Vec<u8>>) -> Result<(), IpcError> {
-    let mut iter = blobs.into_iter();
-    let mut next_blob = |label: &str| -> Result<Vec<u8>, IpcError> {
-        iter.next()
-            .ok_or_else(|| IpcError::Protocol(format!("missing sidecar binary blob for {label}")))
-    };
-
-    match &mut doc.body {
-        PreviewBody::Image { encoded_bytes, .. } => {
-            *encoded_bytes = next_blob("image.encoded_bytes")?;
-        }
-        PreviewBody::Pdf { pages, .. } => {
-            for page in pages {
-                page.png_bytes = next_blob("pdf.page.png_bytes")?;
-            }
-        }
-        PreviewBody::Font {
-            font_bytes: Some(bytes),
-            ..
-        } => {
-            *bytes = next_blob("font.font_bytes")?;
-        }
-        PreviewBody::Audio {
-            cover_art: Some((_, bytes)),
-            ..
-        } => {
-            *bytes = next_blob("audio.cover_art")?;
-        }
-        _ => {}
-    }
-
-    if iter.next().is_some() {
-        return Err(IpcError::Protocol(
-            "extra unconsumed sidecar binary blobs in worker response".to_string(),
-        ));
-    }
-    Ok(())
 }
 
 #[cfg(test)]

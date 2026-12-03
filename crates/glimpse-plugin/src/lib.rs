@@ -9,10 +9,11 @@ use std::{
 
 use anyhow::{Result, bail};
 use glimpse_core::{
-    CancelToken, FileProbe, PluginKind, PluginManifest, PreviewDocument, PropertyItem,
+    CancelToken, DecoderRegistry, FileProbe, PluginKind, PluginManifest, PreviewBody,
+    PreviewDocument, PropertyItem,
 };
-use glimpse_plugin_sdk::{PLUGIN_PROTOCOL_VERSION, PluginRequest, PluginResponse};
-use tracing::warn;
+use glimpse_plugin_sdk::{PluginRequest, PluginResponse};
+use tracing::{debug, warn};
 
 pub use installer::{
     bundled_plugins_dirs, default_plugins_dir, inspect_package, install_package, uninstall_plugin,
@@ -30,11 +31,11 @@ pub struct InstalledPlugin {
 
 impl InstalledPlugin {
     pub fn entry_path(&self) -> PathBuf {
-        self.root_dir.join(self.manifest.resolved_entry())
+        self.root_dir.join(self.manifest.resolved_entry().as_ref())
     }
 }
 
-/// Lazy plugin registry supporting Format, Inspector, and Action plugins across
+/// Lazy plugin registry supporting Format and Inspector plugins across
 /// Native (`.dll`/`.dylib`), WASM, and Subprocess runtimes.
 #[derive(Debug, Default)]
 pub struct PluginRegistry {
@@ -45,6 +46,35 @@ pub struct PluginRegistry {
 impl PluginRegistry {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Scans both official bundled plugin directories and the per-user plugins directory
+    /// (with user-installed plugins cleanly overriding bundled plugins of the same ID).
+    pub fn load_default() -> Self {
+        let mut reg = Self::new();
+        for dir in bundled_plugins_dirs() {
+            match reg.scan_dir(&dir) {
+                Ok(count) if count > 0 => {
+                    debug!(count, dir = %dir.display(), "loaded bundled plugin manifests");
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    warn!(error = %err, dir = %dir.display(), "failed to scan bundled plugins");
+                }
+            }
+        }
+
+        let user_dir = default_plugins_dir();
+        match reg.scan_dir(&user_dir) {
+            Ok(count) if count > 0 => {
+                debug!(count, dir = %user_dir.display(), "loaded user plugin manifests");
+            }
+            Ok(_) => {}
+            Err(err) => {
+                warn!(error = %err, dir = %user_dir.display(), "failed to scan user plugins");
+            }
+        }
+        reg
     }
 
     /// Scans subdirectories under `plugins_dir` for `manifest.toml` files
@@ -199,6 +229,58 @@ impl PluginRegistry {
         matches
     }
 
+    /// Unified document decoding pipeline shared by `glimpse-worker` and `glimpse-cli`:
+    /// resolves `.lnk` redirects (up to `max_redirects`), compares plugin vs core priority,
+    /// invokes `enrich` (e.g. host syntax highlighting), and appends Inspector properties.
+    pub fn decode_with_fallback(
+        &self,
+        host: &PluginHost,
+        core_registry: &DecoderRegistry,
+        path: &Path,
+        max_redirects: u8,
+        cancel: &CancelToken,
+        mut enrich: impl FnMut(&mut PreviewDocument, &FileProbe, &CancelToken),
+    ) -> Result<(FileProbe, PreviewDocument)> {
+        let mut current_path = path.to_path_buf();
+        for step in 0..=max_redirects {
+            let probe = FileProbe::from_path(&current_path)?;
+            let core_prio = core_registry
+                .match_decoder(&probe)
+                .map(|d| d.priority())
+                .unwrap_or(i32::MIN);
+
+            let mut doc = if let Some(plugin_doc) =
+                self.try_render_format(host, &probe, core_prio.saturating_add(1), cancel)
+            {
+                plugin_doc
+            } else {
+                core_registry.decode(&probe, cancel)?
+            };
+
+            if step < max_redirects
+                && let PreviewBody::Redirect { target_path, .. } = &doc.body
+            {
+                let next = PathBuf::from(target_path);
+                if next.exists() && next != current_path {
+                    current_path = next;
+                    continue;
+                }
+            }
+
+            enrich(&mut doc, &probe, cancel);
+            let extra_props = self.collect_inspector_properties(host, &probe, cancel);
+            if !extra_props.is_empty() {
+                doc.properties.extend(extra_props);
+            }
+            return Ok((probe, doc));
+        }
+
+        // Unreachable because the final iteration always returns, kept as a clear fallback.
+        let probe = FileProbe::from_path(&current_path)?;
+        let doc = core_registry.decode(&probe, cancel)?;
+        Ok((probe, doc))
+    }
+
     /// Attempts to decode `probe` using the highest-priority matching Format plugin
     /// whose priority beats `min_priority`.
     pub fn try_render_format(
@@ -209,7 +291,6 @@ impl PluginRegistry {
         cancel: &CancelToken,
     ) -> Option<PreviewDocument> {
         let req = PluginRequest::RenderFormat {
-            protocol_version: PLUGIN_PROTOCOL_VERSION,
             path: probe.path.clone(),
             extension: probe.extension.clone(),
             mime: probe.mime.clone(),
@@ -244,7 +325,6 @@ impl PluginRegistry {
     ) -> Result<PathBuf> {
         let probe = FileProbe::from_path(archive_path)?;
         let req = PluginRequest::ExtractEntry {
-            protocol_version: PLUGIN_PROTOCOL_VERSION,
             archive_path: archive_path.to_path_buf(),
             entry_path: entry_path.to_string(),
         };
@@ -272,7 +352,6 @@ impl PluginRegistry {
         cancel: &CancelToken,
     ) -> Option<PreviewDocument> {
         let req = PluginRequest::RunAction {
-            protocol_version: PLUGIN_PROTOCOL_VERSION,
             action_id: action_id.to_string(),
             path: probe.path.clone(),
         };
@@ -292,7 +371,6 @@ impl PluginRegistry {
         cancel: &CancelToken,
     ) -> Vec<PropertyItem> {
         let req = PluginRequest::InspectProperties {
-            protocol_version: PLUGIN_PROTOCOL_VERSION,
             path: probe.path.clone(),
         };
         let mut extra = Vec::new();

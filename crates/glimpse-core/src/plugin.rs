@@ -1,7 +1,9 @@
+use std::borrow::Cow;
+
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-/// The three extension points supported by Glimpse plugins.
+/// The extension points supported by Glimpse plugins.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PluginKind {
@@ -9,8 +11,6 @@ pub enum PluginKind {
     Format,
     /// Extracts deep metadata for the Spotter (`I`) inspector panel.
     Inspector,
-    /// Contributes quick actions to the preview control bar.
-    Action,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -25,6 +25,8 @@ pub enum PluginRuntime {
     Subprocess,
 }
 
+/// Declarative permissions displayed to the user when inspecting a `.glimpseplugin`
+/// package prior to installation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PluginPermission {
@@ -58,9 +60,6 @@ pub struct PluginManifest {
     /// Optional macOS-specific entry file (e.g. `libglimpse_plugin_image.dylib`).
     #[serde(default)]
     pub entry_macos: Option<String>,
-    /// Optional Linux-specific entry file (used only for local developer tests).
-    #[serde(default)]
-    pub entry_linux: Option<String>,
     #[serde(default)]
     pub extensions: Vec<String>,
     #[serde(default)]
@@ -71,8 +70,8 @@ pub struct PluginManifest {
     /// When true, this plugin handles extensionless / fallback text files.
     #[serde(default)]
     pub match_extensionless: bool,
-    /// When true, this native plugin exports `glimpse_plugin_extract` for
-    /// on-demand archive entry extraction.
+    /// When true, this plugin handles `PluginRequest::ExtractEntry` through
+    /// `glimpse_plugin_handle` for on-demand archive entry extraction.
     #[serde(default)]
     pub supports_archive_extract: bool,
     #[serde(default)]
@@ -102,27 +101,47 @@ impl PluginManifest {
         Ok(manifest)
     }
 
+    /// Returns all non-empty entry filenames declared in this manifest.
+    pub fn declared_entries(&self) -> Vec<&str> {
+        [
+            Some(self.entry.as_str()),
+            self.entry_windows.as_deref(),
+            self.entry_macos.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .filter(|e| !e.trim().is_empty())
+        .collect()
+    }
+
     /// Resolves the platform-specific entry filename for the current host OS.
-    pub fn resolved_entry(&self) -> &str {
+    pub fn resolved_entry(&self) -> Cow<'_, str> {
         #[cfg(target_os = "windows")]
         if let Some(win) = self.entry_windows.as_deref()
             && !win.trim().is_empty()
         {
-            return win;
+            return Cow::Borrowed(win);
         }
         #[cfg(target_os = "macos")]
         if let Some(mac) = self.entry_macos.as_deref()
             && !mac.trim().is_empty()
         {
-            return mac;
+            return Cow::Borrowed(mac);
         }
         #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
-        if let Some(lin) = self.entry_linux.as_deref()
-            && !lin.trim().is_empty()
         {
-            return lin;
+            if let Some(mac) = self.entry_macos.as_deref()
+                && let Some(stem) = mac.strip_suffix(".dylib")
+            {
+                return Cow::Owned(format!("{stem}.so"));
+            }
+            if let Some(win) = self.entry_windows.as_deref()
+                && let Some(stem) = win.strip_suffix(".dll")
+            {
+                return Cow::Owned(format!("lib{stem}.so"));
+            }
         }
-        &self.entry
+        Cow::Borrowed(&self.entry)
     }
 
     pub fn normalize_and_validate(&mut self) -> Result<(), ManifestError> {
@@ -133,35 +152,14 @@ impl PluginManifest {
             return Err(ManifestError::Validation("`name` must not be empty".into()));
         }
 
-        let has_any_entry = !self.entry.trim().is_empty()
-            || self
-                .entry_windows
-                .as_deref()
-                .is_some_and(|s| !s.trim().is_empty())
-            || self
-                .entry_macos
-                .as_deref()
-                .is_some_and(|s| !s.trim().is_empty())
-            || self
-                .entry_linux
-                .as_deref()
-                .is_some_and(|s| !s.trim().is_empty());
-
-        if !has_any_entry {
+        let entries = self.declared_entries();
+        if entries.is_empty() {
             return Err(ManifestError::Validation(
                 "at least one of `entry`, `entry_windows`, or `entry_macos` must be set".into(),
             ));
         }
 
-        for candidate in [
-            Some(self.entry.as_str()),
-            self.entry_windows.as_deref(),
-            self.entry_macos.as_deref(),
-            self.entry_linux.as_deref(),
-        ]
-        .into_iter()
-        .flatten()
-        {
+        for candidate in entries {
             if candidate.contains("..") {
                 return Err(ManifestError::Validation(
                     "plugin entry must not contain parent path traversal (`..`)".into(),

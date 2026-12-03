@@ -7,22 +7,36 @@ use gpui_kit::{
     *,
 };
 
-#[allow(clippy::too_many_arguments)]
-pub fn render_audio_view(
-    format: &str,
-    title: Option<&str>,
-    artist: Option<&str>,
-    album: Option<&str>,
-    duration_secs: Option<f64>,
-    sample_rate: Option<u32>,
-    channels: Option<u16>,
-    bitrate_kbps: Option<u32>,
-    cached_cover: Option<&Arc<Image>>,
-    waveform: &[u8],
-    fallback_name: &str,
-    strings: &Strings,
-    cx: &App,
-) -> AnyElement {
+pub struct AudioViewProps<'a> {
+    pub format: &'a str,
+    pub title: Option<&'a str>,
+    pub artist: Option<&'a str>,
+    pub album: Option<&'a str>,
+    pub duration_secs: Option<f64>,
+    pub sample_rate: Option<u32>,
+    pub channels: Option<u16>,
+    pub bitrate_kbps: Option<u32>,
+    pub cached_cover: Option<&'a Arc<Image>>,
+    pub waveform: &'a [u8],
+    pub fallback_name: &'a str,
+    pub strings: &'a Strings,
+}
+
+pub fn render_audio_view(props: AudioViewProps<'_>, cx: &App) -> AnyElement {
+    let AudioViewProps {
+        format,
+        title,
+        artist,
+        album,
+        duration_secs,
+        sample_rate,
+        channels,
+        bitrate_kbps,
+        cached_cover,
+        waveform,
+        fallback_name,
+        strings,
+    } = props;
     let border = cx.theme().border.opacity(0.45);
     let muted = cx.theme().muted_foreground;
     let card_bg = cx.theme().secondary.opacity(0.6);

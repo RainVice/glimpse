@@ -11,8 +11,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use thiserror::Error;
 
 pub use transport::{
-    IpcServer, IpcStream, is_endpoint_alive, read_message, request_reply, send_message,
-    write_message,
+    IpcServer, IpcStream, is_endpoint_alive, read_message, send_message, write_message,
 };
 pub use worker::{
     WorkerRequest, WorkerResponse, read_worker_request, read_worker_response, write_worker_request,
@@ -38,13 +37,10 @@ pub enum IpcError {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum DaemonCommand {
-    /// Preview one or more selected paths, plus optional adjacent sibling paths
-    /// for low-priority background preloading.
+    /// Preview one or more selected paths.
     Preview {
         req_id: RequestId,
         paths: Vec<PathBuf>,
-        #[serde(default)]
-        neighbors: Vec<PathBuf>,
         /// When true (e.g. Explorer arrow-key navigation), only switch content if
         /// the preview overlay is already visible; never reopen a hidden warm viewer.
         #[serde(default)]
@@ -54,8 +50,6 @@ pub enum DaemonCommand {
     Toggle {
         req_id: RequestId,
         paths: Vec<PathBuf>,
-        #[serde(default)]
-        neighbors: Vec<PathBuf>,
     },
     Close,
     ToggleFullscreen,
@@ -71,21 +65,6 @@ pub enum DaemonCommand {
         in_file_manager: bool,
     },
     Quit,
-}
-
-/// Lifecycle events sent back from `glimpse-viewer` to `glimpse-daemon`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum ViewerEvent {
-    Ready {
-        pid: u32,
-    },
-    StateChanged {
-        visible: bool,
-        pinned: bool,
-        current_path: Option<PathBuf>,
-    },
-    Exiting,
 }
 
 pub fn write_frame<W: Write, T: Serialize>(writer: &mut W, msg: &T) -> Result<(), IpcError> {
@@ -162,7 +141,6 @@ mod tests {
         let cmd = DaemonCommand::Preview {
             req_id: RequestId(42),
             paths: vec![PathBuf::from("/tmp/example.png")],
-            neighbors: vec![PathBuf::from("/tmp/next.png")],
             only_if_visible: false,
         };
 
@@ -178,7 +156,7 @@ mod tests {
     fn rejects_oversized_frame_headers() {
         let fake_len = ((MAX_FRAME_BYTES + 1) as u32).to_le_bytes();
         let mut cursor = Cursor::new(fake_len);
-        let err = read_frame::<_, ViewerEvent>(&mut cursor).unwrap_err();
+        let err = read_frame::<_, DaemonCommand>(&mut cursor).unwrap_err();
         assert!(matches!(err, IpcError::FrameTooLarge(_)));
     }
 
@@ -193,7 +171,6 @@ mod tests {
             let cmd = DaemonCommand::Preview {
                 req_id: RequestId(7),
                 paths: vec![PathBuf::from("demo.md")],
-                neighbors: vec![],
                 only_if_visible: true,
             };
             send_message(&ep_clone, &cmd).unwrap();
@@ -208,7 +185,6 @@ mod tests {
             DaemonCommand::Preview {
                 req_id: RequestId(7),
                 paths: vec![PathBuf::from("demo.md")],
-                neighbors: vec![],
                 only_if_visible: true,
             }
         );

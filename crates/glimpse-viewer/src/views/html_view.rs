@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use glimpse_core::{MarkdownBlock, Strings, StyledSpan};
 use gpui_kit::{
@@ -13,7 +13,10 @@ use gpui_kit::{
 
 use super::{
     SearchMatcher,
-    markdown_view::{LoadedInlineImage, render_markdown_view},
+    markdown_view::{
+        LoadedInlineImage, MarkdownCallbacks, MarkdownViewProps, render_markdown_view,
+    },
+    text_view::PreparedTextView,
 };
 
 /// Three-way view mode for HTML files (Fast pure-Rust preview / Native WebView / Highlighted Source).
@@ -24,8 +27,53 @@ pub enum HtmlViewMode {
     Source,
 }
 
+pub struct HtmlViewProps<'a> {
+    pub blocks: &'a [MarkdownBlock],
+    pub raw_html: &'a str,
+    pub source_highlighted_lines: Option<&'a [Vec<StyledSpan>]>,
+    pub prepared_source: Option<&'a PreparedTextView>,
+    pub link_url: Option<&'a str>,
+    pub truncated: bool,
+    pub search: &'a SearchMatcher,
+    pub active_match_index: Option<usize>,
+    pub mode: HtmlViewMode,
+    pub word_wrap: bool,
+    pub show_minimap: bool,
+    pub webview_supported: bool,
+    pub webview_error: Option<&'a str>,
+    pub active_heading_block: Option<usize>,
+    pub scroll_handle: &'a ScrollHandle,
+    pub text_scroll_handle: &'a ScrollHandle,
+    pub selection_handles: &'a [TextSelectionHandle],
+    pub minimap_bounds: Option<Bounds<Pixels>>,
+    pub inline_images: &'a HashMap<String, LoadedInlineImage>,
+    pub strings: &'a Strings,
+}
+
+pub struct HtmlCallbacks<
+    FOpenUrl,
+    FCopyCode,
+    FOpenImage,
+    FMinimapBounds,
+    FMinimapJump,
+    FWebViewBounds,
+> where
+    FOpenUrl: Fn(String) + Clone + 'static,
+    FCopyCode: Fn(String, &mut Window, &mut App) + Clone + 'static,
+    FOpenImage: Fn(String, String, &mut Window, &mut App) + Clone + 'static,
+    FMinimapBounds: Fn(Bounds<Pixels>) + Clone + 'static,
+    FMinimapJump: Fn(f32, &mut Window, &mut App) + Clone + 'static,
+    FWebViewBounds: Fn(Bounds<Pixels>) + 'static,
+{
+    pub on_open_url: FOpenUrl,
+    pub on_copy_code: FCopyCode,
+    pub on_open_image: FOpenImage,
+    pub on_minimap_bounds: FMinimapBounds,
+    pub on_minimap_jump: FMinimapJump,
+    pub on_webview_bounds: FWebViewBounds,
+}
+
 /// Renders HTML / MHTML / `.url` internet shortcut previews in Fast, Native WebView, or Source mode.
-#[allow(clippy::too_many_arguments)]
 pub fn render_html_view<
     FOpenUrl,
     FCopyCode,
@@ -34,31 +82,15 @@ pub fn render_html_view<
     FMinimapJump,
     FWebViewBounds,
 >(
-    blocks: &[MarkdownBlock],
-    raw_html: &str,
-    source_highlighted_lines: Option<&[Vec<StyledSpan>]>,
-    link_url: Option<&str>,
-    truncated: bool,
-    search: &SearchMatcher,
-    active_match_index: Option<usize>,
-    mode: HtmlViewMode,
-    word_wrap: bool,
-    show_minimap: bool,
-    webview_supported: bool,
-    webview_error: Option<&str>,
-    active_heading_block: Option<usize>,
-    scroll_handle: &ScrollHandle,
-    text_scroll_handle: &ScrollHandle,
-    selection_handles: &[TextSelectionHandle],
-    minimap_bounds: Option<Bounds<Pixels>>,
-    inline_images: &HashMap<String, LoadedInlineImage>,
-    strings: &Strings,
-    on_open_url: FOpenUrl,
-    on_copy_code: FCopyCode,
-    on_open_image: FOpenImage,
-    on_minimap_bounds: FMinimapBounds,
-    on_minimap_jump: FMinimapJump,
-    on_webview_bounds: FWebViewBounds,
+    props: HtmlViewProps<'_>,
+    callbacks: HtmlCallbacks<
+        FOpenUrl,
+        FCopyCode,
+        FOpenImage,
+        FMinimapBounds,
+        FMinimapJump,
+        FWebViewBounds,
+    >,
     cx: &App,
 ) -> AnyElement
 where
@@ -69,6 +101,37 @@ where
     FMinimapJump: Fn(f32, &mut Window, &mut App) + Clone + 'static,
     FWebViewBounds: Fn(Bounds<Pixels>) + 'static,
 {
+    let HtmlViewProps {
+        blocks,
+        raw_html,
+        source_highlighted_lines,
+        prepared_source,
+        link_url,
+        truncated,
+        search,
+        active_match_index,
+        mode,
+        word_wrap,
+        show_minimap,
+        webview_supported,
+        webview_error,
+        active_heading_block,
+        scroll_handle,
+        text_scroll_handle,
+        selection_handles,
+        minimap_bounds,
+        inline_images,
+        strings,
+    } = props;
+    let HtmlCallbacks {
+        on_open_url,
+        on_copy_code,
+        on_open_image,
+        on_minimap_bounds,
+        on_minimap_jump,
+        on_webview_bounds,
+    } = callbacks;
+
     let border = cx.theme().border.opacity(0.45);
     let muted = cx.theme().muted_foreground;
     let primary = cx.theme().primary;
@@ -118,8 +181,6 @@ where
                         )
                         .child(
                             div()
-                                .flex_1()
-                                .min_w(px(0.0))
                                 .text_xs()
                                 .text_color(primary)
                                 .truncate()
@@ -127,8 +188,8 @@ where
                         ),
                 )
                 .child(
-                    Button::new("open-url-browser")
-                        .primary()
+                    Button::new("html-open-url-btn")
+                        .ghost()
                         .xsmall()
                         .icon(Icon::new(IconName::ExternalLink).w(px(13.0)).h(px(13.0)))
                         .label(strings.open_in_browser)
@@ -176,32 +237,37 @@ where
             .into_any_element();
     }
 
-    let empty_mermaid_source = std::collections::HashSet::new();
+    let empty_mermaid_source = HashSet::new();
     let body = render_markdown_view(
-        blocks,
-        raw_html,
-        Some("HTML"),
-        source_highlighted_lines,
-        truncated,
-        search,
-        active_match_index,
-        mode == HtmlViewMode::Source,
-        word_wrap,
-        show_minimap,
-        active_heading_block,
-        scroll_handle,
-        text_scroll_handle,
-        selection_handles,
-        minimap_bounds,
-        inline_images,
-        &empty_mermaid_source,
-        strings,
-        on_open_url,
-        on_copy_code,
-        on_open_image,
-        |_, _, _| {},
-        on_minimap_bounds,
-        on_minimap_jump,
+        MarkdownViewProps {
+            blocks,
+            raw_source: raw_html,
+            source_language_hint: Some("HTML"),
+            source_highlighted_lines,
+            prepared_source,
+            truncated,
+            search,
+            active_match_index,
+            source_mode: mode == HtmlViewMode::Source,
+            word_wrap,
+            show_minimap,
+            active_heading_block,
+            scroll_handle,
+            text_scroll_handle,
+            selection_handles,
+            minimap_bounds,
+            inline_images,
+            mermaid_source_blocks: &empty_mermaid_source,
+            strings,
+        },
+        MarkdownCallbacks {
+            on_open_url,
+            on_copy_code,
+            on_open_image,
+            on_toggle_mermaid: |_, _, _| {},
+            on_minimap_bounds,
+            on_minimap_jump,
+        },
         cx,
     );
 

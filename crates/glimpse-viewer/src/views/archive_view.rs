@@ -209,23 +209,61 @@ pub fn default_expanded_archive_dirs(entries: &[ArchiveEntry]) -> HashSet<String
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Pre-built archive directory tree with aggregated folder totals, constructed once on document
+/// load so hover/resize frames never rebuild the entire `BTreeMap` hierarchy.
+pub struct CachedArchiveTree {
+    root: ArchiveTreeNode,
+    has_dirs: bool,
+}
+
+impl CachedArchiveTree {
+    pub fn from_entries(entries: &[ArchiveEntry]) -> Self {
+        let mut root = ArchiveTreeNode {
+            is_dir: true,
+            ..Default::default()
+        };
+        for entry in entries {
+            root.insert(entry);
+        }
+        root.compute_totals();
+        let has_dirs = entries
+            .iter()
+            .any(|e| e.is_dir || e.path.contains('/') || e.path.contains('\\'));
+        Self { root, has_dirs }
+    }
+}
+
+pub struct ArchiveViewProps<'a> {
+    pub archive_title: &'a str,
+    pub format: &'a str,
+    pub entries: &'a [ArchiveEntry],
+    pub cached_tree: Option<&'a CachedArchiveTree>,
+    pub total_entries: usize,
+    pub total_uncompressed: u64,
+    pub truncated: bool,
+    pub search: &'a SearchMatcher,
+    pub expanded_dirs: &'a HashSet<String>,
+    pub selected_entry: Option<&'a str>,
+    pub compact_sidebar: bool,
+    pub strings: &'a Strings,
+}
+
+pub struct ArchiveCallbacks<FToggle, FOpen, FExpandAll, FCollapseAll>
+where
+    FToggle: FnMut(String) -> Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>,
+    FOpen: FnMut(String, usize) -> Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>,
+    FExpandAll: Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    FCollapseAll: Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+{
+    pub on_toggle_dir: FToggle,
+    pub on_open_entry: FOpen,
+    pub on_expand_all: FExpandAll,
+    pub on_collapse_all: FCollapseAll,
+}
+
 pub fn render_archive_view<FToggle, FOpen, FExpandAll, FCollapseAll>(
-    archive_title: &str,
-    format: &str,
-    entries: &[ArchiveEntry],
-    total_entries: usize,
-    total_uncompressed: u64,
-    truncated: bool,
-    search: &SearchMatcher,
-    expanded_dirs: &HashSet<String>,
-    selected_entry: Option<&str>,
-    compact_sidebar: bool,
-    strings: &Strings,
-    mut on_toggle_dir: FToggle,
-    mut on_open_entry: FOpen,
-    on_expand_all: FExpandAll,
-    on_collapse_all: FCollapseAll,
+    props: ArchiveViewProps<'_>,
+    callbacks: ArchiveCallbacks<FToggle, FOpen, FExpandAll, FCollapseAll>,
     cx: &App,
 ) -> AnyElement
 where
@@ -234,6 +272,27 @@ where
     FExpandAll: Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     FCollapseAll: Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 {
+    let ArchiveViewProps {
+        archive_title,
+        format,
+        entries,
+        cached_tree,
+        total_entries,
+        total_uncompressed,
+        truncated,
+        search,
+        expanded_dirs,
+        selected_entry,
+        compact_sidebar,
+        strings,
+    } = props;
+    let ArchiveCallbacks {
+        mut on_toggle_dir,
+        mut on_open_entry,
+        on_expand_all,
+        on_collapse_all,
+    } = callbacks;
+
     let border = cx.theme().border.opacity(0.35);
     let muted = cx.theme().muted_foreground;
     let primary = cx.theme().primary;
@@ -243,21 +302,19 @@ where
     let match_bg = primary.opacity(0.11);
     let head_bg = cx.theme().table_head.opacity(0.65);
 
-    let mut root = ArchiveTreeNode {
-        is_dir: true,
-        ..Default::default()
+    let fallback_tree;
+    let tree = match cached_tree {
+        Some(cached) => cached,
+        None => {
+            fallback_tree = CachedArchiveTree::from_entries(entries);
+            &fallback_tree
+        }
     };
-    for entry in entries {
-        root.insert(entry);
-    }
-    root.compute_totals();
 
     let mut visible_rows = Vec::new();
-    flatten_tree(&root, 0, expanded_dirs, search, &mut visible_rows);
+    flatten_tree(&tree.root, 0, expanded_dirs, search, &mut visible_rows);
 
-    let has_dirs = entries
-        .iter()
-        .any(|e| e.is_dir || e.path.contains('/') || e.path.contains('\\'));
+    let has_dirs = tree.has_dirs;
 
     let mut header = div()
         .flex()

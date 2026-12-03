@@ -126,23 +126,36 @@ fn map_thumb_y_to_page_fraction(thumb_heights: &[f32], content_y: f32) -> f32 {
     thumb_heights.len() as f32
 }
 
+pub struct PdfNavProps<'a> {
+    pub pages: &'a [PdfPagePreview],
+    pub cached_pages: &'a [Arc<Image>],
+    pub outlines: &'a [PdfOutlineItem],
+    pub active_page: usize,
+    pub visible_page_range: (f32, f32),
+    pub nav_tab: PdfNavTab,
+    pub nav_scroll_handle: &'a ScrollHandle,
+    pub nav_bounds: Option<Bounds<Pixels>>,
+    pub strings: &'a Strings,
+}
+
+pub struct PdfNavCallbacks<FSelectTab, FSelectPage, FNavBounds, FScrubPage>
+where
+    FSelectTab: Fn(PdfNavTab, &mut Window, &mut App) + Clone + 'static,
+    FSelectPage: Fn(usize, &mut Window, &mut App) + Clone + 'static,
+    FNavBounds: Fn(Bounds<Pixels>) + Clone + 'static,
+    FScrubPage: Fn(f32, &mut Window, &mut App) + Clone + 'static,
+{
+    pub on_select_tab: FSelectTab,
+    pub on_select_page: FSelectPage,
+    pub on_nav_bounds: FNavBounds,
+    pub on_scrub_page_fraction: FScrubPage,
+}
+
 /// Renders the draggable left PDF navigation island (Thumbnails | Outlines switcher)
 /// with a VS Code-style proportional viewport indicator frame and continuous drag scrubbing.
-#[allow(clippy::too_many_arguments)]
 pub fn render_pdf_nav_island<FSelectTab, FSelectPage, FNavBounds, FScrubPage>(
-    pages: &[PdfPagePreview],
-    cached_pages: &[Arc<Image>],
-    outlines: &[PdfOutlineItem],
-    active_page: usize,
-    visible_page_range: (f32, f32),
-    nav_tab: PdfNavTab,
-    nav_scroll_handle: &ScrollHandle,
-    nav_bounds: Option<Bounds<Pixels>>,
-    strings: &Strings,
-    on_select_tab: FSelectTab,
-    on_select_page: FSelectPage,
-    on_nav_bounds: FNavBounds,
-    on_scrub_page_fraction: FScrubPage,
+    props: PdfNavProps<'_>,
+    callbacks: PdfNavCallbacks<FSelectTab, FSelectPage, FNavBounds, FScrubPage>,
     cx: &App,
 ) -> AnyElement
 where
@@ -151,6 +164,24 @@ where
     FNavBounds: Fn(Bounds<Pixels>) + Clone + 'static,
     FScrubPage: Fn(f32, &mut Window, &mut App) + Clone + 'static,
 {
+    let PdfNavProps {
+        pages,
+        cached_pages,
+        outlines,
+        active_page,
+        visible_page_range,
+        nav_tab,
+        nav_scroll_handle,
+        nav_bounds,
+        strings,
+    } = props;
+    let PdfNavCallbacks {
+        on_select_tab,
+        on_select_page,
+        on_nav_bounds,
+        on_scrub_page_fraction,
+    } = callbacks;
+
     let border = cx.theme().border.opacity(0.45);
     let muted = cx.theme().muted_foreground;
     let (accent_base, accent_fg, active_bg) = active_accent_colors(cx);
@@ -500,18 +531,21 @@ where
         .into_any_element()
 }
 
+pub struct PdfViewProps<'a> {
+    pub page_count: usize,
+    pub pages: &'a [PdfPagePreview],
+    pub cached_pages: &'a [Arc<Image>],
+    pub active_page: usize,
+    pub zoom_percent: Option<u32>,
+    pub truncated: bool,
+    pub scroll_handle: &'a ScrollHandle,
+    pub strings: &'a Strings,
+}
+
 /// Renders all rendered PDF pages as a continuous smooth vertical scroll stream
 /// with `Ctrl/Cmd + Wheel` zooming and active page sync.
-#[allow(clippy::too_many_arguments)]
 pub fn render_pdf_view<FSelectPage, FWheelZoom>(
-    page_count: usize,
-    pages: &[PdfPagePreview],
-    cached_pages: &[Arc<Image>],
-    active_page: usize,
-    zoom_percent: Option<u32>,
-    truncated: bool,
-    scroll_handle: &ScrollHandle,
-    strings: &Strings,
+    props: PdfViewProps<'_>,
     on_select_page: FSelectPage,
     on_wheel_zoom: FWheelZoom,
     cx: &App,
@@ -520,6 +554,16 @@ where
     FSelectPage: Fn(usize, &mut Window, &mut App) + Clone + 'static,
     FWheelZoom: Fn(isize, &mut Window, &mut App) + Clone + 'static,
 {
+    let PdfViewProps {
+        page_count,
+        pages,
+        cached_pages,
+        active_page,
+        zoom_percent,
+        truncated,
+        scroll_handle,
+        strings,
+    } = props;
     let muted = cx.theme().muted_foreground;
     let border = cx.theme().border.opacity(0.45);
     let (accent_base, accent_fg, _) = active_accent_colors(cx);

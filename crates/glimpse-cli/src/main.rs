@@ -2,77 +2,42 @@ use std::{path::PathBuf, process::Command};
 
 use anyhow::{Context, Result, bail};
 use clap::Parser;
-use glimpse_core::{CancelToken, FileProbe, RequestId, format_bytes};
+use glimpse_core::{CancelToken, RequestId, absolutize_path, format_bytes, resolve_sibling_binary};
 use glimpse_decoders::core_registry;
+use glimpse_highlight::enrich_document_highlights;
 use glimpse_ipc::{DaemonCommand, daemon_endpoint, send_message, viewer_endpoint};
-use glimpse_plugin::{
-    PluginHost, PluginRegistry, bundled_plugins_dirs, default_plugins_dir, install_package,
-};
+use glimpse_plugin::{PluginHost, PluginRegistry, default_plugins_dir, install_package};
 
+/// Glimpse — ultra-lightweight Quick Look file previewer CLI.
 #[derive(Debug, Parser)]
-#[command(
-    name = "glimpse",
-    version,
-    about = "Ultra-lightweight instant file previewer (Rust + GPUI)"
-)]
+#[command(name = "glimpse", version, about)]
 struct Cli {
-    /// Print file probe metadata and matched decoder without opening the GUI window.
+    /// Files or directories to preview.
+    paths: Vec<PathBuf>,
+
+    /// Probe and decode the target files headlessly without launching the GUI window.
     #[arg(long)]
     probe: bool,
 
-    /// Emit JSON output when used with `--probe` or `--list-plugins`.
+    /// Emit structured JSON output (use with `--probe` or `--list-plugins`).
     #[arg(long)]
     json: bool,
 
-    /// List installed plugins from bundled and user plugin directories (manifest-only, zero execution).
-    #[arg(long)]
-    list_plugins: bool,
-
-    /// Install a `.glimpseplugin` package into the user plugins directory.
+    /// Install a `.glimpseplugin` package into the user's plugins directory.
     #[arg(long, value_name = "PACKAGE")]
     install_plugin: Option<PathBuf>,
 
-    /// Close an active preview window without terminating the resident daemon.
+    /// List all discovered plugins in the user's plugins directory.
+    #[arg(long)]
+    list_plugins: bool,
+
+    /// Close the currently open preview window.
     #[arg(long)]
     close: bool,
 
-    /// Stop the resident `glimpse-daemon` and any warm viewer instance.
+    /// Shut down the resident `glimpse-daemon` background service.
     #[arg(long)]
     quit_daemon: bool,
-
-    /// One or more file or folder paths to preview.
-    paths: Vec<PathBuf>,
-}
-
-fn absolutize(path: PathBuf) -> PathBuf {
-    if path.is_absolute() {
-        return path;
-    }
-    std::env::current_dir()
-        .map(|cwd| cwd.join(&path))
-        .unwrap_or(path)
-}
-
-fn resolve_viewer_binary() -> PathBuf {
-    let viewer_name = if cfg!(target_os = "windows") {
-        "glimpse-viewer.exe"
-    } else {
-        "glimpse-viewer"
-    };
-    std::env::current_exe()
-        .ok()
-        .and_then(|exe| exe.parent().map(|dir| dir.join(viewer_name)))
-        .filter(|candidate| candidate.is_file())
-        .unwrap_or_else(|| PathBuf::from(viewer_name))
-}
-
-fn load_plugins() -> PluginRegistry {
-    let mut registry = PluginRegistry::new();
-    for dir in bundled_plugins_dirs() {
-        let _ = registry.scan_dir(&dir);
-    }
-    let _ = registry.scan_dir(default_plugins_dir());
-    registry
 }
 
 fn main() -> Result<()> {
@@ -93,7 +58,7 @@ fn main() -> Result<()> {
 
     if cli.list_plugins {
         let plugins_dir = default_plugins_dir();
-        let registry = load_plugins();
+        let registry = PluginRegistry::load_default();
         if cli.json {
             let manifests: Vec<_> = registry.list().iter().map(|p| &p.manifest).collect();
             println!("{}", serde_json::to_string_pretty(&manifests)?);
@@ -134,27 +99,19 @@ fn main() -> Result<()> {
 
     if cli.probe {
         let registry = core_registry();
-        let plugins = load_plugins();
+        let plugins = PluginRegistry::load_default();
         let host = PluginHost::new();
 
         for path in &cli.paths {
-            let probe = FileProbe::from_path(path)?;
             let cancel = CancelToken::new();
-            let core_prio = registry
-                .match_decoder(&probe)
-                .map(|d| d.priority())
-                .unwrap_or(i32::MIN);
-
-            let mut doc = if let Some(plugin_doc) =
-                plugins.try_render_format(&host, &probe, core_prio.saturating_add(1), &cancel)
-            {
-                plugin_doc
-            } else {
-                registry.decode(&probe, &cancel)?
-            };
-            glimpse_highlight::enrich_document_highlights(&mut doc, &probe, &cancel);
-            let extra_props = plugins.collect_inspector_properties(&host, &probe, &cancel);
-            doc.properties.extend(extra_props);
+            let (probe, doc) = plugins.decode_with_fallback(
+                &host,
+                &registry,
+                path,
+                3,
+                &cancel,
+                enrich_document_highlights,
+            )?;
 
             if cli.json {
                 println!("{}", serde_json::to_string_pretty(&doc)?);
@@ -178,11 +135,10 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
-    let abs_paths: Vec<PathBuf> = cli.paths.into_iter().map(absolutize).collect();
+    let abs_paths: Vec<PathBuf> = cli.paths.into_iter().map(absolutize_path).collect();
     let cmd = DaemonCommand::Preview {
         req_id: RequestId(1),
         paths: abs_paths.clone(),
-        neighbors: Vec::new(),
         only_if_visible: false,
     };
 
@@ -193,7 +149,7 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
-    let viewer = resolve_viewer_binary();
+    let viewer = resolve_sibling_binary("glimpse-viewer");
     Command::new(&viewer)
         .args(&abs_paths)
         .spawn()

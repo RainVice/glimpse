@@ -389,46 +389,9 @@ pub fn sniff_image_format_and_dims(bytes: &[u8]) -> Option<(ImageFormat, u32, u3
     }
     // SVG
     let head = std::str::from_utf8(&bytes[..bytes.len().min(2048)]).unwrap_or("");
-    let trimmed = head.trim_start();
-    if trimmed.contains("<svg") {
-        let (w, h) = parse_svg_dims_fast(trimmed).unwrap_or((320, 80));
-        return Some((ImageFormat::Svg, w, h));
-    }
-    None
-}
-
-fn parse_svg_dims_fast(head: &str) -> Option<(u32, u32)> {
-    if let Some(pos) = head.find("viewBox=") {
-        let rest = &head[pos + 8..];
-        let q = rest.chars().next()?;
-        if (q == '"' || q == '\'')
-            && let Some(end) = rest[1..].find(q)
-        {
-            let nums: Vec<f32> = rest[1..1 + end]
-                .split(|c: char| c.is_ascii_whitespace() || c == ',')
-                .filter(|s| !s.is_empty())
-                .filter_map(|s| s.parse::<f32>().ok())
-                .collect();
-            if nums.len() == 4 && nums[2] > 0.0 && nums[3] > 0.0 {
-                return Some((nums[2].round() as u32, nums[3].round() as u32));
-            }
-        }
-    }
-    let parse_attr = |name: &str| -> Option<u32> {
-        let needle = format!("{name}=");
-        let pos = head.find(&needle)?;
-        let rest = head[pos + needle.len()..].trim_start();
-        let q = rest.chars().next()?;
-        if q == '"' || q == '\'' {
-            let end = rest[1..].find(q)?;
-            let val = rest[1..1 + end].trim().trim_end_matches("px");
-            val.parse::<f32>().ok().map(|v| v.round().max(1.0) as u32)
-        } else {
-            None
-        }
-    };
-    if let (Some(w), Some(h)) = (parse_attr("width"), parse_attr("height")) {
-        return Some((w, h));
+    if head.trim_start().contains("<svg") {
+        let (w, h) = glimpse_core::parse_svg_dimensions(bytes);
+        return Some((ImageFormat::Svg, w.unwrap_or(320), h.unwrap_or(80)));
     }
     None
 }

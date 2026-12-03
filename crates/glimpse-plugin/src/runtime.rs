@@ -1,7 +1,7 @@
 use std::{
     collections::HashMap,
     fs,
-    io::{BufRead, BufReader, Write},
+    io::{self, BufRead, BufReader, Read, Write},
     path::PathBuf,
     process::{Command, Stdio},
     slice,
@@ -10,7 +10,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
-use glimpse_core::{CancelToken, PluginRuntime};
+use glimpse_core::{CancelToken, PluginRuntime, configure_no_window};
 use glimpse_plugin_sdk::{
     GLIMPSE_NATIVE_ABI_VERSION, PluginRequest, PluginResponse, decode_native_response,
 };
@@ -25,12 +25,14 @@ const DEFAULT_PLUGIN_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_WASM_FUEL: u64 = 20_000_000;
 /// Maximum response bytes accepted from a WASM plugin.
 const MAX_WASM_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+/// Maximum stderr bytes retained from a subprocess plugin for error diagnostics.
+const MAX_SUBPROCESS_STDERR_BYTES: u64 = 4096;
 
 type NativeAbiVersionFn = unsafe extern "C" fn() -> u32;
 type NativeHandleFn = unsafe extern "C" fn(*const u8, usize, *mut *mut u8, *mut usize) -> i32;
 type NativeFreeFn = unsafe extern "C" fn(*mut u8, usize);
 
-/// Keeps a lazily loaded native plugin shared library alive for the viewer lifetime.
+/// Keeps a lazily loaded native plugin shared library alive for the worker lifetime.
 struct LoadedNativeLibrary {
     _lib: Library,
     handle_fn: NativeHandleFn,
@@ -44,15 +46,44 @@ impl std::fmt::Debug for LoadedNativeLibrary {
     }
 }
 
+/// RAII guard ensuring native plugin response buffers are always released via `free_fn`,
+/// allowing zero-extra-copy decoding directly from the plugin's returned byte slice.
+struct NativeBufferGuard {
+    ptr: *mut u8,
+    len: usize,
+    free_fn: NativeFreeFn,
+}
+
+impl Drop for NativeBufferGuard {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() && self.len > 0 {
+            unsafe { (self.free_fn)(self.ptr, self.len) };
+        }
+    }
+}
+
+/// Cached compiled WASM module + engine so repeated invocations skip disk read and bytecode parsing.
+struct LoadedWasmModule {
+    engine: Engine,
+    module: Module,
+}
+
+impl std::fmt::Debug for LoadedWasmModule {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LoadedWasmModule").finish_non_exhaustive()
+    }
+}
+
 /// Executes installed Glimpse plugins lazily on demand via:
 /// - Native dynamic libraries (`.dll` / `.dylib`, C-ABI v1, lazy-loaded & cached)
-/// - Sandboxed WebAssembly (`wasmi`)
+/// - Sandboxed WebAssembly (`wasmi`, compiled module cached)
 /// - Out-of-process JSON-RPC subprocesses
 #[derive(Debug, Clone)]
 pub struct PluginHost {
     timeout: Duration,
     wasm_fuel: u64,
     native_cache: Arc<Mutex<HashMap<PathBuf, Arc<LoadedNativeLibrary>>>>,
+    wasm_cache: Arc<Mutex<HashMap<PathBuf, Arc<LoadedWasmModule>>>>,
 }
 
 impl Default for PluginHost {
@@ -61,6 +92,7 @@ impl Default for PluginHost {
             timeout: DEFAULT_PLUGIN_TIMEOUT,
             wasm_fuel: DEFAULT_WASM_FUEL,
             native_cache: Arc::new(Mutex::new(HashMap::new())),
+            wasm_cache: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 }
@@ -153,7 +185,7 @@ impl PluginHost {
         let mut out_len: usize = 0;
 
         // SAFETY: `req_bytes` is a valid byte buffer and `out_ptr`/`out_len` are valid out params.
-        // The returned buffer is copied immediately and freed via the plugin's own `free_fn`.
+        // The returned buffer is decoded directly via `NativeBufferGuard` and freed by `free_fn`.
         let status = unsafe {
             (lib.handle_fn)(
                 req_bytes.as_ptr(),
@@ -162,10 +194,13 @@ impl PluginHost {
                 &mut out_len,
             )
         };
+        let _guard = NativeBufferGuard {
+            ptr: out_ptr,
+            len: out_len,
+            free_fn: lib.free_fn,
+        };
+
         if status != 0 {
-            if !out_ptr.is_null() && out_len > 0 {
-                unsafe { (lib.free_fn)(out_ptr, out_len) };
-            }
             bail!(
                 "native plugin `{}` failed with ABI status code {status}",
                 plugin.manifest.id
@@ -178,10 +213,8 @@ impl PluginHost {
             );
         }
 
-        let wire_copy = unsafe { slice::from_raw_parts(out_ptr, out_len).to_vec() };
-        unsafe { (lib.free_fn)(out_ptr, out_len) };
-
-        decode_native_response(&wire_copy)
+        let wire_slice = unsafe { slice::from_raw_parts(out_ptr, out_len) };
+        decode_native_response(wire_slice)
             .map_err(|msg| anyhow::anyhow!("native plugin `{}`: {msg}", plugin.manifest.id))
     }
 
@@ -204,13 +237,7 @@ impl PluginHost {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-
-        #[cfg(target_os = "windows")]
-        {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            cmd.creation_flags(CREATE_NO_WINDOW);
-        }
+        configure_no_window(&mut cmd);
 
         let mut child = cmd
             .spawn()
@@ -223,6 +250,19 @@ impl PluginHost {
             stdin.write_all(&payload)?;
             stdin.flush()?;
         }
+
+        // Drain stderr on a dedicated thread (retaining only a small diagnostic cap) so noisy
+        // subprocess plugins can never fill the OS pipe buffer and deadlock.
+        let stderr_handle = child.stderr.take().map(|mut stderr| {
+            std::thread::spawn(move || {
+                let mut sample = Vec::new();
+                let _ = (&mut stderr)
+                    .take(MAX_SUBPROCESS_STDERR_BYTES)
+                    .read_to_end(&mut sample);
+                let _ = io::copy(&mut stderr, &mut io::sink());
+                String::from_utf8_lossy(&sample).trim().to_string()
+            })
+        });
 
         let stdout = child
             .stdout
@@ -257,6 +297,15 @@ impl PluginHost {
                     let _ = child.wait();
                     let trimmed = line.trim();
                     if trimmed.is_empty() {
+                        let stderr_note = stderr_handle
+                            .and_then(|h| h.join().ok())
+                            .filter(|s| !s.is_empty());
+                        if let Some(note) = stderr_note {
+                            bail!(
+                                "plugin `{}` returned empty response (stderr: {note})",
+                                plugin.manifest.id
+                            );
+                        }
                         bail!("plugin `{}` returned empty response", plugin.manifest.id);
                     }
                     let resp: PluginResponse =
@@ -282,6 +331,27 @@ impl PluginHost {
         }
     }
 
+    fn load_wasm_module(&self, entry: &PathBuf) -> Result<Arc<LoadedWasmModule>> {
+        if let Ok(guard) = self.wasm_cache.lock()
+            && let Some(cached) = guard.get(entry)
+        {
+            return Ok(cached.clone());
+        }
+
+        let wasm_bytes = fs::read(entry)
+            .with_context(|| format!("failed to read WASM plugin: {}", entry.display()))?;
+        let mut config = Config::default();
+        config.consume_fuel(true);
+        let engine = Engine::new(&config);
+        let module = Module::new(&engine, &wasm_bytes)?;
+        let loaded = Arc::new(LoadedWasmModule { engine, module });
+
+        if let Ok(mut guard) = self.wasm_cache.lock() {
+            guard.insert(entry.clone(), loaded.clone());
+        }
+        Ok(loaded)
+    }
+
     /// Executes a sandboxed Glimpse WASM plugin (ABI v1):
     ///
     /// Required WASM exports:
@@ -296,9 +366,8 @@ impl PluginHost {
         cancel: &CancelToken,
     ) -> Result<PluginResponse> {
         let entry = plugin.entry_path();
-        let wasm_bytes = fs::read(&entry)
-            .with_context(|| format!("failed to read WASM plugin: {}", entry.display()))?;
-        self.execute_wasm_bytes(&wasm_bytes, request, cancel)
+        let compiled = self.load_wasm_module(&entry)?;
+        self.execute_compiled_wasm(&compiled.engine, &compiled.module, request, cancel)
     }
 
     pub fn execute_wasm_bytes(
@@ -310,17 +379,29 @@ impl PluginHost {
         if cancel.is_cancelled() {
             bail!("wasm plugin cancelled");
         }
-
         let mut config = Config::default();
         config.consume_fuel(true);
         let engine = Engine::new(&config);
         let module = Module::new(&engine, wasm_bytes)?;
+        self.execute_compiled_wasm(&engine, &module, request, cancel)
+    }
 
-        let mut store = Store::new(&engine, ());
+    fn execute_compiled_wasm(
+        &self,
+        engine: &Engine,
+        module: &Module,
+        request: &PluginRequest,
+        cancel: &CancelToken,
+    ) -> Result<PluginResponse> {
+        if cancel.is_cancelled() {
+            bail!("wasm plugin cancelled");
+        }
+
+        let mut store = Store::new(engine, ());
         store.set_fuel(self.wasm_fuel)?;
 
-        let linker = <Linker<()>>::new(&engine);
-        let instance = linker.instantiate(&mut store, &module)?.start(&mut store)?;
+        let linker = <Linker<()>>::new(engine);
+        let instance = linker.instantiate(&mut store, module)?.start(&mut store)?;
 
         let memory = instance
             .get_memory(&store, "memory")
@@ -463,7 +544,6 @@ mod tests {
 
         let host = PluginHost::new();
         let req = PluginRequest::InspectProperties {
-            protocol_version: glimpse_plugin_sdk::PLUGIN_PROTOCOL_VERSION,
             path: PathBuf::from("sample.bin"),
         };
         let resp = host
@@ -533,7 +613,6 @@ entry = "{entry_name}"
         };
         let host = PluginHost::new();
         let req = PluginRequest::InspectProperties {
-            protocol_version: glimpse_plugin_sdk::PLUGIN_PROTOCOL_VERSION,
             path: PathBuf::from("demo.txt"),
         };
 

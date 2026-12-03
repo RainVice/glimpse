@@ -8,24 +8,40 @@ use gpui_kit::{
     *,
 };
 
-#[allow(clippy::too_many_arguments)]
-pub fn render_font_view(
-    family: &str,
-    subfamily: &str,
-    full_name: &str,
-    version: Option<&str>,
-    glyph_count: u16,
-    weight: u16,
-    is_italic: bool,
-    is_monospace: bool,
-    has_cjk: bool,
-    registered_font_loaded: bool,
-    custom_sample: &str,
-    font_sample_input: &Entity<InputState>,
-    scroll_handle: &ScrollHandle,
-    strings: &Strings,
-    cx: &App,
-) -> AnyElement {
+pub struct FontViewProps<'a> {
+    pub family: &'a str,
+    pub subfamily: &'a str,
+    pub full_name: &'a str,
+    pub version: Option<&'a str>,
+    pub glyph_count: u16,
+    pub weight: u16,
+    pub is_italic: bool,
+    pub is_monospace: bool,
+    pub has_cjk: bool,
+    pub registered_font_loaded: bool,
+    pub custom_sample: &'a str,
+    pub font_sample_input: &'a Entity<InputState>,
+    pub scroll_handle: &'a ScrollHandle,
+    pub strings: &'a Strings,
+}
+
+pub fn render_font_view(props: FontViewProps<'_>, cx: &App) -> AnyElement {
+    let FontViewProps {
+        family,
+        subfamily,
+        full_name,
+        version,
+        glyph_count,
+        weight,
+        is_italic,
+        is_monospace,
+        has_cjk,
+        registered_font_loaded,
+        custom_sample,
+        font_sample_input,
+        scroll_handle,
+        strings,
+    } = props;
     let border = cx.theme().border.opacity(0.45);
     let muted = cx.theme().muted_foreground;
     let card_bg = cx.theme().secondary.opacity(0.55);

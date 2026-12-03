@@ -87,16 +87,11 @@ pub fn inspect_package(package_path: impl AsRef<Path>) -> Result<PluginManifest>
 
     // Verify the resolved platform entry (or at least one platform entry) exists inside the package.
     let resolved = manifest.resolved_entry();
-    let has_resolved = !resolved.is_empty() && archive.by_name(resolved).is_ok();
-    let has_any = [
-        manifest.entry.as_str(),
-        manifest.entry_windows.as_deref().unwrap_or(""),
-        manifest.entry_macos.as_deref().unwrap_or(""),
-        manifest.entry_linux.as_deref().unwrap_or(""),
-    ]
-    .into_iter()
-    .filter(|e| !e.is_empty())
-    .any(|e| archive.by_name(e).is_ok());
+    let has_resolved = !resolved.is_empty() && archive.by_name(resolved.as_ref()).is_ok();
+    let has_any = manifest
+        .declared_entries()
+        .into_iter()
+        .any(|e| archive.by_name(e).is_ok());
 
     if !has_resolved && !has_any {
         bail!(

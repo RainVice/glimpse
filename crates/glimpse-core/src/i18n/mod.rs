@@ -1,0 +1,415 @@
+mod en;
+mod ja;
+mod zh_cn;
+mod zh_tw;
+
+use std::sync::OnceLock;
+
+/// Supported UI locales. Defaults to matching the host OS display language.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Locale {
+    ZhCn,
+    ZhTw,
+    Ja,
+    En,
+}
+
+impl Locale {
+    /// Parses a BCP-47 / POSIX locale tag (e.g. `"zh-CN"`, `"zh_Hant_TW"`, `"ja_JP.UTF-8"`, `"en-US"`).
+    pub fn from_tag(tag: &str) -> Option<Self> {
+        let norm = tag.trim().to_ascii_lowercase().replace('_', "-");
+        if norm.is_empty() || norm == "c" || norm == "posix" {
+            return None;
+        }
+        if norm.starts_with("zh") {
+            if norm.contains("hant")
+                || norm.contains("-tw")
+                || norm.contains("-hk")
+                || norm.contains("-mo")
+            {
+                return Some(Self::ZhTw);
+            }
+            return Some(Self::ZhCn);
+        }
+        if norm.starts_with("ja") {
+            return Some(Self::Ja);
+        }
+        if norm.starts_with("en") {
+            return Some(Self::En);
+        }
+        None
+    }
+
+    /// Detects the active system UI locale (cached once per process).
+    /// Respects `GLIMPSE_LANG` override when set.
+    pub fn detect_system() -> Self {
+        if let Ok(override_tag) = std::env::var("GLIMPSE_LANG")
+            && let Some(locale) = Self::from_tag(&override_tag)
+        {
+            return locale;
+        }
+
+        static SYSTEM_LOCALE: OnceLock<Locale> = OnceLock::new();
+        *SYSTEM_LOCALE.get_or_init(detect_os_locale)
+    }
+
+    /// Resolves active locale from persisted config override (or OS display language when `None`).
+    pub fn from_config_or_system(config: &crate::AppConfig) -> Self {
+        if let Some(tag) = config.language.as_deref()
+            && let Some(locale) = Self::from_tag(tag)
+        {
+            return locale;
+        }
+        Self::detect_system()
+    }
+
+    /// Canonical BCP-47 tag saved into `config.toml`.
+    pub const fn to_config_tag(self) -> &'static str {
+        match self {
+            Self::ZhCn => "zh-CN",
+            Self::ZhTw => "zh-TW",
+            Self::Ja => "ja",
+            Self::En => "en",
+        }
+    }
+
+    /// Native display name of this locale.
+    pub const fn native_name(self) -> &'static str {
+        match self {
+            Self::ZhCn => "简体中文",
+            Self::ZhTw => "繁體中文",
+            Self::Ja => "日本語",
+            Self::En => "English",
+        }
+    }
+
+    /// Returns the static localized string table for this locale.
+    pub const fn strings(self) -> &'static Strings {
+        match self {
+            Self::ZhCn => &zh_cn::ZH_CN,
+            Self::ZhTw => &zh_tw::ZH_TW,
+            Self::Ja => &ja::JA,
+            Self::En => &en::EN,
+        }
+    }
+}
+
+fn detect_os_locale() -> Locale {
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(locale) = detect_windows_ui_locale() {
+            return locale;
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(locale) = detect_macos_ui_locale() {
+            return locale;
+        }
+    }
+
+    for var in ["LC_ALL", "LC_MESSAGES", "LANG"] {
+        if let Ok(val) = std::env::var(var)
+            && let Some(locale) = Locale::from_tag(&val)
+        {
+            return locale;
+        }
+    }
+
+    Locale::En
+}
+
+#[cfg(target_os = "windows")]
+fn detect_windows_ui_locale() -> Option<Locale> {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetUserDefaultUILanguage() -> u16;
+    }
+
+    // SAFETY: Standard Win32 kernel32 query taking no arguments.
+    let lang_id = unsafe { GetUserDefaultUILanguage() };
+    let primary = lang_id & 0x03FF;
+    let sublang = (lang_id >> 10) & 0x3F;
+
+    match primary {
+        0x04 => match sublang {
+            0x02 | 0x04 => Some(Locale::ZhCn),
+            _ => Some(Locale::ZhTw),
+        },
+        0x11 => Some(Locale::Ja),
+        0x09 => Some(Locale::En),
+        _ => None,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn detect_macos_ui_locale() -> Option<Locale> {
+    let output = std::process::Command::new("defaults")
+        .args(["read", "-g", "AppleLanguages"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    for line in text.lines() {
+        let trimmed = line.trim().trim_matches(|c| c == '"' || c == ',');
+        if let Some(locale) = Locale::from_tag(trimmed) {
+            return Some(locale);
+        }
+    }
+    None
+}
+
+/// Complete localized UI string catalog for Glimpse (viewer + tray).
+pub struct Strings {
+    // Header & panel button tooltips
+    pub tip_topmost_on: &'static str,
+    pub tip_topmost_off: &'static str,
+    pub tip_pin_on: &'static str,
+    pub tip_pin_off: &'static str,
+    pub tip_prev_page: &'static str,
+    pub tip_next_page: &'static str,
+    pub tip_prev_file: &'static str,
+    pub tip_next_file: &'static str,
+    pub tip_zoom_out: &'static str,
+    pub tip_zoom_in: &'static str,
+    pub tip_zoom_reset: &'static str,
+    pub tip_md_toc: &'static str,
+    pub tip_md_rendered: &'static str,
+    pub tip_md_source: &'static str,
+    pub tip_search: &'static str,
+    pub tip_copy: &'static str,
+    pub tip_inspector: &'static str,
+    pub tip_open_default: &'static str,
+    pub tip_fullscreen: &'static str,
+    pub tip_exit_fullscreen: &'static str,
+    pub tip_close: &'static str,
+    pub tip_close_search: &'static str,
+    pub tip_close_split: &'static str,
+    pub tip_expand_all: &'static str,
+    pub tip_collapse_all: &'static str,
+    pub tip_copy_path: &'static str,
+    pub tip_copy_code: &'static str,
+    pub tip_rotate: &'static str,
+    pub tip_checkerboard: &'static str,
+    pub tip_toggle_tree_hide: &'static str,
+    pub tip_toggle_tree_show: &'static str,
+    pub tip_word_wrap: &'static str,
+    pub tip_minimap: &'static str,
+    pub tip_html_fast: &'static str,
+    pub tip_html_webview: &'static str,
+    pub tip_html_source: &'static str,
+    pub tip_open_browser: &'static str,
+    pub tip_pdf_nav: &'static str,
+
+    // General labels & placeholders
+    pub search_placeholder: &'static str,
+    pub tip_search_case: &'static str,
+    pub tip_search_whole_word: &'static str,
+    pub tip_search_regex: &'static str,
+    pub tip_search_prev: &'static str,
+    pub tip_search_next: &'static str,
+    pub search_no_matches: &'static str,
+    pub search_invalid_regex: &'static str,
+    pub font_sample_placeholder: &'static str,
+    pub zoom_fit: &'static str,
+    pub install_plugin: &'static str,
+    pub install_short: &'static str,
+    pub empty_prompt: &'static str,
+    pub unable_to_preview: &'static str,
+    pub loading_preview: &'static str,
+    pub inspector_title: &'static str,
+    pub toc_title: &'static str,
+    pub toc_empty: &'static str,
+    pub md_rendered: &'static str,
+    pub md_source: &'static str,
+    pub md_truncated: &'static str,
+    pub mermaid_diagram: &'static str,
+    pub mermaid_source: &'static str,
+    pub mermaid_error_prefix: &'static str,
+    pub html_fast: &'static str,
+    pub html_webview: &'static str,
+    pub html_source: &'static str,
+    pub webview_loading: &'static str,
+    pub webview_unavailable: &'static str,
+    pub open_in_browser: &'static str,
+    pub close_preview: &'static str,
+    pub split_folder_hint: &'static str,
+    pub pdf_nav_thumbs: &'static str,
+    pub pdf_nav_outline: &'static str,
+    pub pdf_no_outline: &'static str,
+    pub lightbox_hint: &'static str,
+
+    // Context menu items
+    pub ctx_copy_selection: &'static str,
+    pub ctx_copy_all: &'static str,
+    pub ctx_select_all: &'static str,
+    pub ctx_copy_path: &'static str,
+    pub ctx_copy_image: &'static str,
+    pub ctx_open_default: &'static str,
+    pub ctx_reveal_folder: &'static str,
+    pub ctx_zoom_fit: &'static str,
+    pub ctx_zoom_100: &'static str,
+    pub ctx_rotate_90: &'static str,
+    pub ctx_checkerboard: &'static str,
+    pub ctx_close_split: &'static str,
+    pub ctx_copy_cell: &'static str,
+    pub ctx_copy_row: &'static str,
+    pub ctx_copy_table: &'static str,
+
+    // Column headers & view labels
+    pub col_archive_hint: &'static str,
+    pub col_size: &'static str,
+    pub col_packed: &'static str,
+    pub unit_folders: &'static str,
+    pub unit_files: &'static str,
+    pub unit_items: &'static str,
+    pub unit_uncompressed: &'static str,
+    pub unit_matches: &'static str,
+    pub unit_rows: &'static str,
+    pub sheet_label: &'static str,
+    pub empty_spreadsheet: &'static str,
+    pub folder_truncated: &'static str,
+    pub archive_truncated: &'static str,
+    pub table_truncated: &'static str,
+    pub text_excerpt: &'static str,
+    pub text_total: &'static str,
+    pub hex_inspection: &'static str,
+    pub hex_of: &'static str,
+    pub pdf_no_pages: &'static str,
+    pub pdf_preparing: &'static str,
+    pub pdf_page: &'static str,
+    pub pdf_truncated_prefix: &'static str,
+    pub pdf_truncated_suffix: &'static str,
+    pub image_prepare_error: &'static str,
+    pub audio_play_hint: &'static str,
+    pub audio_mono: &'static str,
+    pub audio_stereo: &'static str,
+    pub audio_ch: &'static str,
+    pub font_weight: &'static str,
+    pub font_glyphs: &'static str,
+    pub font_monospace: &'static str,
+    pub font_proportional: &'static str,
+    pub font_italic: &'static str,
+    pub font_upright: &'static str,
+    pub font_cjk: &'static str,
+    pub font_latin: &'static str,
+
+    // Toast notices
+    pub toast_image_copied: &'static str,
+    pub toast_pdf_copied: &'static str,
+    pub toast_text_copied: &'static str,
+    pub toast_selection_copied: &'static str,
+    pub toast_code_copied: &'static str,
+    pub toast_md_copied: &'static str,
+    pub toast_hex_copied: &'static str,
+    pub toast_table_copied: &'static str,
+    pub toast_cell_copied: &'static str,
+    pub toast_row_copied: &'static str,
+    pub toast_path_copied: &'static str,
+    pub toast_archive_error: &'static str,
+    pub toast_plugin_installed: &'static str,
+    pub toast_plugin_failed: &'static str,
+    pub toast_language_switched: &'static str,
+
+    // Inspector property labels
+    pub prop_type: &'static str,
+    pub prop_encoding: &'static str,
+    pub prop_size: &'static str,
+    pub prop_lines: &'static str,
+    pub prop_headings: &'static str,
+    pub prop_blocks: &'static str,
+    pub prop_dimensions: &'static str,
+    pub prop_format: &'static str,
+    pub prop_entries: &'static str,
+    pub prop_uncompressed: &'static str,
+    pub prop_compressed: &'static str,
+    pub prop_sheets: &'static str,
+    pub prop_pages: &'static str,
+    pub prop_family: &'static str,
+    pub prop_style: &'static str,
+    pub prop_glyphs: &'static str,
+    pub prop_weight: &'static str,
+    pub prop_title: &'static str,
+    pub prop_artist: &'static str,
+    pub prop_album: &'static str,
+    pub prop_duration: &'static str,
+    pub prop_sample_rate: &'static str,
+    pub prop_channels: &'static str,
+    pub prop_bitrate: &'static str,
+    pub prop_folders: &'static str,
+    pub prop_files: &'static str,
+    pub prop_path: &'static str,
+
+    // Windows system tray strings
+    pub tray_header: &'static str,
+    pub tray_tip: &'static str,
+    pub tray_ready_title: &'static str,
+    pub tray_ready_body: &'static str,
+    pub tray_autostart: &'static str,
+    pub tray_plugins: &'static str,
+    pub tray_language: &'static str,
+    pub tray_lang_system: &'static str,
+    pub tray_quit: &'static str,
+}
+
+impl Strings {
+    /// Translates known English property keys emitted by decoders into the active locale.
+    pub fn translate_property_label<'a>(&self, key: &'a str) -> &'a str {
+        match key {
+            "Type" => self.prop_type,
+            "Encoding" => self.prop_encoding,
+            "Size" => self.prop_size,
+            "Lines (loaded)" | "Lines" => self.prop_lines,
+            "Headings" => self.prop_headings,
+            "Blocks" => self.prop_blocks,
+            "Dimensions" => self.prop_dimensions,
+            "Format" => self.prop_format,
+            "Entries" => self.prop_entries,
+            "Uncompressed" => self.prop_uncompressed,
+            "Compressed" => self.prop_compressed,
+            "Sheets" => self.prop_sheets,
+            "Pages" => self.prop_pages,
+            "Family" => self.prop_family,
+            "Style" | "Subfamily" => self.prop_style,
+            "Glyphs" => self.prop_glyphs,
+            "Weight" => self.prop_weight,
+            "Title" => self.prop_title,
+            "Artist" => self.prop_artist,
+            "Album" => self.prop_album,
+            "Duration" => self.prop_duration,
+            "Sample Rate" => self.prop_sample_rate,
+            "Channels" => self.prop_channels,
+            "Bitrate" => self.prop_bitrate,
+            "Folders" => self.prop_folders,
+            "Files" => self.prop_files,
+            "Path" => self.prop_path,
+            other => other,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_bcp47_and_posix_tags() {
+        assert_eq!(Locale::from_tag("zh-CN"), Some(Locale::ZhCn));
+        assert_eq!(Locale::from_tag("zh_Hans_CN.UTF-8"), Some(Locale::ZhCn));
+        assert_eq!(Locale::from_tag("zh-TW"), Some(Locale::ZhTw));
+        assert_eq!(Locale::from_tag("zh-Hant-HK"), Some(Locale::ZhTw));
+        assert_eq!(Locale::from_tag("ja_JP.UTF-8"), Some(Locale::Ja));
+        assert_eq!(Locale::from_tag("en-US"), Some(Locale::En));
+        assert_eq!(Locale::from_tag("C"), None);
+    }
+
+    #[test]
+    fn translates_known_property_labels() {
+        let zh = Locale::ZhCn.strings();
+        assert_eq!(zh.translate_property_label("Encoding"), "编码");
+        assert_eq!(zh.translate_property_label("SHA-256"), "SHA-256");
+    }
+}

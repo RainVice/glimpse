@@ -13,33 +13,30 @@ pub use glimpse_core::{
     PropertyItem, StyledSpan, TableSheet, format_bytes, priority,
 };
 
-/// Protocol version spoken by Glimpse Subprocess, WASM, and Native plugins.
-pub const PLUGIN_PROTOCOL_VERSION: u32 = 1;
-
 /// C-ABI version exported by `runtime = "native"` (`.dll` / `.dylib`) plugins.
 pub const GLIMPSE_NATIVE_ABI_VERSION: u32 = 1;
+
+const MAX_NATIVE_JSON_BYTES: usize = 32 * 1024 * 1024;
+const MAX_NATIVE_TOTAL_BLOB_BYTES: usize = 256 * 1024 * 1024;
+const MAX_NATIVE_BLOB_COUNT: usize = 1024;
 
 /// Request payload sent by the host to a plugin.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "method", rename_all = "snake_case")]
 pub enum PluginRequest {
     RenderFormat {
-        protocol_version: u32,
         path: PathBuf,
         extension: Option<String>,
         mime: Option<String>,
     },
     InspectProperties {
-        protocol_version: u32,
         path: PathBuf,
     },
     RunAction {
-        protocol_version: u32,
         action_id: String,
         path: PathBuf,
     },
     ExtractEntry {
-        protocol_version: u32,
         archive_path: PathBuf,
         entry_path: String,
     },
@@ -51,100 +48,39 @@ pub enum PluginRequest {
 pub enum PluginResponse {
     Document { document: Box<PreviewDocument> },
     Properties { properties: Vec<PropertyItem> },
-    ActionOk { message: Option<String> },
     ExtractedFile { temp_path: PathBuf },
     Error { message: String },
 }
 
-/// Ergonomic builder for Format plugins producing a [`PreviewDocument`].
-pub struct DocumentBuilder {
-    doc: PreviewDocument,
-}
-
-impl DocumentBuilder {
-    pub fn new(decoder_id: impl Into<String>, title: impl Into<String>, body: PreviewBody) -> Self {
-        Self {
-            doc: PreviewDocument {
-                title: title.into(),
-                subtitle: None,
-                decoder_id: decoder_id.into(),
-                body,
-                properties: Vec::new(),
-                actions: Vec::new(),
-            },
+/// Standard `RenderFormat` request dispatcher for any [`Decoder`] implementation.
+pub fn dispatch_decoder_request<D: Decoder>(decoder: &D, req: PluginRequest) -> PluginResponse {
+    match req {
+        PluginRequest::RenderFormat { path, .. } => {
+            let probe = match FileProbe::from_path(&path) {
+                Ok(p) => p,
+                Err(err) => {
+                    return PluginResponse::Error {
+                        message: err.to_string(),
+                    };
+                }
+            };
+            if !decoder.can_handle(&probe) {
+                return PluginResponse::Error {
+                    message: format!("plugin `{}` cannot handle target", decoder.id()),
+                };
+            }
+            match decoder.decode(&probe, &CancelToken::new()) {
+                Ok(doc) => PluginResponse::Document {
+                    document: Box::new(doc),
+                },
+                Err(err) => PluginResponse::Error {
+                    message: err.to_string(),
+                },
+            }
         }
-    }
-
-    pub fn subtitle(mut self, subtitle: impl Into<String>) -> Self {
-        self.doc.subtitle = Some(subtitle.into());
-        self
-    }
-
-    pub fn property(mut self, label: impl Into<String>, value: impl Into<String>) -> Self {
-        self.doc.properties.push(PropertyItem::new(label, value));
-        self
-    }
-
-    pub fn action(
-        mut self,
-        id: impl Into<String>,
-        label: impl Into<String>,
-        shortcut_hint: Option<String>,
-    ) -> Self {
-        let mut act = PreviewAction::new(id, label);
-        if let Some(hint) = shortcut_hint {
-            act = act.with_shortcut(hint);
-        }
-        self.doc.actions.push(act);
-        self
-    }
-
-    pub fn context_menu_action(
-        mut self,
-        id: impl Into<String>,
-        label: impl Into<String>,
-        shortcut_hint: Option<String>,
-    ) -> Self {
-        let mut act = PreviewAction::new(id, label)
-            .with_placement(glimpse_core::ActionPlacement::ContextMenu);
-        if let Some(hint) = shortcut_hint {
-            act = act.with_shortcut(hint);
-        }
-        self.doc.actions.push(act);
-        self
-    }
-
-    pub fn build(self) -> PreviewDocument {
-        self.doc
-    }
-
-    pub fn into_response(self) -> PluginResponse {
-        PluginResponse::Document {
-            document: Box::new(self.doc),
-        }
-    }
-}
-
-/// Ergonomic builder for Spotter Inspector plugins returning key-value metadata rows.
-#[derive(Debug, Default)]
-pub struct PropertyListBuilder {
-    items: Vec<PropertyItem>,
-}
-
-impl PropertyListBuilder {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn push(mut self, label: impl Into<String>, value: impl Into<String>) -> Self {
-        self.items.push(PropertyItem::new(label, value));
-        self
-    }
-
-    pub fn into_response(self) -> PluginResponse {
-        PluginResponse::Properties {
-            properties: self.items,
-        }
+        _ => PluginResponse::Error {
+            message: "unsupported plugin request".to_string(),
+        },
     }
 }
 
@@ -172,35 +108,13 @@ where
 /// Encodes a [`PluginResponse`] into Glimpse's fast binary C-ABI v1 wire format:
 /// `[u32 json_len][meta_json][u32 blob_count]([u32 blob_len][raw_bytes])*`
 ///
-/// Large binary buffers (encoded images, font bytes, rasterized PDF PNGs, album art)
-/// are hoisted into raw sidecar blobs so zero base64 or JSON-array overhead is incurred
-/// while metadata remains forward/backward compatible across versions.
+/// Heavy binary payloads are detached via [`PreviewDocument::detach_binary_blobs`] so zero
+/// base64 or JSON-array overhead is incurred across the C-ABI boundary.
 pub fn encode_native_response(mut resp: PluginResponse) -> Result<Vec<u8>, serde_json::Error> {
-    let mut blobs: Vec<Vec<u8>> = Vec::new();
-    if let PluginResponse::Document { document } = &mut resp {
-        match &mut document.body {
-            PreviewBody::Image { encoded_bytes, .. } => {
-                blobs.push(std::mem::take(encoded_bytes));
-            }
-            PreviewBody::Font { font_bytes, .. } => {
-                if let Some(bytes) = font_bytes.as_mut() {
-                    blobs.push(std::mem::take(bytes));
-                }
-            }
-            PreviewBody::Pdf { pages, .. } => {
-                for page in pages.iter_mut() {
-                    blobs.push(std::mem::take(&mut page.png_bytes));
-                }
-            }
-            PreviewBody::Audio {
-                cover_art: Some((_, bytes)),
-                ..
-            } => {
-                blobs.push(std::mem::take(bytes));
-            }
-            _ => {}
-        }
-    }
+    let blobs = match &mut resp {
+        PluginResponse::Document { document } => document.detach_binary_blobs(),
+        _ => Vec::new(),
+    };
 
     let json = serde_json::to_vec(&resp)?;
     let extra_bytes: usize = blobs.iter().map(|b| 4 + b.len()).sum();
@@ -221,6 +135,11 @@ pub fn decode_native_response(bytes: &[u8]) -> Result<PluginResponse, String> {
         return Err("native plugin response truncated".to_string());
     }
     let json_len = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
+    if json_len > MAX_NATIVE_JSON_BYTES {
+        return Err(format!(
+            "native plugin JSON payload {json_len} exceeds limit ({MAX_NATIVE_JSON_BYTES})"
+        ));
+    }
     let json_end = 4usize
         .checked_add(json_len)
         .filter(|&e| e + 4 <= bytes.len())
@@ -234,8 +153,15 @@ pub fn decode_native_response(bytes: &[u8]) -> Result<PluginResponse, String> {
         bytes[json_end + 2],
         bytes[json_end + 3],
     ]) as usize;
+    if blob_count > MAX_NATIVE_BLOB_COUNT {
+        return Err(format!(
+            "native plugin blob count {blob_count} exceeds limit ({MAX_NATIVE_BLOB_COUNT})"
+        ));
+    }
+
     let mut cursor = json_end + 4;
     let mut blobs = Vec::with_capacity(blob_count);
+    let mut total_blob_bytes = 0usize;
     for _ in 0..blob_count {
         if cursor + 4 > bytes.len() {
             return Err("truncated blob header in native plugin response".to_string());
@@ -247,6 +173,12 @@ pub fn decode_native_response(bytes: &[u8]) -> Result<PluginResponse, String> {
             bytes[cursor + 3],
         ]) as usize;
         cursor += 4;
+        total_blob_bytes = total_blob_bytes.saturating_add(len);
+        if total_blob_bytes > MAX_NATIVE_TOTAL_BLOB_BYTES {
+            return Err(format!(
+                "native plugin total blob size {total_blob_bytes} exceeds limit ({MAX_NATIVE_TOTAL_BLOB_BYTES})"
+            ));
+        }
         let end = cursor
             .checked_add(len)
             .filter(|&e| e <= bytes.len())
@@ -255,38 +187,13 @@ pub fn decode_native_response(bytes: &[u8]) -> Result<PluginResponse, String> {
         cursor = end;
     }
 
-    let mut blob_iter = blobs.into_iter();
     if let PluginResponse::Document { document } = &mut resp {
-        match &mut document.body {
-            PreviewBody::Image { encoded_bytes, .. } => {
-                if let Some(b) = blob_iter.next() {
-                    *encoded_bytes = b;
-                }
-            }
-            PreviewBody::Font { font_bytes, .. } => {
-                if let Some(target) = font_bytes.as_mut()
-                    && let Some(b) = blob_iter.next()
-                {
-                    *target = b;
-                }
-            }
-            PreviewBody::Pdf { pages, .. } => {
-                for page in pages.iter_mut() {
-                    if let Some(b) = blob_iter.next() {
-                        page.png_bytes = b;
-                    }
-                }
-            }
-            PreviewBody::Audio {
-                cover_art: Some((_, bytes)),
-                ..
-            } => {
-                if let Some(b) = blob_iter.next() {
-                    *bytes = b;
-                }
-            }
-            _ => {}
-        }
+        document.reattach_binary_blobs(blobs)?;
+    } else if !blobs.is_empty() {
+        return Err(format!(
+            "unexpected {} trailing blobs for non-document native plugin response",
+            blobs.len()
+        ));
     }
 
     Ok(resp)
@@ -383,52 +290,42 @@ macro_rules! export_native_plugin {
     };
 }
 
+/// Zero-boilerplate native plugin export macro for standard [`Decoder`] plugins.
+#[macro_export]
+macro_rules! export_decoder_plugin {
+    ($decoder_expr:expr) => {
+        fn __glimpse_handle(req: $crate::PluginRequest) -> $crate::PluginResponse {
+            let decoder = $decoder_expr;
+            $crate::dispatch_decoder_request(&decoder, req)
+        }
+
+        $crate::export_native_plugin!(__glimpse_handle);
+    };
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn builders_produce_valid_protocol_responses() {
-        let doc_resp = DocumentBuilder::new(
-            "community.sample",
-            "hello.custom",
-            PreviewBody::PropertyCard {
-                heading: "Custom Preview".into(),
-                summary: Some("Built via glimpse-plugin-sdk".into()),
-            },
-        )
-        .subtitle("Custom · 1 KB")
-        .property("Author", "Glimpse")
-        .action("copy_raw", "Copy Raw", None)
-        .into_response();
-
-        let json = serde_json::to_string(&doc_resp).unwrap();
-        let decoded: PluginResponse = serde_json::from_str(&json).unwrap();
-        assert!(matches!(decoded, PluginResponse::Document { .. }));
-
-        let props_resp = PropertyListBuilder::new()
-            .push("SHA-256", "abc123")
-            .into_response();
-        assert!(
-            matches!(props_resp, PluginResponse::Properties { properties } if properties.len() == 1)
-        );
-    }
-
-    #[test]
     fn native_wire_frame_preserves_raw_image_bytes_without_json_bloat() {
         let payload = vec![0x89u8, 0x50, 0x4E, 0x47, 0xDE, 0xAD, 0xBE, 0xEF];
-        let resp = DocumentBuilder::new(
-            "official.image",
-            "demo.png",
-            PreviewBody::Image {
-                width: Some(16),
-                height: Some(16),
-                format: ImageFormatKind::Png,
-                encoded_bytes: payload.clone(),
-                source_note: None,
-            },
-        )
-        .into_response();
+        let resp = PluginResponse::Document {
+            document: Box::new(PreviewDocument {
+                title: "demo.png".into(),
+                subtitle: None,
+                decoder_id: "official.image".into(),
+                body: PreviewBody::Image {
+                    width: Some(16),
+                    height: Some(16),
+                    format: ImageFormatKind::Png,
+                    encoded_bytes: payload.clone(),
+                    source_note: None,
+                },
+                properties: Vec::new(),
+                actions: Vec::new(),
+            }),
+        };
 
         let wire = encode_native_response(resp).unwrap();
         let decoded = decode_native_response(&wire).unwrap();

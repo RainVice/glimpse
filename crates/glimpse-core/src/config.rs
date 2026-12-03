@@ -16,15 +16,6 @@ pub struct AppConfig {
     /// Number of adjacent sibling files cached by the background preloader.
     #[serde(default = "default_preloader_capacity")]
     pub preloader_capacity: usize,
-    /// Maximum text bytes read into memory for quick preview before truncating.
-    #[serde(default = "default_max_text_preview_bytes")]
-    pub max_text_preview_bytes: usize,
-    /// Remember window size & position when pinned.
-    #[serde(default = "default_true")]
-    pub remember_pinned_bounds: bool,
-    /// File extensions explicitly ignored by the global trigger.
-    #[serde(default)]
-    pub ignored_extensions: Vec<String>,
 }
 
 const fn default_idle_exit_secs() -> u64 {
@@ -35,23 +26,12 @@ const fn default_preloader_capacity() -> usize {
     4
 }
 
-const fn default_max_text_preview_bytes() -> usize {
-    512 * 1024
-}
-
-const fn default_true() -> bool {
-    true
-}
-
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
             language: None,
             idle_exit_secs: default_idle_exit_secs(),
             preloader_capacity: default_preloader_capacity(),
-            max_text_preview_bytes: default_max_text_preview_bytes(),
-            remember_pinned_bounds: true,
-            ignored_extensions: Vec::new(),
         }
     }
 }
