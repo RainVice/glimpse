@@ -138,7 +138,7 @@ impl GlimpseViewer {
         );
         let is_html = matches!(active_doc.map(|d| &d.body), Some(PreviewBody::Html { .. }));
         let is_text_or_source = active_doc.is_some_and(|d| self.active_source_text(d).is_some());
-        let can_format_source = active_doc.is_some_and(|d| self.active_format_kind(d).is_some());
+        let can_format_source = active_doc.is_some_and(|d| self.can_format_active_source(d));
 
         let pdf_pages_len = match active_doc.map(|d| &d.body) {
             Some(PreviewBody::Pdf { pages, .. }) => pages.len(),
@@ -357,8 +357,13 @@ impl GlimpseViewer {
                 let mut fmt_btn = Button::new("format-source-toggle")
                     .xsmall()
                     .icon(Icon::new(IconName::Code).w(px(13.0)).h(px(13.0)))
-                    .label(s.format_short)
+                    .label(if self.surface.text.formatting_in_progress {
+                        s.text_formatting
+                    } else {
+                        s.format_short
+                    })
                     .tooltip(s.tip_format_code)
+                    .disabled(self.surface.text.formatting_in_progress)
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.toggle_format_source(window, cx);
                     }));
@@ -421,6 +426,8 @@ impl GlimpseViewer {
         if is_zoomable {
             let active_zoom = if is_pdf {
                 self.surface.pdf.zoom_percent
+            } else if self.surface.image.use_webview_svg {
+                self.webview.svg_zoom_percent()
             } else {
                 self.surface.image.stage.zoom_percent
             };
@@ -968,6 +975,96 @@ impl GlimpseViewer {
         )
     }
 
+    fn render_goto_line_bar(&self, cx: &mut Context<Self>) -> Div {
+        let s = self.locale.strings();
+        let muted = cx.theme().muted_foreground;
+        let total_lines = self
+            .surface
+            .text
+            .prepared
+            .as_ref()
+            .map(|p| p.line_count())
+            .or_else(|| {
+                self.active_doc()
+                    .and_then(|d| self.active_source_text(d))
+                    .map(|(c, _)| c.lines().count().max(1))
+            })
+            .unwrap_or(1);
+
+        let input_box = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .w(px(220.0))
+            .px_2()
+            .py(px(2.0))
+            .gap_1()
+            .rounded_lg()
+            .bg(cx.theme().secondary.opacity(0.55))
+            .border_1()
+            .border_color(cx.theme().border.opacity(0.65))
+            .child(
+                div().flex_1().min_w(px(0.0)).child(
+                    Input::new(&self.goto_line.input)
+                        .small()
+                        .appearance(false)
+                        .cleanable(true),
+                ),
+            );
+
+        island_card(cx)
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .w_full()
+            .px_3()
+            .py(px(5.0))
+            .gap_2()
+            .flex_shrink_0()
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(s.goto_line_label),
+                    )
+                    .child(input_box)
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(muted)
+                            .child(format!("(1..={total_lines})")),
+                    )
+                    .child(
+                        Button::new("goto-line-submit")
+                            .primary()
+                            .xsmall()
+                            .label(s.goto_line_label)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.submit_goto_line(window, cx);
+                            })),
+                    ),
+            )
+            .child(
+                toolbar_icon_btn(
+                    "close-goto-line",
+                    IconName::Close,
+                    s.tip_close,
+                    false,
+                    false,
+                    cx,
+                )
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.close_goto_line_bar(window, cx);
+                })),
+            )
+    }
+
     fn render_lightbox_overlay(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let lb = self.surface.lightbox.as_ref()?;
         let lb_bounds = lb.stage.bounds.clone();
@@ -1107,6 +1204,8 @@ impl Render for GlimpseViewer {
             });
         }
 
+        self.ensure_svg_rasterized(window, cx);
+
         let header_island = self.render_header_island(window, cx);
         let workspace = self.render_workspace_islands(cx);
 
@@ -1129,6 +1228,7 @@ impl Render for GlimpseViewer {
             .on_action(cx.listener(Self::on_prev_file))
             .on_action(cx.listener(Self::on_next_file))
             .on_action(cx.listener(Self::on_toggle_search))
+            .on_action(cx.listener(Self::on_goto_line))
             .on_action(cx.listener(Self::on_copy_current))
             .on_action(cx.listener(Self::on_select_all))
             .on_action(cx.listener(Self::on_toggle_spotter))
@@ -1164,6 +1264,10 @@ impl Render for GlimpseViewer {
 
         if self.search.show {
             root = root.child(self.render_search_bar(cx));
+        }
+
+        if self.goto_line.show {
+            root = root.child(self.render_goto_line_bar(cx));
         }
 
         root = root.child(workspace);

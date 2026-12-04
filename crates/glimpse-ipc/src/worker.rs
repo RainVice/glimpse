@@ -3,7 +3,7 @@ use std::{
     path::PathBuf,
 };
 
-use glimpse_core::{PreviewDocument, PreviewErrorInfo};
+use glimpse_core::{PreviewDocument, PreviewErrorInfo, StyledSpan};
 use serde::{Deserialize, Serialize};
 
 use crate::{IpcError, read_frame, write_frame};
@@ -35,6 +35,11 @@ pub enum WorkerRequest {
         archive_path: PathBuf,
         entry_path: String,
     },
+    FormatSource {
+        content: String,
+        language_hint: Option<String>,
+        file_name: String,
+    },
     ReloadPlugins,
     Shutdown,
 }
@@ -48,6 +53,10 @@ pub enum WorkerResponse {
     },
     ExtractedFile {
         temp_path: PathBuf,
+    },
+    FormattedSource {
+        content: String,
+        highlighted_lines: Option<Vec<Vec<StyledSpan>>>,
     },
     Ok,
     Error {

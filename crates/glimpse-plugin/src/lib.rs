@@ -2,18 +2,22 @@ pub mod installer;
 #[cfg(feature = "runtime")]
 pub mod runtime;
 
-use std::path::PathBuf;
 #[cfg(feature = "runtime")]
-use std::{collections::HashMap, fs, path::Path};
+use std::collections::HashMap;
+use std::{
+    collections::HashSet,
+    fs,
+    path::{Path, PathBuf},
+};
 
 #[cfg(feature = "runtime")]
 use anyhow::{Result, bail};
-use glimpse_core::PluginManifest;
 #[cfg(feature = "runtime")]
 use glimpse_core::{
-    CancelToken, DecoderRegistry, FileProbe, PluginKind, PreviewBody, PreviewDocument,
-    PreviewErrorInfo, PropertyItem,
+    CancelToken, DecoderRegistry, FileProbe, PreviewBody, PreviewDocument, PreviewErrorInfo,
+    PropertyItem,
 };
+use glimpse_core::{PluginKind, PluginManifest, normalize_language_tokens};
 #[cfg(feature = "runtime")]
 use glimpse_plugin_sdk::{PluginRequest, PluginResponse};
 #[cfg(feature = "runtime")]
@@ -25,6 +29,69 @@ pub use installer::{
 };
 #[cfg(feature = "runtime")]
 pub use runtime::{PluginHost, PluginLifecycleHook};
+
+/// Lightweight manifest-only summary of installed [`PluginKind::Formatter`] plugins so slim
+/// `glimpse-viewer` knows which source files can be formatted without loading `wasmi`/`libloading`.
+#[derive(Debug, Clone, Default)]
+pub struct FormatterCapabilities {
+    pub extensions: HashSet<String>,
+    pub has_catch_all: bool,
+}
+
+impl FormatterCapabilities {
+    /// Returns `true` when at least one installed formatter plugin declares support for the
+    /// active document's extension, detected language, or sniffed syntax.
+    pub fn supports(&self, language_hint: Option<&str>, file_name: &str, content: &str) -> bool {
+        if content.trim().is_empty() {
+            return false;
+        }
+        if self.has_catch_all {
+            return true;
+        }
+        if self.extensions.is_empty() {
+            return false;
+        }
+        normalize_language_tokens(language_hint, file_name, content)
+            .iter()
+            .any(|tok| self.extensions.contains(tok))
+    }
+}
+
+/// Scans `plugins_dir` manifests purely on disk (zero plugin code loaded) to discover all source
+/// extensions supported by installed [`PluginKind::Formatter`] plugins.
+pub fn scan_formatter_capabilities(plugins_dir: &Path) -> FormatterCapabilities {
+    let mut caps = FormatterCapabilities::default();
+    let Ok(entries) = fs::read_dir(plugins_dir) else {
+        return caps;
+    };
+    for entry in entries.flatten() {
+        let root_dir = entry.path();
+        if !root_dir.is_dir() {
+            continue;
+        }
+        let manifest_path = root_dir.join("manifest.toml");
+        if !manifest_path.is_file() {
+            continue;
+        }
+        let Ok(raw) = fs::read_to_string(&manifest_path) else {
+            continue;
+        };
+        let Ok(manifest) = PluginManifest::from_toml_str(&raw) else {
+            continue;
+        };
+        if manifest.kind != PluginKind::Formatter {
+            continue;
+        }
+        if manifest.extensions.is_empty() {
+            caps.has_catch_all = true;
+        } else {
+            for ext in manifest.extensions {
+                caps.extensions.insert(ext);
+            }
+        }
+    }
+    caps
+}
 
 /// Metadata record for an installed plugin discovered purely by reading its
 /// `manifest.toml` — no plugin code is loaded or executed during discovery.
@@ -527,6 +594,84 @@ impl PluginRegistry {
             }
         }
         extra
+    }
+
+    /// Returns enabled [`PluginKind::Formatter`] plugins matching the given language hint,
+    /// filename, or sniffed source content, ordered by descending priority.
+    pub fn match_formatters(
+        &self,
+        language_hint: Option<&str>,
+        file_name: &str,
+        content: &str,
+    ) -> Vec<&InstalledPlugin> {
+        let tokens = normalize_language_tokens(language_hint, file_name, content);
+        let mut matches: Vec<&InstalledPlugin> = self
+            .plugins
+            .iter()
+            .filter(|plugin| {
+                plugin.enabled
+                    && plugin.manifest.kind == PluginKind::Formatter
+                    && (plugin.manifest.extensions.is_empty()
+                        || tokens
+                            .iter()
+                            .any(|tok| plugin.manifest.extensions.contains(tok)))
+            })
+            .collect();
+        matches.sort_by_key(|plugin| std::cmp::Reverse(plugin.manifest.priority));
+        matches
+    }
+
+    /// Formats `content` using the highest-priority matching [`PluginKind::Formatter`] plugin.
+    pub fn try_format_source(
+        &self,
+        host: &PluginHost,
+        content: &str,
+        language_hint: Option<&str>,
+        file_name: &str,
+        cancel: &CancelToken,
+    ) -> Result<Option<String>> {
+        let req = PluginRequest::FormatSource {
+            content: content.to_string(),
+            language_hint: language_hint.map(str::to_string),
+            file_name: file_name.to_string(),
+        };
+        let mut last_error: Option<PreviewErrorInfo> = None;
+
+        for plugin in self.match_formatters(language_hint, file_name, content) {
+            match host.invoke(plugin, &req, cancel) {
+                Ok(PluginResponse::FormattedSource { content }) => return Ok(Some(content)),
+                Ok(PluginResponse::Error { message }) => {
+                    warn!(plugin = %plugin.manifest.id, error = %message, "formatter plugin returned error");
+                    last_error = Some(PreviewErrorInfo::from_plugin(
+                        &plugin.manifest,
+                        message.clone(),
+                        format!(
+                            "Formatter plugin `{}` ({} v{}) failed formatting `{file_name}`:\n{message}",
+                            plugin.manifest.name, plugin.manifest.id, plugin.manifest.version
+                        ),
+                    ));
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    warn!(plugin = %plugin.manifest.id, error = %err, "formatter plugin invocation failed");
+                    last_error = Some(PreviewErrorInfo::from_plugin(
+                        &plugin.manifest,
+                        err.to_string(),
+                        format!(
+                            "Formatter plugin `{}` failed formatting `{file_name}`:\n{err:#}",
+                            plugin.manifest.id
+                        ),
+                    ));
+                }
+            }
+        }
+        if let Some(info) = last_error {
+            return Err(PluginDecodeError {
+                info: Box::new(info),
+            }
+            .into());
+        }
+        Ok(None)
     }
 
     pub fn list(&self) -> &[InstalledPlugin] {

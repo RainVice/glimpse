@@ -33,7 +33,7 @@ use crate::{
         folder_view::{FolderViewProps, render_folder_view},
         font_view::{FontViewProps, render_font_view},
         html_view::{HtmlCallbacks, HtmlViewMode, HtmlViewProps, render_html_view},
-        image_view::{ImageStageCallbacks, ImageViewProps, render_image_view},
+        image_view::{ImageStageCallbacks, ImageViewProps, PreparedImageRef, render_image_view},
         markdown_view::{
             MarkdownCallbacks, MarkdownViewProps, render_markdown_view, render_toc_island,
         },
@@ -49,6 +49,71 @@ use crate::{
 };
 
 impl GlimpseViewer {
+    /// Shared source-code renderer used uniformly by `PreviewBody::Text`, Markdown Source mode,
+    /// and HTML Source mode (zero redundant prop forwarding across views).
+    #[allow(clippy::too_many_arguments)]
+    fn render_source_text_view(
+        &self,
+        doc: &PreviewDocument,
+        content: &str,
+        encoding: &str,
+        language_hint: Option<&str>,
+        highlighted_lines: Option<&[Vec<glimpse_core::StyledSpan>]>,
+        truncated: bool,
+        total_bytes: u64,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let s = self.locale.strings();
+        let (display_content, display_hl) = self
+            .active_source_text(doc)
+            .unwrap_or((content, highlighted_lines));
+        let e_fmt = cx.weak_entity();
+        let e_goto = cx.weak_entity();
+        let e_zoom = cx.weak_entity();
+
+        render_text_view(
+            TextViewProps {
+                content: display_content,
+                encoding,
+                language_hint,
+                highlighted_lines: display_hl,
+                prepared: self.surface.text.prepared.as_ref(),
+                truncated,
+                total_bytes,
+                format_active: self.surface.text.format_enabled,
+                formatting_in_progress: self.surface.text.formatting_in_progress,
+                is_minified: self.is_active_source_minified(doc),
+                can_format: self.can_format_active_source(doc),
+                font_size: self.prefs.text_font_size,
+                highlighted_jump_line: self.surface.text.highlighted_jump_line,
+                search: &self.search.matcher,
+                active_match_line: self.active_search_target_index(),
+                word_wrap: self.prefs.word_wrap,
+                show_minimap: self.prefs.show_minimap,
+                scroll_handle: &self.surface.text.scroll_handle,
+                selection_handles: &self.surface.selection_handles,
+                minimap_drag_grab_y: &self.surface.text.minimap_drag_grab_y,
+                on_toggle_format: Some(Box::new(move |_, window, cx| {
+                    if let Some(view) = e_fmt.upgrade() {
+                        view.update(cx, |this, cx| this.toggle_format_source(window, cx));
+                    }
+                })),
+                on_open_goto_line: Some(Box::new(move |_, window, cx| {
+                    if let Some(view) = e_goto.upgrade() {
+                        view.update(cx, |this, cx| this.open_goto_line_bar(window, cx));
+                    }
+                })),
+                on_text_zoom: Some(Box::new(move |delta, _window, cx| {
+                    if let Some(view) = e_zoom.upgrade() {
+                        view.update(cx, |this, cx| this.adjust_text_font_size(delta, cx));
+                    }
+                })),
+                strings: s,
+            },
+            cx,
+        )
+    }
+
     /// Renders a single decoded `PreviewDocument` body (shared between primary and split right pane),
     /// protected by a panic-catching UI Error Boundary so unexpected view bugs display the
     /// Error Diagnostic Panel instead of terminating the preview window.
@@ -84,33 +149,16 @@ impl GlimpseViewer {
                 highlighted_lines,
                 truncated,
                 total_bytes,
-            } => {
-                let (display_content, display_hl) = self
-                    .active_source_text(doc)
-                    .unwrap_or((content.as_str(), highlighted_lines.as_deref()));
-                render_text_view(
-                    TextViewProps {
-                        content: display_content,
-                        encoding,
-                        language_hint: language_hint.as_deref(),
-                        highlighted_lines: display_hl,
-                        prepared: self.surface.text.prepared.as_ref(),
-                        truncated: *truncated,
-                        total_bytes: *total_bytes,
-                        format_active: self.surface.text.format_enabled,
-                        is_minified: self.is_active_source_minified(doc),
-                        search: &self.search.matcher,
-                        active_match_line: self.active_search_target_index(),
-                        word_wrap: self.prefs.word_wrap,
-                        show_minimap: self.prefs.show_minimap,
-                        scroll_handle: &self.surface.text.scroll_handle,
-                        selection_handles: &self.surface.selection_handles,
-                        minimap_drag_grab_y: &self.surface.text.minimap_drag_grab_y,
-                        strings: s,
-                    },
-                    cx,
-                )
-            }
+            } => self.render_source_text_view(
+                doc,
+                content,
+                encoding,
+                language_hint.as_deref(),
+                highlighted_lines.as_deref(),
+                *truncated,
+                *total_bytes,
+                cx,
+            ),
             PreviewBody::Image {
                 width,
                 height,
@@ -122,11 +170,31 @@ impl GlimpseViewer {
                 let e_down = cx.weak_entity();
                 let e_move = cx.weak_entity();
                 let e_up = cx.weak_entity();
+                let (eff_w, eff_h) = if self.surface.image.parsed_svg.is_some()
+                    && self.surface.image.rotation_quarters % 2 == 1
+                {
+                    (*height, *width)
+                } else {
+                    (*width, *height)
+                };
+                let prepared_img = self
+                    .surface
+                    .image
+                    .rendered_svg
+                    .as_ref()
+                    .map(PreparedImageRef::Rendered)
+                    .or_else(|| {
+                        self.surface
+                            .image
+                            .cached_image
+                            .as_ref()
+                            .map(PreparedImageRef::Encoded)
+                    });
                 render_image_view(
                     ImageViewProps {
-                        cached_image: self.surface.image.cached_image.as_ref(),
-                        width: *width,
-                        height: *height,
+                        cached_image: prepared_img,
+                        width: eff_w,
+                        height: eff_h,
                         stage: &self.surface.image.stage,
                         show_checkerboard: self.prefs.image_checkerboard,
                         use_webview_svg: self.surface.image.use_webview_svg,
@@ -191,29 +259,30 @@ impl GlimpseViewer {
                 source_highlighted_lines,
                 truncated,
             } => {
+                if self.surface.rich.markdown_source_mode {
+                    return self.render_source_text_view(
+                        doc,
+                        raw_markdown,
+                        "UTF-8",
+                        Some("Markdown"),
+                        source_highlighted_lines.as_deref(),
+                        *truncated,
+                        raw_markdown.len() as u64,
+                        cx,
+                    );
+                }
                 let e_copy = cx.weak_entity();
                 let e_img = cx.weak_entity();
                 let e_mermaid = cx.weak_entity();
                 render_markdown_view(
                     MarkdownViewProps {
                         blocks,
-                        raw_source: raw_markdown,
-                        source_language_hint: Some("Markdown"),
-                        source_highlighted_lines: source_highlighted_lines.as_deref(),
-                        prepared_source: self.surface.text.prepared.as_ref(),
                         truncated: *truncated,
                         search: &self.search.matcher,
                         active_match_index: self.active_search_target_index(),
-                        source_mode: self.surface.rich.markdown_source_mode,
-                        word_wrap: self.prefs.word_wrap,
-                        show_minimap: self.prefs.show_minimap,
-                        format_active: false,
-                        is_minified: false,
                         active_heading_block: self.surface.rich.active_heading_block,
                         scroll_handle: &self.surface.rich.rich_scroll_handle,
-                        text_scroll_handle: &self.surface.text.scroll_handle,
                         selection_handles: &self.surface.selection_handles,
-                        minimap_drag_grab_y: &self.surface.text.minimap_drag_grab_y,
                         inline_images: &self.surface.rich.inline_images,
                         mermaid_source_blocks: &self.surface.rich.mermaid_source_blocks,
                         strings: s,
@@ -265,34 +334,34 @@ impl GlimpseViewer {
                 truncated,
                 ..
             } => {
+                if self.surface.rich.html_mode == HtmlViewMode::Source {
+                    return self.render_source_text_view(
+                        doc,
+                        raw_html,
+                        "UTF-8",
+                        Some("HTML"),
+                        source_highlighted_lines.as_deref(),
+                        *truncated,
+                        raw_html.len() as u64,
+                        cx,
+                    );
+                }
                 let e_copy = cx.weak_entity();
                 let e_img = cx.weak_entity();
                 let wv_bounds = self.surface.rich.webview_bounds.clone();
-                let (display_html, display_hl) = self
-                    .active_source_text(doc)
-                    .unwrap_or((raw_html.as_str(), source_highlighted_lines.as_deref()));
                 render_html_view(
                     HtmlViewProps {
                         blocks,
-                        raw_html: display_html,
-                        source_highlighted_lines: display_hl,
-                        prepared_source: self.surface.text.prepared.as_ref(),
                         link_url: link_url.as_deref(),
                         truncated: *truncated,
                         search: &self.search.matcher,
                         active_match_index: self.active_search_target_index(),
                         mode: self.surface.rich.html_mode,
-                        word_wrap: self.prefs.word_wrap,
-                        show_minimap: self.prefs.show_minimap,
-                        format_active: self.surface.text.format_enabled,
-                        is_minified: self.is_active_source_minified(doc),
                         webview_supported: NativeWebViewHost::is_supported(),
                         webview_error: self.webview.last_error(),
                         active_heading_block: self.surface.rich.active_heading_block,
                         scroll_handle: &self.surface.rich.rich_scroll_handle,
-                        text_scroll_handle: &self.surface.text.scroll_handle,
                         selection_handles: &self.surface.selection_handles,
-                        minimap_drag_grab_y: &self.surface.text.minimap_drag_grab_y,
                         inline_images: &self.surface.rich.inline_images,
                         strings: s,
                     },
@@ -874,8 +943,14 @@ impl GlimpseViewer {
                         .item(
                             PopupMenuItem::new(s.ctx_zoom_100).on_click(move |_, _window, cx| {
                                 v3.update(cx, |this, cx| {
-                                    this.surface.image.stage.zoom_percent = Some(100);
-                                    this.surface.image.stage.pan = (0.0, 0.0);
+                                    if this.surface.image.use_webview_svg {
+                                        this.webview.eval_script(
+                                            "window.__glimpseSvg && window.__glimpseSvg.setZoomPercent(100);",
+                                        );
+                                    } else {
+                                        this.surface.image.stage.zoom_percent = Some(100);
+                                        this.surface.image.stage.pan = (0.0, 0.0);
+                                    }
                                     cx.notify();
                                 });
                             }),
@@ -1234,6 +1309,7 @@ impl GlimpseViewer {
                     .unwrap_or_else(|| PathBuf::from("."));
                 let e_toggle = cx.weak_entity();
                 let e_select = cx.weak_entity();
+                let e_sort = cx.weak_entity();
                 let empty_search = SearchMatcher::default();
                 let tree_search = if has_split {
                     &empty_search
@@ -1248,6 +1324,7 @@ impl GlimpseViewer {
                         expanded_dirs: &self.container.expanded_folder_dirs,
                         selected_file: self.split.selected_file.as_deref(),
                         compact_sidebar: has_split,
+                        sort: self.container.folder_sort,
                         file_count: *file_count,
                         dir_count: *dir_count,
                         total_bytes: *total_bytes,
@@ -1274,6 +1351,14 @@ impl GlimpseViewer {
                                 });
                             }
                         })
+                    },
+                    move |col, _window, cx| {
+                        if let Some(view) = e_sort.upgrade() {
+                            view.update(cx, |this, cx| {
+                                this.container.folder_sort = this.container.folder_sort.toggle(col);
+                                cx.notify();
+                            });
+                        }
                     },
                     cx,
                 );

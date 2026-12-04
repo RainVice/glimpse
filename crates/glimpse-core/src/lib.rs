@@ -28,6 +28,7 @@ pub use plugin::{ManifestError, PluginKind, PluginManifest, PluginPermission, Pl
 pub use probe::{FileProbe, PROBE_HEADER_LEN, ProbeError};
 pub use util::{
     absolutize_path, configure_no_window, default_plugins_dir, extract_html_attr,
-    looks_like_mermaid, parse_svg_dimensions, parse_svg_viewbox, portable_root_dir,
-    resolve_local_asset_path, resolve_sibling_binary,
+    is_likely_minified, looks_like_mermaid, normalize_language_tokens, parse_svg_dimensions,
+    parse_svg_viewbox, portable_root_dir, resolve_local_asset_path, resolve_sibling_binary,
+    svg_requires_browser_renderer,
 };

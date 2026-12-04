@@ -11,6 +11,8 @@ pub enum PluginKind {
     Format,
     /// Extracts deep metadata for the Spotter (`I`) inspector panel.
     Inspector,
+    /// Pretty-prints or formats source code on demand inside `glimpse-worker`.
+    Formatter,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

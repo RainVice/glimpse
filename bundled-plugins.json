@@ -55,6 +55,12 @@
       "crate": "glimpse-plugin-audio",
       "dir": "plugins/audio",
       "lib": "glimpse_plugin_audio"
+    },
+    {
+      "id": "dev.glimpse.formatter",
+      "crate": "glimpse-plugin-formatter",
+      "dir": "plugins/formatter",
+      "lib": "glimpse_plugin_formatter"
     }
   ]
 }

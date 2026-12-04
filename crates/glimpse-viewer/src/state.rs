@@ -12,15 +12,22 @@ use std::{
 };
 
 use glimpse_core::{DirectoryEntry, Locale, PreviewCache, PreviewDocument};
+use glimpse_plugin::FormatterCapabilities;
 use gpui_kit::{base::TextSelectionHandle, component::input::InputState, *};
 
 use crate::{
     ipc_queue::AsyncWakeSignal,
     islands::ActivePaneResize,
     views::{
-        SearchMatcher, SearchOptions, archive_view::CachedArchiveTree, html_view::HtmlViewMode,
-        image_view::ImageStageState, markdown_view::LoadedInlineImage, pdf_view::PdfNavTab,
-        table_view::TableSort, text_view::PreparedTextView,
+        SearchMatcher, SearchOptions,
+        archive_view::CachedArchiveTree,
+        folder_view::FolderSort,
+        html_view::HtmlViewMode,
+        image_view::ImageStageState,
+        markdown_view::LoadedInlineImage,
+        pdf_view::PdfNavTab,
+        table_view::TableSort,
+        text_view::{DEFAULT_TEXT_FONT_SIZE, PreparedTextView},
     },
     webview::NativeWebViewHost,
     worker_client::WorkerClient,
@@ -53,6 +60,12 @@ pub struct LightboxState {
 #[derive(Default)]
 pub struct ImageSurfaceState {
     pub cached_image: Option<Arc<Image>>,
+    /// Parsed pure-Rust `usvg` tree for simple SVGs rendered natively inside GPUI (Route B).
+    pub parsed_svg: Option<Arc<ParsedSvg>>,
+    /// Dynamically rasterized `RenderImage` at the active zoom scale × display DPI.
+    pub rendered_svg: Option<Arc<RenderImage>>,
+    /// Cache key `(device_w, device_h, rotation_quarters)` for [`Self::rendered_svg`].
+    pub rendered_svg_key: Option<(u32, u32, u8)>,
     pub stage: ImageStageState,
     pub rotation_quarters: u8,
     pub use_webview_svg: bool,
@@ -101,7 +114,9 @@ pub struct TextSurfaceState {
     pub last_viewport_w: f32,
     pub selected_all: bool,
     pub format_enabled: bool,
+    pub formatting_in_progress: bool,
     pub formatted_cache: Option<(String, Option<Vec<Vec<glimpse_core::StyledSpan>>>)>,
+    pub highlighted_jump_line: Option<usize>,
     pub minimap_drag_grab_y: Rc<Cell<Option<f32>>>,
     pub prepared: Option<PreparedTextView>,
 }
@@ -118,7 +133,9 @@ impl Default for TextSurfaceState {
             last_viewport_w: 0.0,
             selected_all: false,
             format_enabled: false,
+            formatting_in_progress: false,
             formatted_cache: None,
+            highlighted_jump_line: None,
             minimap_drag_grab_y: Rc::new(Cell::new(None)),
             prepared: None,
         }
@@ -234,6 +251,7 @@ impl Default for SplitPreviewState {
 pub struct ContainerTreeState {
     pub folder_children_cache: HashMap<PathBuf, Vec<DirectoryEntry>>,
     pub expanded_folder_dirs: HashSet<PathBuf>,
+    pub folder_sort: FolderSort,
     pub expanded_archive_dirs: HashSet<String>,
     pub cached_archive_tree: Option<CachedArchiveTree>,
 }
@@ -249,10 +267,17 @@ pub struct SearchState {
     pub active_match: usize,
 }
 
+/// Compact inline Go-to-Line (`Ctrl+G` / `Cmd+G`) jump bar state.
+pub struct GoToLineState {
+    pub show: bool,
+    pub input: Entity<InputState>,
+}
+
 /// Persistent user view preferences preserved across file switches.
 pub struct ViewerPreferences {
     pub word_wrap: bool,
     pub show_minimap: bool,
+    pub text_font_size: f32,
     pub image_checkerboard: bool,
     pub show_spotter: bool,
     pub pinned: bool,
@@ -264,6 +289,7 @@ impl Default for ViewerPreferences {
         Self {
             word_wrap: false,
             show_minimap: true,
+            text_font_size: DEFAULT_TEXT_FONT_SIZE,
             image_checkerboard: false,
             show_spotter: false,
             pinned: false,
@@ -279,6 +305,7 @@ pub struct GlimpseViewer {
     pub worker: Arc<WorkerClient>,
     pub preloader_worker: Arc<WorkerClient>,
     pub cache: Arc<PreviewCache>,
+    pub formatter_caps: FormatterCapabilities,
 
     // Process & window lifecycle
     pub serve_mode: bool,
@@ -307,6 +334,7 @@ pub struct GlimpseViewer {
     pub split: SplitPreviewState,
     pub container: ContainerTreeState,
     pub search: SearchState,
+    pub goto_line: GoToLineState,
     pub prefs: ViewerPreferences,
 
     // Native WebView & media channels

@@ -9,7 +9,12 @@ use std::{path::Path, process::Command, sync::mpsc::Receiver};
 use anyhow::{Result, bail};
 use glimpse_core::configure_no_window;
 use windows::Win32::{
-    System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize},
+    Foundation::HANDLE,
+    System::{
+        Memory::{GetProcessHeaps, HEAP_FLAGS, HeapCompact},
+        ProcessStatus::K32EmptyWorkingSet,
+        Threading::{GetCurrentProcess, SetProcessWorkingSetSize},
+    },
     UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL},
 };
 use windows_core::{HSTRING, PCWSTR, w};
@@ -36,10 +41,30 @@ impl PlatformBridge for WindowsPlatform {
     }
 
     fn trim_working_set(&self) {
-        // SAFETY: Passing (usize::MAX, usize::MAX) asks Windows to trim standby pages
-        // from this process's working set cleanly without breaking mapped code or GPU state.
+        // SAFETY: Compact all process heaps so deallocated Rust/CRT/D2D/DirectWrite segments are
+        // decommitted back to the OS, then trim standby pages from the process working set while
+        // keeping the hidden window and GPU device warm for instant (<15ms) reopen.
         unsafe {
-            let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+            let mut stack_heaps = [HANDLE::default(); 32];
+            let count = GetProcessHeaps(&mut stack_heaps) as usize;
+            if count > 0 && count <= stack_heaps.len() {
+                for &heap in &stack_heaps[..count] {
+                    if !heap.is_invalid() {
+                        let _ = HeapCompact(heap, HEAP_FLAGS(0));
+                    }
+                }
+            } else if count > stack_heaps.len() {
+                let mut dyn_heaps = vec![HANDLE::default(); count];
+                let filled = (GetProcessHeaps(&mut dyn_heaps) as usize).min(dyn_heaps.len());
+                for &heap in &dyn_heaps[..filled] {
+                    if !heap.is_invalid() {
+                        let _ = HeapCompact(heap, HEAP_FLAGS(0));
+                    }
+                }
+            }
+            let proc = GetCurrentProcess();
+            let _ = SetProcessWorkingSetSize(proc, usize::MAX, usize::MAX);
+            let _ = K32EmptyWorkingSet(proc);
         }
     }
 

@@ -39,15 +39,16 @@ ChangesAssociations=yes
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Types]
-Name: "full"; Description: "Full installation (Core + all 9 core official plugins)"
-Name: "compact"; Description: "Minimal core installation (Core + Text & Image)"
+Name: "full"; Description: "Full installation (Core + all 10 core official plugins)"
+Name: "compact"; Description: "Minimal core installation (Core + Text, Formatter & Image)"
 Name: "custom"; Description: "Custom installation (choose official plugins)"; Flags: iscustom
 
 [Components]
 Name: "core"; Description: "Glimpse Core (Tray Service, Islands UI Overlay, Plugin Installer, Hex Fallback)"; Types: full compact custom; Flags: fixed
 Name: "plugins"; Description: "Core Official Native Plugins (optional extensions like Table/Design install via .glimpseplugin)"; Types: full
 Name: "plugins\folder"; Description: "Folder Viewer (IDE lazy-loading directory tree + split preview)"; Types: full
-Name: "plugins\text"; Description: "Text & Code Viewer (70+ languages, word wrap, minimap, auto charset)"; Types: full compact
+Name: "plugins\text"; Description: "Text & Code Viewer (200+ languages, 2D virtualization, word wrap, minimap)"; Types: full compact
+Name: "plugins\formatter"; Description: "Code Formatter (JSON/XML/HTML/CSS/JS/TS/SQL/TOML/Rust pretty-print preview)"; Types: full compact
 Name: "plugins\image"; Description: "Image Viewer (EXIF orientation, cursor zoom, pan, rotate, PSD/SVG/GIF/WebP)"; Types: full compact
 Name: "plugins\archive"; Description: "Archive Viewer (ZIP, 7Z, TAR, GZ, BZ2, XZ, ZST, RAR tree + inner preview)"; Types: full
 Name: "plugins\markdown"; Description: "Markdown Viewer (code highlighting, inline images & lightbox, TOC, source)"; Types: full
@@ -74,6 +75,7 @@ Source: "..\..\dist\app\LICENSE-APACHE"; DestDir: "{app}"; Components: core; Fla
 ; so users can see, uninstall, or replace any built-in plugin directly via Tray -> Open Plugins Folder.
 Source: "..\..\dist\app\plugins\dev.glimpse.folder\*"; DestDir: "{localappdata}\Glimpse\plugins\dev.glimpse.folder"; Components: plugins\folder; Flags: ignoreversion recursesubdirs
 Source: "..\..\dist\app\plugins\dev.glimpse.text\*"; DestDir: "{localappdata}\Glimpse\plugins\dev.glimpse.text"; Components: plugins\text; Flags: ignoreversion recursesubdirs
+Source: "..\..\dist\app\plugins\dev.glimpse.formatter\*"; DestDir: "{localappdata}\Glimpse\plugins\dev.glimpse.formatter"; Components: plugins\formatter; Flags: ignoreversion recursesubdirs
 Source: "..\..\dist\app\plugins\dev.glimpse.image\*"; DestDir: "{localappdata}\Glimpse\plugins\dev.glimpse.image"; Components: plugins\image; Flags: ignoreversion recursesubdirs
 Source: "..\..\dist\app\plugins\dev.glimpse.archive\*"; DestDir: "{localappdata}\Glimpse\plugins\dev.glimpse.archive"; Components: plugins\archive; Flags: ignoreversion recursesubdirs
 Source: "..\..\dist\app\plugins\dev.glimpse.markdown\*"; DestDir: "{localappdata}\Glimpse\plugins\dev.glimpse.markdown"; Components: plugins\markdown; Flags: ignoreversion recursesubdirs

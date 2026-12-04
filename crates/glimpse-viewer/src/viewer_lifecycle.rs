@@ -28,7 +28,7 @@ use crate::{
         AsyncIpcQueue, AsyncWakeSignal, extract_raw_window_handle, resolve_navigation_list,
     },
     state::{
-        ContainerTreeState, DocumentSurfaceState, GlimpseViewer, PANE_ARCHIVE_TREE,
+        ContainerTreeState, DocumentSurfaceState, GlimpseViewer, GoToLineState, PANE_ARCHIVE_TREE,
         PANE_FOLDER_TREE, PANE_INSPECTOR, PANE_MD_TOC, PANE_PDF_NAV, PRELOADER_WORKER_IDLE_SECS,
         PRIMARY_WORKER_IDLE_SECS, SearchState, SplitPreviewState, ViewerPreferences,
     },
@@ -52,6 +52,8 @@ impl GlimpseViewer {
         cx: &mut Context<Self>,
     ) -> Self {
         let _ = glimpse_plugin::sync_bundled_plugins_default();
+        let formatter_caps =
+            glimpse_plugin::scan_formatter_capabilities(&glimpse_plugin::default_plugins_dir());
         let config = AppConfig::load();
         let locale = Locale::from_config_or_system(&config);
         let s = locale.strings();
@@ -128,6 +130,18 @@ impl GlimpseViewer {
             }
         });
 
+        let goto_line_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder(s.goto_line_placeholder));
+        let goto_line_sub = cx.subscribe_in(
+            &goto_line_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.submit_goto_line(window, cx);
+                }
+            },
+        );
+
         let font_sample_input =
             cx.new(|cx| InputState::new(window, cx).placeholder(s.font_sample_placeholder));
         let font_sub = cx.subscribe(&font_sample_input, |this, input, event: &InputEvent, cx| {
@@ -157,6 +171,7 @@ impl GlimpseViewer {
             worker,
             preloader_worker,
             cache,
+            formatter_caps,
             serve_mode,
             visible: !hidden_mode,
             in_file_manager,
@@ -191,6 +206,10 @@ impl GlimpseViewer {
                 match_positions: Vec::new(),
                 active_match: 0,
             },
+            goto_line: GoToLineState {
+                show: false,
+                input: goto_line_input,
+            },
             prefs,
             webview: NativeWebViewHost::new(),
             remote_img_tx,
@@ -205,7 +224,7 @@ impl GlimpseViewer {
             status_notice: None,
             error_info: None,
             error_scroll_handle: ScrollHandle::new(),
-            _subscriptions: vec![search_sub, font_sub],
+            _subscriptions: vec![search_sub, goto_line_sub, font_sub],
         };
 
         if !hidden_mode {
@@ -279,6 +298,9 @@ impl GlimpseViewer {
                         this.poll_remote_images(cx);
                         this.sync_scroll_visuals(cx);
                         this.sync_native_webview(window, cx);
+                        if this.webview.take_svg_zoom_dirty() {
+                            cx.notify();
+                        }
                         if this.webview.reap_if_idle(Duration::from_secs(60)) {
                             native_platform().trim_working_set();
                         }
@@ -446,6 +468,7 @@ impl GlimpseViewer {
             DaemonCommand::Close => {
                 if !self.prefs.pinned
                     && !self.search.show
+                    && !self.goto_line.show
                     && !self.is_any_text_input_focused(window, cx)
                 {
                     self.dismiss_or_hide(window, cx);
@@ -481,6 +504,9 @@ impl GlimpseViewer {
                 let s = self.locale.strings();
                 self.search.input.update(cx, |input, cx| {
                     input.set_placeholder(s.search_placeholder, window, cx);
+                });
+                self.goto_line.input.update(cx, |input, cx| {
+                    input.set_placeholder(s.goto_line_placeholder, window, cx);
                 });
                 self.font_sample_input.update(cx, |input, cx| {
                     input.set_placeholder(s.font_sample_placeholder, window, cx);
@@ -557,6 +583,10 @@ impl GlimpseViewer {
         cx: &mut Context<Self>,
     ) {
         let was_hidden = !self.visible;
+        if was_hidden {
+            self.formatter_caps =
+                glimpse_plugin::scan_formatter_capabilities(&glimpse_plugin::default_plugins_dir());
+        }
         self.reveal_generation = self.reveal_generation.wrapping_add(1);
         let reveal_gen = self.reveal_generation;
         self.pending_hide_gen = None;
@@ -574,6 +604,10 @@ impl GlimpseViewer {
         self.search.match_positions.clear();
         self.search.active_match = 0;
         self.search
+            .input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.goto_line.show = false;
+        self.goto_line
             .input
             .update(cx, |input, cx| input.set_value("", window, cx));
 
@@ -618,6 +652,10 @@ impl GlimpseViewer {
         self.search.query = String::new();
         self.search.match_positions = Vec::new();
         self.search.active_match = 0;
+        self.goto_line.show = false;
+        self.goto_line
+            .input
+            .update(cx, |input, cx| input.set_value("", window, cx));
         crate::crash_guard::clear_pending_ui_error();
         crate::crash_guard::set_active_preview_target(None);
         TextSelection::clear(window, cx);

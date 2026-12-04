@@ -7,8 +7,9 @@ use std::{
 
 use glimpse_core::{
     CacheKey, FileProbe, ImageFormatKind, MarkdownBlock, PreviewBody, PreviewDocument, StyledSpan,
+    is_likely_minified, svg_requires_browser_renderer,
 };
-use glimpse_plugin::{default_plugins_dir, install_package};
+use glimpse_plugin::{default_plugins_dir, install_package, scan_formatter_capabilities};
 use gpui_kit::{
     base::{TextSelection, TextSelectionHandle},
     component::ActiveTheme,
@@ -24,13 +25,15 @@ use crate::{
             CachedArchiveTree, collect_all_archive_dirs, default_expanded_archive_dirs,
         },
         html_view::HtmlViewMode,
-        image_view::to_gpui_image_format,
+        image_view::{fit_scale_for_stage, to_gpui_image_format, wrap_rotated_svg},
         markdown_view::count_markdown_selection_handles,
         pdf_view::PdfNavTab,
         text_view::{MAX_TEXT_SELECTION_POOL, PreparedTextView},
     },
     webview::{NativeWebViewHost, build_interactive_svg_html},
 };
+
+const MAX_SVG_RASTER_DIM: f32 = 4096.0;
 
 impl GlimpseViewer {
     pub fn current_path(&self) -> Option<&PathBuf> {
@@ -101,58 +104,122 @@ impl GlimpseViewer {
         Some(raw)
     }
 
-    /// Returns the streaming formatter kind when the active source view supports pretty-printing.
-    pub fn active_format_kind(
-        &self,
-        doc: &PreviewDocument,
-    ) -> Option<crate::formatter::FormatKind> {
-        let (raw, _) = self.raw_source_text(doc)?;
+    /// Returns `true` when an installed [`glimpse_core::PluginKind::Formatter`] plugin declares
+    /// support for the active source preview.
+    pub fn can_format_active_source(&self, doc: &PreviewDocument) -> bool {
+        let Some((raw, _)) = self.raw_source_text(doc) else {
+            return false;
+        };
         let lang_hint = match &doc.body {
             PreviewBody::Text { language_hint, .. } => language_hint.as_deref(),
             PreviewBody::Html { .. } => Some("html"),
             _ => None,
         };
-        crate::formatter::detect_format_kind(lang_hint, &doc.title, raw)
+        self.formatter_caps.supports(lang_hint, &doc.title, raw)
     }
 
     /// Returns `true` when the active source view looks like minified single-line content that can
-    /// be pretty-printed.
+    /// be pretty-printed by an installed Formatter plugin.
     pub fn is_active_source_minified(&self, doc: &PreviewDocument) -> bool {
-        self.active_format_kind(doc).is_some()
+        self.can_format_active_source(doc)
             && self
                 .raw_source_text(doc)
-                .is_some_and(|(raw, _)| crate::formatter::is_likely_minified(raw))
+                .is_some_and(|(raw, _)| is_likely_minified(raw))
     }
 
-    /// Toggles streaming pretty-print formatting for JSON / XML / HTML / CSS source previews.
+    /// Toggles pretty-print formatting via the installed Formatter plugin inside `glimpse-worker`.
     pub fn toggle_format_source(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(doc) = self.active_doc().cloned() else {
             return;
         };
-        let Some(kind) = self.active_format_kind(&doc) else {
+        if !self.can_format_active_source(&doc) {
             return;
-        };
+        }
 
         if self.surface.text.format_enabled {
             self.surface.text.format_enabled = false;
-        } else {
-            if self.surface.text.formatted_cache.is_none()
-                && let Some((raw, _)) = self.raw_source_text(&doc)
-            {
-                self.surface.text.formatted_cache = crate::formatter::format_source(raw, kind);
-            }
-            if self.surface.text.formatted_cache.is_some() {
-                self.surface.text.format_enabled = true;
-            }
+            self.finish_format_toggle(&doc, window, cx);
+            return;
         }
 
+        if self.surface.text.formatted_cache.is_some() {
+            self.surface.text.format_enabled = true;
+            self.finish_format_toggle(&doc, window, cx);
+            return;
+        }
+
+        if self.surface.text.formatting_in_progress {
+            return;
+        }
+        let Some((raw, _)) = self.raw_source_text(&doc) else {
+            return;
+        };
+        let raw_owned = raw.to_string();
+        let lang_hint = match &doc.body {
+            PreviewBody::Text { language_hint, .. } => language_hint.clone(),
+            PreviewBody::Html { .. } => Some("html".to_string()),
+            _ => None,
+        };
+        let file_name = doc.title.clone();
+        let gen_id = self.decode_generation;
+        let split_gen = self.split.decode_generation;
+        let worker = self.worker.clone();
+
+        self.surface.text.formatting_in_progress = true;
+        cx.notify();
+
+        cx.spawn_in(window, async move |weak_self, cx| {
+            let formatted =
+                cx.background_executor()
+                    .spawn(async move {
+                        worker.format_source(&raw_owned, lang_hint.as_deref(), &file_name)
+                    })
+                    .await;
+
+            let _ = weak_self.update_in(cx, |this, window, cx| {
+                if this.decode_generation != gen_id
+                    || this.split.decode_generation != split_gen
+                    || !this.visible
+                {
+                    return;
+                }
+                this.surface.text.formatting_in_progress = false;
+                match formatted {
+                    Ok((content, hl)) => {
+                        this.surface.text.formatted_cache = Some((content, hl));
+                        this.surface.text.format_enabled = true;
+                        if let Some(active) = this.active_doc().cloned() {
+                            this.finish_format_toggle(&active, window, cx);
+                        }
+                    }
+                    Err(err) => {
+                        warn!(error = %err, "formatter plugin failed");
+                        this.status_notice = Some(format!(
+                            "{}: {err}",
+                            this.locale.strings().toast_format_failed
+                        ));
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn finish_format_toggle(
+        &mut self,
+        doc: &PreviewDocument,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.surface
             .text
             .scroll_handle
             .set_offset(point(px(0.0), px(0.0)));
         self.surface.text.last_scroll_x = 0.0;
         self.surface.text.last_scroll_y = 0.0;
-        self.rebuild_selection_handles(&doc, window, cx);
+        self.surface.text.highlighted_jump_line = None;
+        self.rebuild_selection_handles(doc, window, cx);
         self.refresh_search_matches();
         self.rebuild_prepared_text_cache();
         cx.notify();
@@ -172,9 +239,81 @@ impl GlimpseViewer {
         self.surface.text.prepared = built;
     }
 
+    /// Re-rasterizes a simple pure-GPUI SVG (`parsed_svg`) at the exact current display scale ×
+    /// monitor DPI so zooming up to 1600% stays razor-sharp with zero WebView2 overhead and zero
+    /// VRAM leaks (evicts the previous `RenderImage` texture immediately via `window.drop_image`).
+    pub fn ensure_svg_rasterized(&mut self, window: &mut Window, cx: &App) {
+        let Some(parsed) = self.surface.image.parsed_svg.clone() else {
+            return;
+        };
+        let (nat_w, nat_h) = match self.active_doc().map(|d| &d.body) {
+            Some(PreviewBody::Image { width, height, .. }) => {
+                (width.unwrap_or(800).max(1), height.unwrap_or(600).max(1))
+            }
+            _ => return,
+        };
+        let (base_w, base_h) = if self.surface.image.rotation_quarters % 2 == 1 {
+            (nat_h, nat_w)
+        } else {
+            (nat_w, nat_h)
+        };
+
+        let logical_scale = self
+            .surface
+            .image
+            .stage
+            .zoom_percent
+            .map(|pct| pct as f32 / 100.0)
+            .unwrap_or_else(|| {
+                fit_scale_for_stage(base_w, base_h, self.surface.image.stage.bounds.get())
+            });
+        let dpi = window.scale_factor().max(1.0);
+        let mut dev_w = (base_w as f32 * logical_scale * dpi).max(16.0);
+        let mut dev_h = (base_h as f32 * logical_scale * dpi).max(16.0);
+        let clamp = (MAX_SVG_RASTER_DIM / dev_w)
+            .min(MAX_SVG_RASTER_DIM / dev_h)
+            .min(1.0);
+        dev_w = (dev_w * clamp).round().max(16.0);
+        dev_h = (dev_h * clamp).round().max(16.0);
+        let target_w = dev_w as u32;
+        let target_h = dev_h as u32;
+        let rot = self.surface.image.rotation_quarters;
+
+        if let Some((prev_w, prev_h, prev_rot)) = self.surface.image.rendered_svg_key
+            && prev_rot == rot
+            && prev_w.abs_diff(target_w) <= 4
+            && prev_h.abs_diff(target_h) <= 4
+            && self.surface.image.rendered_svg.is_some()
+        {
+            return;
+        }
+
+        let target_size = Size::new(DevicePixels(target_w as i32), DevicePixels(target_h as i32));
+        match cx
+            .svg_renderer()
+            .render_parsed(&parsed, SvgSize::ExactSize(target_size))
+        {
+            Ok(new_render) => {
+                if let Some(old) = self.surface.image.rendered_svg.replace(new_render) {
+                    let _ = window.drop_image(old);
+                }
+                self.surface.image.rendered_svg_key = Some((target_w, target_h, rot));
+            }
+            Err(err) => {
+                warn!(error = %err, "dynamic resvg rasterization failed");
+            }
+        }
+    }
+
     /// Evicts all GPUI-decoded `Image` assets & GPU sprite atlas textures owned by the current
     /// document surface so switching files or hiding to resident standby leaks zero RAM/VRAM.
     pub fn release_surface_images(&mut self, window: &mut Window, cx: &mut App) {
+        if let Some(render_svg) = self.surface.image.rendered_svg.take() {
+            let _ = window.drop_image(render_svg);
+        }
+        self.surface.image.parsed_svg = None;
+        self.surface.image.rendered_svg_key = None;
+
         let mut drop_rendered = |img: Arc<Image>| {
             if let Some(render_img) = img.clone().get_render_image(window, cx) {
                 let _ = window.drop_image(render_img);
@@ -185,6 +324,7 @@ impl GlimpseViewer {
         if let Some(img) = self.surface.image.cached_image.take() {
             drop_rendered(img);
         }
+
         if let Some(img) = self.surface.cached_audio_cover.take() {
             drop_rendered(img);
         }
@@ -262,15 +402,30 @@ impl GlimpseViewer {
                 encoded_bytes,
                 ..
             } => {
-                if *format == ImageFormatKind::Svg && NativeWebViewHost::is_supported() {
-                    let (_, bg_hex) =
-                        crate::webview::hsla_to_bg_rgba_and_hex(cx.theme().background);
-                    self.surface.image.use_webview_svg = true;
-                    self.surface.image.webview_svg_html = Some(build_interactive_svg_html(
-                        encoded_bytes,
-                        self.prefs.image_checkerboard,
-                        &bg_hex,
-                    ));
+                if *format == ImageFormatKind::Svg {
+                    let needs_browser = svg_requires_browser_renderer(encoded_bytes);
+                    if !needs_browser && let Ok(parsed) = cx.svg_renderer().parse_svg(encoded_bytes)
+                    {
+                        // Hybrid Route B (Simple SVG): pure GPUI dynamic resvg rasterization —
+                        // zero WebView2 process/RAM, zero flash, lossless crisp zoom up to 1600%!
+                        self.surface.image.parsed_svg = Some(Arc::new(parsed));
+                        self.surface.image.use_webview_svg = false;
+                    } else if NativeWebViewHost::is_supported() {
+                        // Hybrid Route B (Complex SVG: Mermaid, foreignObject, CSS var/color-mix,
+                        // SMIL/script): zero-flash browser vector stage.
+                        let (_, bg_hex) =
+                            crate::webview::hsla_to_bg_rgba_and_hex(cx.theme().background);
+                        self.surface.image.use_webview_svg = true;
+                        self.surface.image.webview_svg_html = Some(build_interactive_svg_html(
+                            encoded_bytes,
+                            self.prefs.image_checkerboard,
+                            &bg_hex,
+                        ));
+                    } else {
+                        let img =
+                            Image::from_bytes(to_gpui_image_format(*format), encoded_bytes.clone());
+                        self.surface.image.cached_image = Some(Arc::new(img));
+                    }
                 } else {
                     let img =
                         Image::from_bytes(to_gpui_image_format(*format), encoded_bytes.clone());
@@ -762,8 +917,8 @@ impl GlimpseViewer {
         cx.notify();
     }
 
-    /// Rotates the active image clockwise (instant JS transform for WebView SVGs; async worker
-    /// decode for raster & GPUI-rendered images).
+    /// Rotates the active image clockwise (instant JS transform for WebView SVGs, instant
+    /// client-side `usvg` rotation for simple GPUI SVGs, async worker decode for raster images).
     pub fn rotate_image_cw(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let next_q = (self.surface.image.rotation_quarters + 1) % 4;
         if self.surface.image.use_webview_svg {
@@ -775,6 +930,30 @@ impl GlimpseViewer {
             ));
             cx.notify();
             return;
+        }
+        if self.surface.image.parsed_svg.is_some()
+            && let Some(doc) = self.active_doc().cloned()
+            && let PreviewBody::Image {
+                width,
+                height,
+                encoded_bytes,
+                ..
+            } = &doc.body
+        {
+            let w = width.unwrap_or(800).max(1) as f32;
+            let h = height.unwrap_or(600).max(1) as f32;
+            let rotated_xml = wrap_rotated_svg(encoded_bytes, w, h, next_q);
+            if let Ok(parsed) = cx.svg_renderer().parse_svg(&rotated_xml) {
+                self.surface.image.rotation_quarters = next_q;
+                self.surface.image.parsed_svg = Some(Arc::new(parsed));
+                self.surface.image.rendered_svg_key = None;
+                self.surface.image.stage.reset();
+                if let Some(old) = self.surface.image.rendered_svg.take() {
+                    let _ = window.drop_image(old);
+                }
+                cx.notify();
+                return;
+            }
         }
         let Some(target_path) = self.active_display_path() else {
             return;
@@ -889,6 +1068,7 @@ impl GlimpseViewer {
         match install_package(&pkg_path, &plugins_dir) {
             Ok(installed) => {
                 self.cache.clear();
+                self.formatter_caps = scan_formatter_capabilities(&plugins_dir);
                 self.worker.reload_plugins();
                 self.preloader_worker.reload_plugins();
                 self.status_notice = Some(format!(

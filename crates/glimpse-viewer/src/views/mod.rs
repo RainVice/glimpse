@@ -9,6 +9,7 @@ pub mod markdown_view;
 pub mod pdf_view;
 pub mod table_view;
 pub mod text_view;
+pub mod viewport_highlight;
 
 use std::ops::Range;
 

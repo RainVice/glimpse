@@ -199,6 +199,8 @@ pub struct Strings {
     pub tip_word_wrap: &'static str,
     pub tip_minimap: &'static str,
     pub tip_format_code: &'static str,
+    pub tip_goto_line: &'static str,
+    pub tip_text_zoom: &'static str,
     pub tip_html_fast: &'static str,
     pub tip_html_webview: &'static str,
     pub tip_html_source: &'static str,
@@ -207,6 +209,8 @@ pub struct Strings {
 
     // General labels & placeholders
     pub search_placeholder: &'static str,
+    pub goto_line_placeholder: &'static str,
+    pub goto_line_label: &'static str,
     pub tip_search_case: &'static str,
     pub tip_search_whole_word: &'static str,
     pub tip_search_regex: &'static str,
@@ -268,6 +272,8 @@ pub struct Strings {
 
     // Column headers & view labels
     pub col_archive_hint: &'static str,
+    pub col_name: &'static str,
+    pub col_modified: &'static str,
     pub col_size: &'static str,
     pub col_size_or_items: &'static str,
     pub col_packed: &'static str,
@@ -285,8 +291,10 @@ pub struct Strings {
     pub table_truncated: &'static str,
     pub text_excerpt: &'static str,
     pub text_total: &'static str,
+    pub text_formatting: &'static str,
     pub text_formatted_badge: &'static str,
     pub text_minified_hint: &'static str,
+    pub toast_format_failed: &'static str,
     pub hex_inspection: &'static str,
     pub hex_of: &'static str,
     pub pdf_no_pages: &'static str,

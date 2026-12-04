@@ -31,7 +31,7 @@ mod native {
         path::PathBuf,
         sync::{
             Arc,
-            atomic::{AtomicBool, AtomicU64, Ordering},
+            atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
         },
         time::{Duration, Instant},
     };
@@ -61,6 +61,8 @@ mod native {
         ready_gen: Arc<AtomicU64>,
         expecting_content: Arc<AtomicBool>,
         awaiting_ipc_ready: Arc<AtomicBool>,
+        svg_zoom_pct: Arc<AtomicU32>,
+        svg_zoom_dirty: Arc<AtomicBool>,
         pending_reveal_since: Option<Instant>,
     }
 
@@ -83,6 +85,8 @@ mod native {
                 ready_gen: Arc::new(AtomicU64::new(0)),
                 expecting_content: Arc::new(AtomicBool::new(false)),
                 awaiting_ipc_ready: Arc::new(AtomicBool::new(false)),
+                svg_zoom_pct: Arc::new(AtomicU32::new(0)),
+                svg_zoom_dirty: Arc::new(AtomicBool::new(false)),
                 pending_reveal_since: None,
             }
         }
@@ -109,6 +113,17 @@ mod native {
             self.webview.is_some()
         }
 
+        /// Live zoom percentage reported by the embedded WebView SVG stage (`None` = Fit).
+        pub fn svg_zoom_percent(&self) -> Option<u32> {
+            let pct = self.svg_zoom_pct.load(Ordering::Acquire);
+            (pct > 0).then_some(pct)
+        }
+
+        /// Returns `true` once whenever WebView SVG zoom changed so the host toolbar repaints.
+        pub fn take_svg_zoom_dirty(&self) -> bool {
+            self.svg_zoom_dirty.swap(false, Ordering::AcqRel)
+        }
+
         /// Executes a short JavaScript snippet in the active embedded WebView (no-op when hidden).
         pub fn eval_script(&self, script: &str) {
             if let Some(wv) = &self.webview
@@ -123,6 +138,8 @@ mod native {
         /// underlying WebView2 / WKWebView process, making subsequent HTML/SVG opens instant (<30ms).
         pub fn hide(&mut self) {
             self.expecting_content.store(false, Ordering::Release);
+            self.svg_zoom_pct.store(0, Ordering::Release);
+            self.svg_zoom_dirty.store(false, Ordering::Release);
             self.pending_reveal_since = None;
             if let Some(wv) = &self.webview
                 && (self.visible || self.active_target.is_some())
@@ -151,6 +168,8 @@ mod native {
         /// Destroys the embedded child WebView immediately, releasing its browser process/RAM.
         pub fn destroy(&mut self) {
             self.expecting_content.store(false, Ordering::Release);
+            self.svg_zoom_pct.store(0, Ordering::Release);
+            self.svg_zoom_dirty.store(false, Ordering::Release);
             self.webview = None;
             self.visible = false;
             self.hidden_since = None;
@@ -206,6 +225,8 @@ mod native {
                     }
                     self.load_gen.fetch_add(1, Ordering::AcqRel);
                     self.expecting_content.store(true, Ordering::Release);
+                    self.svg_zoom_pct.store(0, Ordering::Release);
+                    self.svg_zoom_dirty.store(true, Ordering::Release);
                     self.awaiting_ipc_ready.store(
                         matches!(target, WebViewTarget::SvgHtml(_)),
                         Ordering::Release,
@@ -250,6 +271,8 @@ mod native {
 
             self.load_gen.fetch_add(1, Ordering::AcqRel);
             self.expecting_content.store(true, Ordering::Release);
+            self.svg_zoom_pct.store(0, Ordering::Release);
+            self.svg_zoom_dirty.store(true, Ordering::Release);
             self.awaiting_ipc_ready.store(
                 matches!(target, WebViewTarget::SvgHtml(_)),
                 Ordering::Release,
@@ -258,6 +281,8 @@ mod native {
             let load_ipc = Arc::clone(&self.load_gen);
             let ready_ipc = Arc::clone(&self.ready_gen);
             let exp_ipc = Arc::clone(&self.expecting_content);
+            let zoom_ipc = Arc::clone(&self.svg_zoom_pct);
+            let zoom_dirty_ipc = Arc::clone(&self.svg_zoom_dirty);
 
             let load_nav = Arc::clone(&self.load_gen);
             let ready_nav = Arc::clone(&self.ready_gen);
@@ -270,9 +295,21 @@ mod native {
                 .with_focused(false)
                 .with_background_color(bg_rgba)
                 .with_ipc_handler(move |req| {
-                    if req.body().as_str() == "glimpse:ready" && exp_ipc.load(Ordering::Acquire) {
+                    let body = req.body().as_str();
+                    if body == "glimpse:ready" && exp_ipc.load(Ordering::Acquire) {
                         let cur_gen = load_ipc.load(Ordering::Acquire);
                         ready_ipc.store(cur_gen, Ordering::Release);
+                    } else if body == "glimpse:zoom:fit" {
+                        if zoom_ipc.swap(0, Ordering::AcqRel) != 0 {
+                            zoom_dirty_ipc.store(true, Ordering::Release);
+                        }
+                    } else if let Some(raw_pct) = body.strip_prefix("glimpse:zoom:")
+                        && let Ok(pct) = raw_pct.parse::<u32>()
+                    {
+                        let clamped = pct.clamp(15, 1600);
+                        if zoom_ipc.swap(clamped, Ordering::AcqRel) != clamped {
+                            zoom_dirty_ipc.store(true, Ordering::Release);
+                        }
                     }
                 })
                 .with_on_page_load_handler(move |event, _url| {
@@ -371,6 +408,14 @@ mod native {
         }
 
         pub fn has_instance(&self) -> bool {
+            false
+        }
+
+        pub fn svg_zoom_percent(&self) -> Option<u32> {
+            None
+        }
+
+        pub fn take_svg_zoom_dirty(&self) -> bool {
             false
         }
 
@@ -652,6 +697,12 @@ pub fn build_interactive_svg_html(svg_bytes: &[u8], checkerboard: bool, bg_hex: 
       }}
     }}
 
+    function notifyHostZoom(val) {{
+      if (window.ipc && typeof window.ipc.postMessage === 'function') {{
+        window.ipc.postMessage('glimpse:zoom:' + val);
+      }}
+    }}
+
     function fitToStage(announce) {{
       const sw = Math.max(64, (stage.clientWidth || window.innerWidth || 800) - 24);
       const sh = Math.max(64, (stage.clientHeight || window.innerHeight || 600) - 24);
@@ -662,6 +713,7 @@ pub fn build_interactive_svg_html(svg_bytes: &[u8], checkerboard: bool, bg_hex: 
       panX = 0;
       panY = 0;
       applyTransform();
+      notifyHostZoom('fit');
       if (announce) showHud('Fit');
     }}
 
@@ -678,7 +730,9 @@ pub fn build_interactive_svg_html(svg_bytes: &[u8], checkerboard: bool, bg_hex: 
       }}
       scale = clamped;
       applyTransform();
-      showHud(Math.round(scale * 100) + '%');
+      const pct = Math.round(scale * 100);
+      notifyHostZoom(String(pct));
+      showHud(pct + '%');
     }}
 
     function stepZoom(dir, anchorX, anchorY) {{

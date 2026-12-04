@@ -1,14 +1,10 @@
 use std::{
-    cell::Cell,
     collections::{HashMap, HashSet},
     ops::Range,
-    rc::Rc,
     sync::Arc,
 };
 
-use glimpse_core::{
-    InlineSpan, MarkdownBlock, Strings, StyledSpan, TableAlignment, spans_plain_text,
-};
+use glimpse_core::{InlineSpan, MarkdownBlock, Strings, TableAlignment, spans_plain_text};
 use gpui_kit::{
     assets::IconName,
     base::{Scrollbar, TextSelectionHandle},
@@ -19,10 +15,7 @@ use gpui_kit::{
     *,
 };
 
-use super::{
-    SearchMatcher, active_accent_colors, active_toggle_variant, merge_search_highlights,
-    text_view::render_text_view,
-};
+use super::{SearchMatcher, active_accent_colors, active_toggle_variant, merge_search_highlights};
 use crate::selectable_text::SelectableText;
 
 /// Upper bound on `TextSelectionHandle` entities allocated for rich Markdown/HTML documents
@@ -412,23 +405,12 @@ where
 
 pub struct MarkdownViewProps<'a> {
     pub blocks: &'a [MarkdownBlock],
-    pub raw_source: &'a str,
-    pub source_language_hint: Option<&'a str>,
-    pub source_highlighted_lines: Option<&'a [Vec<StyledSpan>]>,
-    pub prepared_source: Option<&'a super::text_view::PreparedTextView>,
     pub truncated: bool,
     pub search: &'a SearchMatcher,
     pub active_match_index: Option<usize>,
-    pub source_mode: bool,
-    pub word_wrap: bool,
-    pub show_minimap: bool,
-    pub format_active: bool,
-    pub is_minified: bool,
     pub active_heading_block: Option<usize>,
     pub scroll_handle: &'a ScrollHandle,
-    pub text_scroll_handle: &'a ScrollHandle,
     pub selection_handles: &'a [TextSelectionHandle],
-    pub minimap_drag_grab_y: &'a Rc<Cell<Option<f32>>>,
     pub inline_images: &'a HashMap<String, LoadedInlineImage>,
     pub mermaid_source_blocks: &'a HashSet<usize>,
     pub strings: &'a Strings,
@@ -447,7 +429,7 @@ where
     pub on_toggle_mermaid: FToggleMermaid,
 }
 
-/// Renders the main Markdown content canvas (or source code view when `source_mode == true`).
+/// Renders the main Markdown content canvas.
 /// The TOC sidebar is rendered separately via [`render_toc_island`] inside the universal Islands dock.
 pub fn render_markdown_view<FOpenUrl, FCopyCode, FOpenImage, FToggleMermaid>(
     props: MarkdownViewProps<'_>,
@@ -462,23 +444,12 @@ where
 {
     let MarkdownViewProps {
         blocks,
-        raw_source,
-        source_language_hint,
-        source_highlighted_lines,
-        prepared_source,
         truncated,
         search,
         active_match_index,
-        source_mode,
-        word_wrap,
-        show_minimap,
-        format_active,
-        is_minified,
         active_heading_block,
         scroll_handle,
-        text_scroll_handle,
         selection_handles,
-        minimap_drag_grab_y,
         inline_images,
         mermaid_source_blocks,
         strings,
@@ -489,31 +460,6 @@ where
         on_open_image,
         on_toggle_mermaid,
     } = callbacks;
-
-    if source_mode {
-        return render_text_view(
-            super::text_view::TextViewProps {
-                content: raw_source,
-                encoding: "UTF-8",
-                language_hint: source_language_hint,
-                highlighted_lines: source_highlighted_lines,
-                prepared: prepared_source,
-                truncated,
-                total_bytes: raw_source.len() as u64,
-                format_active,
-                is_minified,
-                search,
-                active_match_line: active_match_index,
-                word_wrap,
-                show_minimap,
-                scroll_handle: text_scroll_handle,
-                selection_handles,
-                minimap_drag_grab_y,
-                strings,
-            },
-            cx,
-        );
-    }
 
     let border = cx.theme().border.opacity(0.45);
     let muted = cx.theme().muted_foreground;

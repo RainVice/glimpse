@@ -64,6 +64,7 @@ pub struct DirectoryEntry {
     pub size: u64,
     pub child_dirs: Option<u64>,
     pub child_files: Option<u64>,
+    pub modified_epoch: Option<u64>,
 }
 
 /// UI-agnostic image format enumeration corresponding to GPUI-renderable encoded formats.

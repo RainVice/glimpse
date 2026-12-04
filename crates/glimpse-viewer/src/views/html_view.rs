@@ -1,10 +1,6 @@
-use std::{
-    cell::Cell,
-    collections::{HashMap, HashSet},
-    rc::Rc,
-};
+use std::collections::{HashMap, HashSet};
 
-use glimpse_core::{MarkdownBlock, Strings, StyledSpan};
+use glimpse_core::{MarkdownBlock, Strings};
 use gpui_kit::{
     assets::IconName,
     base::TextSelectionHandle,
@@ -20,7 +16,6 @@ use super::{
     markdown_view::{
         LoadedInlineImage, MarkdownCallbacks, MarkdownViewProps, render_markdown_view,
     },
-    text_view::PreparedTextView,
 };
 
 /// Three-way view mode for HTML files (Fast pure-Rust preview / Native WebView / Highlighted Source).
@@ -33,25 +28,16 @@ pub enum HtmlViewMode {
 
 pub struct HtmlViewProps<'a> {
     pub blocks: &'a [MarkdownBlock],
-    pub raw_html: &'a str,
-    pub source_highlighted_lines: Option<&'a [Vec<StyledSpan>]>,
-    pub prepared_source: Option<&'a PreparedTextView>,
     pub link_url: Option<&'a str>,
     pub truncated: bool,
     pub search: &'a SearchMatcher,
     pub active_match_index: Option<usize>,
     pub mode: HtmlViewMode,
-    pub word_wrap: bool,
-    pub show_minimap: bool,
-    pub format_active: bool,
-    pub is_minified: bool,
     pub webview_supported: bool,
     pub webview_error: Option<&'a str>,
     pub active_heading_block: Option<usize>,
     pub scroll_handle: &'a ScrollHandle,
-    pub text_scroll_handle: &'a ScrollHandle,
     pub selection_handles: &'a [TextSelectionHandle],
-    pub minimap_drag_grab_y: &'a Rc<Cell<Option<f32>>>,
     pub inline_images: &'a HashMap<String, LoadedInlineImage>,
     pub strings: &'a Strings,
 }
@@ -69,7 +55,8 @@ where
     pub on_webview_bounds: FWebViewBounds,
 }
 
-/// Renders HTML / MHTML / `.url` internet shortcut previews in Fast, Native WebView, or Source mode.
+/// Renders HTML / MHTML / `.url` internet shortcut previews in Fast or Native WebView mode
+/// (Source mode renders directly through `render_text_view` in `render_body.rs`).
 pub fn render_html_view<FOpenUrl, FCopyCode, FOpenImage, FWebViewBounds>(
     props: HtmlViewProps<'_>,
     callbacks: HtmlCallbacks<FOpenUrl, FCopyCode, FOpenImage, FWebViewBounds>,
@@ -83,25 +70,16 @@ where
 {
     let HtmlViewProps {
         blocks,
-        raw_html,
-        source_highlighted_lines,
-        prepared_source,
         link_url,
         truncated,
         search,
         active_match_index,
         mode,
-        word_wrap,
-        show_minimap,
-        format_active,
-        is_minified,
         webview_supported,
         webview_error,
         active_heading_block,
         scroll_handle,
-        text_scroll_handle,
         selection_handles,
-        minimap_drag_grab_y,
         inline_images,
         strings,
     } = props;
@@ -126,9 +104,7 @@ where
         .h_full()
         .overflow_hidden();
 
-    if let Some(url) = link_url
-        && mode != HtmlViewMode::Source
-    {
+    if let Some(url) = link_url {
         let open_cb = on_open_url.clone();
         let url_owned = url.to_string();
         root = root.child(
@@ -221,23 +197,12 @@ where
     let body = render_markdown_view(
         MarkdownViewProps {
             blocks,
-            raw_source: raw_html,
-            source_language_hint: Some("HTML"),
-            source_highlighted_lines,
-            prepared_source,
             truncated,
             search,
             active_match_index,
-            source_mode: mode == HtmlViewMode::Source,
-            word_wrap,
-            show_minimap,
-            format_active,
-            is_minified,
             active_heading_block,
             scroll_handle,
-            text_scroll_handle,
             selection_handles,
-            minimap_drag_grab_y,
             inline_images,
             mermaid_source_blocks: &empty_mermaid_source,
             strings,

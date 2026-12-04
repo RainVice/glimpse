@@ -1,4 +1,5 @@
 use std::{
+    cmp::Ordering,
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
 };
@@ -13,6 +14,47 @@ use gpui_kit::{
 
 use super::{SearchMatcher, render_file_icon};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FolderSortBy {
+    #[default]
+    Name,
+    Size,
+    Modified,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FolderSort {
+    pub by: FolderSortBy,
+    pub ascending: bool,
+}
+
+impl Default for FolderSort {
+    fn default() -> Self {
+        Self {
+            by: FolderSortBy::Name,
+            ascending: true,
+        }
+    }
+}
+
+impl FolderSort {
+    /// Toggles sort direction when clicking the active column, or switches columns cleanly
+    /// (defaulting Name to ascending and Size/Modified to descending so largest/newest show first).
+    pub fn toggle(self, column: FolderSortBy) -> Self {
+        if self.by == column {
+            Self {
+                by: column,
+                ascending: !self.ascending,
+            }
+        } else {
+            Self {
+                by: column,
+                ascending: matches!(column, FolderSortBy::Name),
+            }
+        }
+    }
+}
+
 enum FolderTreeRow {
     Entry {
         name: String,
@@ -23,6 +65,7 @@ enum FolderTreeRow {
         size: u64,
         child_dirs: Option<u64>,
         child_files: Option<u64>,
+        modified_epoch: Option<u64>,
         is_direct_match: bool,
     },
     EmptyPlaceholder {
@@ -44,16 +87,80 @@ fn format_dir_children_summary(
     }
 }
 
+/// Pure zero-dependency UTC `YYYY-MM-DD HH:MM` formatter using Howard Hinnant's civil-from-days formula.
+pub fn format_modified_epoch(secs: u64) -> String {
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let hour = rem / 3600;
+    let minute = (rem % 3600) / 60;
+
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(month <= 2);
+
+    format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}")
+}
+
+fn sort_directory_entries(entries: &[DirectoryEntry], sort: FolderSort) -> Vec<&DirectoryEntry> {
+    let mut sorted: Vec<&DirectoryEntry> = entries.iter().collect();
+    sorted.sort_by(|a, b| {
+        // Always keep folders grouped above files for predictable IDE tree navigation.
+        b.is_dir.cmp(&a.is_dir).then_with(|| {
+            let name_cmp = || {
+                a.name
+                    .to_ascii_lowercase()
+                    .cmp(&b.name.to_ascii_lowercase())
+            };
+            let primary = match sort.by {
+                FolderSortBy::Name => name_cmp(),
+                FolderSortBy::Size => {
+                    if a.is_dir && b.is_dir {
+                        let ca = a.child_dirs.unwrap_or(0) + a.child_files.unwrap_or(0);
+                        let cb = b.child_dirs.unwrap_or(0) + b.child_files.unwrap_or(0);
+                        ca.cmp(&cb)
+                    } else {
+                        a.size.cmp(&b.size)
+                    }
+                }
+                FolderSortBy::Modified => a
+                    .modified_epoch
+                    .unwrap_or(0)
+                    .cmp(&b.modified_epoch.unwrap_or(0)),
+            };
+            let ordered = if sort.ascending {
+                primary
+            } else {
+                primary.reverse()
+            };
+            if ordered == Ordering::Equal {
+                name_cmp()
+            } else {
+                ordered
+            }
+        })
+    });
+    sorted
+}
+
+#[allow(clippy::too_many_arguments)]
 fn flatten_folder_tree(
     dir_path: &Path,
     entries: &[DirectoryEntry],
     depth: usize,
     children_cache: &HashMap<PathBuf, Vec<DirectoryEntry>>,
     expanded_dirs: &HashSet<PathBuf>,
+    sort: FolderSort,
     search: &SearchMatcher,
     out: &mut Vec<FolderTreeRow>,
 ) {
-    for entry in entries {
+    for entry in sort_directory_entries(entries, sort) {
         let full_path = dir_path.join(&entry.name);
         let is_expanded = entry.is_dir && expanded_dirs.contains(&full_path);
         let matches_self = !search.is_active() || search.is_match(&entry.name);
@@ -74,6 +181,7 @@ fn flatten_folder_tree(
                         depth + 1,
                         children_cache,
                         expanded_dirs,
+                        sort,
                         search,
                         &mut child_rows,
                     );
@@ -94,6 +202,7 @@ fn flatten_folder_tree(
             size: entry.size,
             child_dirs: live_counts.0,
             child_files: live_counts.1,
+            modified_epoch: entry.modified_epoch,
             is_direct_match: search.is_active() && matches_self,
         });
         out.extend(child_rows);
@@ -107,6 +216,7 @@ pub struct FolderViewProps<'a> {
     pub expanded_dirs: &'a HashSet<PathBuf>,
     pub selected_file: Option<&'a Path>,
     pub compact_sidebar: bool,
+    pub sort: FolderSort,
     pub file_count: u64,
     pub dir_count: u64,
     pub total_bytes: u64,
@@ -115,15 +225,17 @@ pub struct FolderViewProps<'a> {
     pub strings: &'a Strings,
 }
 
-pub fn render_folder_view<FToggle, FSelect>(
+pub fn render_folder_view<FToggle, FSelect, FSort>(
     props: FolderViewProps<'_>,
     mut on_toggle_dir: FToggle,
     mut on_select_file: FSelect,
+    on_sort: FSort,
     cx: &App,
 ) -> AnyElement
 where
     FToggle: FnMut(PathBuf) -> Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>,
     FSelect: FnMut(PathBuf) -> Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>,
+    FSort: Fn(FolderSortBy, &mut Window, &mut App) + Clone + 'static,
 {
     let FolderViewProps {
         root_path,
@@ -132,6 +244,7 @@ where
         expanded_dirs,
         selected_file,
         compact_sidebar,
+        sort,
         file_count,
         dir_count,
         total_bytes,
@@ -155,9 +268,18 @@ where
         0,
         children_cache,
         expanded_dirs,
+        sort,
         search,
         &mut visible_rows,
     );
+
+    let sort_marker = |col: FolderSortBy| -> &'static str {
+        if sort.by == col {
+            if sort.ascending { " ▲" } else { " ▼" }
+        } else {
+            ""
+        }
+    };
 
     let header = if compact_sidebar {
         let root_label = root_path
@@ -182,13 +304,16 @@ where
             .child(render_file_icon(&root_label, true, true, cx))
             .child(div().flex_1().truncate().child(root_label))
     } else {
+        let sort_name = on_sort.clone();
+        let sort_mod = on_sort.clone();
+        let sort_size = on_sort;
         div()
             .flex()
             .flex_row()
             .items_center()
             .w_full()
             .px_4()
-            .py(px(7.0))
+            .py(px(6.0))
             .gap_2()
             .bg(head_bg)
             .border_b_1()
@@ -196,13 +321,59 @@ where
             .text_xs()
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(muted)
-            .child(div().flex_1().truncate().child(strings.split_folder_hint))
             .child(
                 div()
-                    .w(px(172.0))
+                    .id("folder-sort-name")
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .truncate()
+                    .cursor_pointer()
+                    .rounded_sm()
+                    .px_1()
+                    .py(px(1.0))
+                    .hover(move |s| s.bg(hover_bg))
+                    .on_click(move |_, window, cx| sort_name(FolderSortBy::Name, window, cx))
+                    .child(format!(
+                        "{}{}",
+                        strings.col_name,
+                        sort_marker(FolderSortBy::Name)
+                    )),
+            )
+            .child(
+                div()
+                    .id("folder-sort-modified")
+                    .w(px(126.0))
                     .flex_shrink_0()
                     .text_right()
-                    .child(strings.col_size_or_items),
+                    .cursor_pointer()
+                    .rounded_sm()
+                    .px_1()
+                    .py(px(1.0))
+                    .hover(move |s| s.bg(hover_bg))
+                    .on_click(move |_, window, cx| sort_mod(FolderSortBy::Modified, window, cx))
+                    .child(format!(
+                        "{}{}",
+                        strings.col_modified,
+                        sort_marker(FolderSortBy::Modified)
+                    )),
+            )
+            .child(
+                div()
+                    .id("folder-sort-size")
+                    .w(px(152.0))
+                    .flex_shrink_0()
+                    .text_right()
+                    .cursor_pointer()
+                    .rounded_sm()
+                    .px_1()
+                    .py(px(1.0))
+                    .hover(move |s| s.bg(hover_bg))
+                    .on_click(move |_, window, cx| sort_size(FolderSortBy::Size, window, cx))
+                    .child(format!(
+                        "{}{}",
+                        strings.col_size_or_items,
+                        sort_marker(FolderSortBy::Size)
+                    )),
             )
     };
 
@@ -306,6 +477,7 @@ where
                     size,
                     child_dirs,
                     child_files,
+                    modified_epoch,
                     is_direct_match,
                 } => {
                     if *is_direct_match {
@@ -364,7 +536,7 @@ where
                         .flex_row()
                         .items_center()
                         .w_full()
-                        .pr_3()
+                        .pr_4()
                         .py(px(5.0))
                         .gap_2()
                         .text_xs()
@@ -373,20 +545,33 @@ where
                         .child(name_cell);
 
                     if !compact_sidebar {
+                        let mod_str = modified_epoch
+                            .map(format_modified_epoch)
+                            .unwrap_or_else(|| "—".to_string());
                         let right_str = if *is_dir {
                             format_dir_children_summary(*child_dirs, *child_files, strings)
                         } else {
                             format_bytes(*size)
                         };
-                        row = row.child(
-                            div()
-                                .w(px(172.0))
-                                .flex_shrink_0()
-                                .text_right()
-                                .truncate()
-                                .text_color(muted)
-                                .child(right_str),
-                        );
+                        row = row
+                            .child(
+                                div()
+                                    .w(px(126.0))
+                                    .flex_shrink_0()
+                                    .text_right()
+                                    .truncate()
+                                    .text_color(muted.opacity(0.85))
+                                    .child(mod_str),
+                            )
+                            .child(
+                                div()
+                                    .w(px(152.0))
+                                    .flex_shrink_0()
+                                    .text_right()
+                                    .truncate()
+                                    .text_color(muted)
+                                    .child(right_str),
+                            );
                     }
 
                     if is_selected {
@@ -455,4 +640,66 @@ where
                 .child(note),
         )
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use glimpse_core::DirectoryEntry;
+
+    use super::{FolderSort, FolderSortBy, format_modified_epoch, sort_directory_entries};
+
+    #[test]
+    fn formats_epoch_timestamps_and_sorts_directories_before_files() {
+        assert_eq!(format_modified_epoch(0), "1970-01-01 00:00");
+        assert_eq!(format_modified_epoch(1_704_067_200), "2024-01-01 00:00");
+
+        let entries = vec![
+            DirectoryEntry {
+                name: "b.txt".into(),
+                is_dir: false,
+                size: 100,
+                child_dirs: None,
+                child_files: None,
+                modified_epoch: Some(200),
+            },
+            DirectoryEntry {
+                name: "a.txt".into(),
+                is_dir: false,
+                size: 500,
+                child_dirs: None,
+                child_files: None,
+                modified_epoch: Some(100),
+            },
+            DirectoryEntry {
+                name: "sub".into(),
+                is_dir: true,
+                size: 0,
+                child_dirs: Some(1),
+                child_files: Some(2),
+                modified_epoch: Some(50),
+            },
+        ];
+
+        let by_size_desc = sort_directory_entries(
+            &entries,
+            FolderSort {
+                by: FolderSortBy::Size,
+                ascending: false,
+            },
+        );
+        assert_eq!(by_size_desc[0].name, "sub");
+        assert_eq!(by_size_desc[1].name, "a.txt");
+        assert_eq!(by_size_desc[2].name, "b.txt");
+
+        let by_mod_desc = sort_directory_entries(
+            &entries,
+            FolderSort {
+                by: FolderSortBy::Modified,
+                ascending: false,
+            },
+        );
+        assert_eq!(by_mod_desc[0].name, "sub");
+        assert_eq!(by_mod_desc[1].name, "b.txt");
+        assert_eq!(by_mod_desc[2].name, "a.txt");
+    }
 }

@@ -2,7 +2,6 @@
 
 mod crash_guard;
 mod document_ops;
-mod formatter;
 mod ipc_queue;
 mod islands;
 mod media_loader;
@@ -84,6 +83,7 @@ actions!(
         PrevFile,
         NextFile,
         ToggleSearch,
+        GoToLine,
         CopyCurrent,
         SelectAllText,
         ToggleSpotter,
@@ -115,6 +115,8 @@ fn bind_shortcuts(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("cmd-f", ToggleSearch, VIEWER_ANY),
         KeyBinding::new("cmd-f", ToggleSearch, VIEWER_IN_INPUT),
+        KeyBinding::new("cmd-g", GoToLine, VIEWER_ANY),
+        KeyBinding::new("cmd-g", GoToLine, VIEWER_IN_INPUT),
         KeyBinding::new("cmd-c", CopyCurrent, VIEWER_NO_INPUT),
         KeyBinding::new("cmd-a", SelectAllText, VIEWER_NO_INPUT),
         KeyBinding::new("cmd-i", ToggleSpotter, VIEWER_ANY),
@@ -128,6 +130,8 @@ fn bind_shortcuts(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("ctrl-f", ToggleSearch, VIEWER_ANY),
         KeyBinding::new("ctrl-f", ToggleSearch, VIEWER_IN_INPUT),
+        KeyBinding::new("ctrl-g", GoToLine, VIEWER_ANY),
+        KeyBinding::new("ctrl-g", GoToLine, VIEWER_IN_INPUT),
         KeyBinding::new("ctrl-c", CopyCurrent, VIEWER_NO_INPUT),
         KeyBinding::new("ctrl-a", SelectAllText, VIEWER_NO_INPUT),
         KeyBinding::new("ctrl-i", ToggleSpotter, VIEWER_ANY),

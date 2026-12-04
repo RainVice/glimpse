@@ -213,6 +213,49 @@ fn main() {
                     break;
                 }
             }
+            Ok(WorkerRequest::FormatSource {
+                content,
+                language_hint,
+                file_name,
+            }) => {
+                let cancel = CancelToken::new();
+                let resp = match plugins.try_format_source(
+                    &host,
+                    &content,
+                    language_hint.as_deref(),
+                    &file_name,
+                    &cancel,
+                ) {
+                    Ok(Some(formatted)) => {
+                        let highlighted_lines = glimpse_highlight::highlight_auto(
+                            &formatted,
+                            language_hint.as_deref(),
+                            &file_name,
+                            glimpse_highlight::DEFAULT_MAX_HIGHLIGHT_LINES,
+                            &cancel,
+                        )
+                        .ok()
+                        .and_then(|hl| hl.lines);
+                        WorkerResponse::FormattedSource {
+                            content: formatted,
+                            highlighted_lines,
+                        }
+                    }
+                    Ok(None) => {
+                        let msg = format!("no installed formatter plugin supports `{file_name}`");
+                        let info =
+                            PreviewErrorInfo::core("glimpse-worker", msg.clone(), msg.clone());
+                        WorkerResponse::Error {
+                            message: msg,
+                            detail: Some(Box::new(info)),
+                        }
+                    }
+                    Err(err) => error_response_from_anyhow(err, Path::new(&file_name)),
+                };
+                if write_worker_response(&mut writer, resp).is_err() {
+                    break;
+                }
+            }
             Ok(WorkerRequest::ReloadPlugins) => {
                 plugins = PluginRegistry::load_default();
                 if write_worker_response(&mut writer, WorkerResponse::Ok).is_err() {

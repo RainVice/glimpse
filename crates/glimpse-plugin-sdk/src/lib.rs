@@ -40,6 +40,11 @@ pub enum PluginRequest {
         archive_path: PathBuf,
         entry_path: String,
     },
+    FormatSource {
+        content: String,
+        language_hint: Option<String>,
+        file_name: String,
+    },
 }
 
 /// Response payload returned by a plugin to the host.
@@ -49,6 +54,7 @@ pub enum PluginResponse {
     Document { document: Box<PreviewDocument> },
     Properties { properties: Vec<PropertyItem> },
     ExtractedFile { temp_path: PathBuf },
+    FormattedSource { content: String },
     Error { message: String },
 }
 

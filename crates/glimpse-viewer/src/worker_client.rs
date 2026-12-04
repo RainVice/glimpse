@@ -193,6 +193,29 @@ impl WorkerClient {
         }
     }
 
+    pub fn format_source(
+        &self,
+        content: &str,
+        language_hint: Option<&str>,
+        file_name: &str,
+    ) -> Result<(String, Option<Vec<Vec<glimpse_core::StyledSpan>>>)> {
+        let req = WorkerRequest::FormatSource {
+            content: content.to_string(),
+            language_hint: language_hint.map(str::to_string),
+            file_name: file_name.to_string(),
+        };
+        match self.request(&req, None)? {
+            WorkerResponse::FormattedSource {
+                content,
+                highlighted_lines,
+            } => Ok((content, highlighted_lines)),
+            WorkerResponse::Error { message, detail } => {
+                Err(worker_response_to_error(message, detail, None))
+            }
+            other => bail!("unexpected worker response for format_source: {other:?}"),
+        }
+    }
+
     /// Reloads plugin manifests if a worker process is currently alive (a fresh worker
     /// spawned later automatically scans the latest bundled + user plugin directories).
     pub fn reload_plugins(&self) {

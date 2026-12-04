@@ -8,14 +8,17 @@ use glimpse_platform::{PlatformBridge, native_platform};
 use gpui_kit::{base::TextSelection, component::input::Escape as InputEscape, *};
 
 use crate::{
-    CopyCurrent, Dismiss, NextFile, OpenCurrent, PrevFile, SelectAllText, SpaceDismiss, TogglePin,
-    ToggleSearch, ToggleSpotter, ToggleWordWrap, ZoomIn, ZoomOut, ZoomReset,
+    CopyCurrent, Dismiss, GoToLine, NextFile, OpenCurrent, PrevFile, SelectAllText, SpaceDismiss,
+    TogglePin, ToggleSearch, ToggleSpotter, ToggleWordWrap, ZoomIn, ZoomOut, ZoomReset,
     state::{GlimpseViewer, LightboxState, TableCopyMode},
     views::{
         SearchMatcher,
         image_view::{IMAGE_ZOOM_STEPS, ImageStageState, to_gpui_image_format},
         pdf_view::{PDF_CARD_GAP_Y, PDF_VIEWPORT_PAD_Y, PdfNavTab, pdf_page_card_height},
-        text_view::{TEXT_LIST_PAD_Y, TEXT_ROW_HEIGHT_PX},
+        text_view::{
+            DEFAULT_TEXT_FONT_SIZE, MAX_TEXT_FONT_SIZE, MIN_TEXT_FONT_SIZE, TEXT_FONT_ZOOM_STEP,
+            TEXT_LIST_PAD_Y, text_layout_metrics,
+        },
     },
 };
 
@@ -168,7 +171,7 @@ impl GlimpseViewer {
         let Some(doc) = self.active_doc() else {
             return;
         };
-        let (img_w, img_h) = match &doc.body {
+        let (raw_w, raw_h) = match &doc.body {
             PreviewBody::Image { width, height, .. } => {
                 (width.unwrap_or(800), height.unwrap_or(600))
             }
@@ -177,6 +180,13 @@ impl GlimpseViewer {
                 return;
             }
             _ => return,
+        };
+        let (img_w, img_h) = if self.surface.image.parsed_svg.is_some()
+            && self.surface.image.rotation_quarters % 2 == 1
+        {
+            (raw_h, raw_w)
+        } else {
+            (raw_w, raw_h)
         };
 
         if self.surface.image.use_webview_svg {
@@ -214,6 +224,35 @@ impl GlimpseViewer {
             self.webview
                 .eval_script("window.__glimpseSvg && window.__glimpseSvg.reset();");
         }
+        cx.notify();
+    }
+
+    /// Adjusts source-text font size (`delta == 0` resets to `DEFAULT_TEXT_FONT_SIZE`) while
+    /// preserving the current vertical reading offset proportionally across row-height changes.
+    pub fn adjust_text_font_size(&mut self, delta: i8, cx: &mut Context<Self>) {
+        let old_size = self.prefs.text_font_size;
+        let next_size = if delta == 0 {
+            DEFAULT_TEXT_FONT_SIZE
+        } else {
+            (old_size + (delta as f32) * TEXT_FONT_ZOOM_STEP)
+                .clamp(MIN_TEXT_FONT_SIZE, MAX_TEXT_FONT_SIZE)
+        };
+        if (next_size - old_size).abs() < 0.01 {
+            return;
+        }
+        let (old_row_h, _, _) = text_layout_metrics(old_size);
+        let (new_row_h, _, _) = text_layout_metrics(next_size);
+        let old_y: f32 = (-self.surface.text.scroll_handle.offset().y).into();
+        let new_y = ((old_y - TEXT_LIST_PAD_Y).max(0.0) * (new_row_h / old_row_h)
+            + TEXT_LIST_PAD_Y)
+            .max(0.0);
+        self.prefs.text_font_size = next_size;
+        self.surface.text.scroll_handle.set_offset(point(
+            self.surface.text.scroll_handle.offset().x,
+            px(-new_y),
+        ));
+        self.surface.text.last_scroll_y = new_y;
+        self.last_scroll_activity = Some(Instant::now());
         cx.notify();
     }
 
@@ -441,11 +480,14 @@ impl GlimpseViewer {
 
     pub fn is_any_text_input_focused(&self, window: &Window, cx: &App) -> bool {
         self.search.input.focus_handle(cx).is_focused(window)
+            || self.goto_line.input.focus_handle(cx).is_focused(window)
             || self.font_sample_input.focus_handle(cx).is_focused(window)
     }
 
     pub fn is_any_ime_composing(&self, cx: &App) -> bool {
-        self.search.input.read(cx).is_composing() || self.font_sample_input.read(cx).is_composing()
+        self.search.input.read(cx).is_composing()
+            || self.goto_line.input.read(cx).is_composing()
+            || self.font_sample_input.read(cx).is_composing()
     }
 
     pub fn rebuild_search(&mut self, cx: &mut Context<Self>) {
@@ -550,10 +592,11 @@ impl GlimpseViewer {
             return;
         };
 
-        if let Some((content, _)) = self.active_source_text(doc) {
+        if self.active_source_text(doc).is_some() {
             let max_off: f32 = self.surface.text.scroll_handle.max_offset().y.into();
             if max_off > 1.0 {
                 let vp_h: f32 = self.surface.text.scroll_handle.bounds().size.height.into();
+                let (row_h, _, _) = text_layout_metrics(self.prefs.text_font_size);
                 let visual_idx = if self.prefs.word_wrap {
                     self.surface
                         .text
@@ -564,8 +607,7 @@ impl GlimpseViewer {
                 } else {
                     target_idx
                 };
-                let _ = content;
-                let exact_y = TEXT_LIST_PAD_Y + (visual_idx as f32 + 0.5) * TEXT_ROW_HEIGHT_PX;
+                let exact_y = TEXT_LIST_PAD_Y + (visual_idx as f32 + 0.5) * row_h;
                 let target_y = (exact_y - vp_h * 0.35).clamp(0.0, max_off);
                 self.surface.text.scroll_handle.set_offset(point(
                     self.surface.text.scroll_handle.offset().x,
@@ -600,6 +642,89 @@ impl GlimpseViewer {
         cx.notify();
     }
 
+    pub fn open_goto_line_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self
+            .active_doc()
+            .is_some_and(|doc| self.active_source_text(doc).is_some())
+        {
+            return;
+        }
+        self.goto_line.show = true;
+        self.goto_line.input.update(cx, |input, cx| {
+            input.set_value("", window, cx);
+            input.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    pub fn close_goto_line_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.goto_line.show = false;
+        self.goto_line
+            .input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
+    pub fn submit_goto_line(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let raw = self.goto_line.input.read(cx).value().to_string();
+        let digits = raw.trim().trim_start_matches(':');
+        if let Ok(line_no) = digits.parse::<usize>()
+            && line_no > 0
+        {
+            self.jump_to_text_line(line_no, cx);
+            self.close_goto_line_bar(window, cx);
+        }
+    }
+
+    pub fn jump_to_text_line(&mut self, line_one_based: usize, cx: &mut Context<Self>) {
+        let Some(doc) = self.active_doc() else {
+            return;
+        };
+        let Some((content, _)) = self.active_source_text(doc) else {
+            return;
+        };
+        let total_lines = self
+            .surface
+            .text
+            .prepared
+            .as_ref()
+            .map(|p| p.line_count())
+            .unwrap_or_else(|| content.lines().count().max(1));
+        let line_idx = line_one_based
+            .saturating_sub(1)
+            .min(total_lines.saturating_sub(1));
+
+        let (row_h, _, _) = text_layout_metrics(self.prefs.text_font_size);
+        let visual_idx = if self.prefs.word_wrap {
+            self.surface
+                .text
+                .prepared
+                .as_ref()
+                .and_then(|p| p.visual_row_for_logical_line(line_idx))
+                .unwrap_or(line_idx)
+        } else {
+            line_idx
+        };
+        let vp_h: f32 = self.surface.text.scroll_handle.bounds().size.height.into();
+        let max_off: f32 = self.surface.text.scroll_handle.max_offset().y.into();
+        let exact_y = TEXT_LIST_PAD_Y + (visual_idx as f32 + 0.5) * row_h;
+        let target_y = if max_off > 1.0 {
+            (exact_y - vp_h * 0.35).clamp(0.0, max_off)
+        } else {
+            (exact_y - vp_h * 0.35).max(0.0)
+        };
+        self.surface
+            .text
+            .scroll_handle
+            .set_offset(point(px(0.0), px(-target_y)));
+        self.surface.text.last_scroll_x = 0.0;
+        self.surface.text.last_scroll_y = target_y;
+        self.surface.text.highlighted_jump_line = Some(line_idx);
+        self.last_scroll_activity = Some(Instant::now());
+        cx.notify();
+    }
+
     // ── Keyboard Action Handlers ────────────────────────────────────────────────────────────────
 
     pub fn on_input_escape(
@@ -615,7 +740,9 @@ impl GlimpseViewer {
         if recently_composing {
             return;
         }
-        if self.search.input.focus_handle(cx).is_focused(window) && self.search.show {
+        if self.goto_line.input.focus_handle(cx).is_focused(window) && self.goto_line.show {
+            self.close_goto_line_bar(window, cx);
+        } else if self.search.input.focus_handle(cx).is_focused(window) && self.search.show {
             self.close_search_bar(window, cx);
         } else if self.font_sample_input.focus_handle(cx).is_focused(window) {
             window.focus(&self.focus_handle, cx);
@@ -627,6 +754,8 @@ impl GlimpseViewer {
         if self.surface.lightbox.is_some() {
             self.surface.lightbox = None;
             cx.notify();
+        } else if self.goto_line.show {
+            self.close_goto_line_bar(window, cx);
         } else if self.search.show {
             self.close_search_bar(window, cx);
         } else if self.split.doc.is_some() {
@@ -700,6 +829,14 @@ impl GlimpseViewer {
         }
     }
 
+    pub fn on_goto_line(&mut self, _: &GoToLine, window: &mut Window, cx: &mut Context<Self>) {
+        if self.goto_line.show && self.goto_line.input.focus_handle(cx).is_focused(window) {
+            self.close_goto_line_bar(window, cx);
+        } else {
+            self.open_goto_line_bar(window, cx);
+        }
+    }
+
     pub fn on_copy_current(
         &mut self,
         _: &CopyCurrent,
@@ -760,14 +897,35 @@ impl GlimpseViewer {
     }
 
     pub fn on_zoom_in(&mut self, _: &ZoomIn, _window: &mut Window, cx: &mut Context<Self>) {
-        self.zoom_image_at(1, None, cx);
+        if self
+            .active_doc()
+            .is_some_and(|doc| self.active_source_text(doc).is_some())
+        {
+            self.adjust_text_font_size(1, cx);
+        } else {
+            self.zoom_image_at(1, None, cx);
+        }
     }
 
     pub fn on_zoom_out(&mut self, _: &ZoomOut, _window: &mut Window, cx: &mut Context<Self>) {
-        self.zoom_image_at(-1, None, cx);
+        if self
+            .active_doc()
+            .is_some_and(|doc| self.active_source_text(doc).is_some())
+        {
+            self.adjust_text_font_size(-1, cx);
+        } else {
+            self.zoom_image_at(-1, None, cx);
+        }
     }
 
     pub fn on_zoom_reset(&mut self, _: &ZoomReset, _window: &mut Window, cx: &mut Context<Self>) {
-        self.reset_zoom(cx);
+        if self
+            .active_doc()
+            .is_some_and(|doc| self.active_source_text(doc).is_some())
+        {
+            self.adjust_text_font_size(0, cx);
+        } else {
+            self.reset_zoom(cx);
+        }
     }
 }

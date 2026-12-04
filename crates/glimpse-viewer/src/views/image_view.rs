@@ -173,8 +173,51 @@ where
     pub on_drag_end: FDragEnd,
 }
 
+/// Unified GPUI image source reference for raster [`Image`] assets and dynamically
+/// re-rasterized vector SVG [`RenderImage`] bitmaps.
+#[derive(Clone, Copy)]
+pub enum PreparedImageRef<'a> {
+    Encoded(&'a Arc<Image>),
+    Rendered(&'a Arc<RenderImage>),
+}
+
+impl PreparedImageRef<'_> {
+    fn to_image_source(self) -> ImageSource {
+        match self {
+            Self::Encoded(img) => ImageSource::Image(img.clone()),
+            Self::Rendered(img) => ImageSource::Render(img.clone()),
+        }
+    }
+}
+
+/// Wraps a simple SVG payload in a lossless rotated root `<svg>` transform for 90°/180°/270°
+/// client-side GPUI rotation without round-tripping through `glimpse-worker`.
+pub fn wrap_rotated_svg(raw_svg: &[u8], base_w: f32, base_h: f32, quarters: u8) -> Vec<u8> {
+    let q = quarters % 4;
+    if q == 0 {
+        return raw_svg.to_vec();
+    }
+    let w = base_w.max(1.0);
+    let h = base_h.max(1.0);
+    let (out_w, out_h, transform) = match q {
+        1 => (h, w, format!("translate({h} 0) rotate(90)")),
+        2 => (w, h, format!("translate({w} {h}) rotate(180)")),
+        _ => (h, w, format!("translate(0 {w}) rotate(270)")),
+    };
+    let text = String::from_utf8_lossy(raw_svg);
+    // Strip optional XML declaration / DOCTYPE so the inner `<svg>` nests cleanly as valid XML.
+    let inner = match text.find("<svg").or_else(|| text.find("<SVG")) {
+        Some(idx) => &text[idx..],
+        None => text.as_ref(),
+    };
+    format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="{out_w}" height="{out_h}" viewBox="0 0 {out_w} {out_h}"><g transform="{transform}">{inner}</g></svg>"#
+    )
+    .into_bytes()
+}
+
 pub struct ImageViewProps<'a> {
-    pub cached_image: Option<&'a Arc<Image>>,
+    pub cached_image: Option<PreparedImageRef<'a>>,
     pub width: Option<u32>,
     pub height: Option<u32>,
     pub stage: &'a ImageStageState,
@@ -235,7 +278,7 @@ fn render_checkerboard_canvas() -> impl IntoElement {
 
 struct StageRenderConfig<'a> {
     id: &'static str,
-    image: &'a Arc<Image>,
+    image: PreparedImageRef<'a>,
     width: Option<u32>,
     height: Option<u32>,
     stage: &'a ImageStageState,
@@ -318,7 +361,7 @@ where
             .top(px(pan_y))
             .flex_shrink_0()
             .child(
-                img(cfg.image.clone())
+                img(cfg.image.to_image_source())
                     .w(px(scaled_w))
                     .h(px(scaled_h))
                     .object_fit(ObjectFit::Contain),
@@ -339,7 +382,7 @@ where
             .justify_center()
             .p(cfg.fit_padding)
             .child(
-                img(cfg.image.clone())
+                img(cfg.image.to_image_source())
                     .max_w_full()
                     .max_h_full()
                     .size_full()
@@ -487,7 +530,7 @@ where
     let stage = render_image_stage(
         StageRenderConfig {
             id: "lightbox-image-stage",
-            image: props.image,
+            image: PreparedImageRef::Encoded(props.image),
             width: Some(props.width),
             height: Some(props.height),
             stage: props.stage,

@@ -11,11 +11,19 @@ use gpui_kit::{
     *,
 };
 
-use super::{SearchMatcher, merge_search_highlights};
+use super::{
+    SearchMatcher, active_accent_colors, merge_search_highlights,
+    viewport_highlight::{ViewportLang, highlight_viewport_slice},
+};
 use crate::selectable_text::SelectableText;
 
-/// Exact height of one source visual row (`text_sm` line + vertical padding), shared by both
-/// unwrapped and pre-wrapped modes so virtual scrolling has 0.0px height drift.
+/// Default monospace preview font size (`px`), matching GPUI `text_sm` (14px).
+pub const DEFAULT_TEXT_FONT_SIZE: f32 = 14.0;
+pub const MIN_TEXT_FONT_SIZE: f32 = 10.0;
+pub const MAX_TEXT_FONT_SIZE: f32 = 28.0;
+pub const TEXT_FONT_ZOOM_STEP: f32 = 2.0;
+
+/// Exact height of one source visual row at default 14px font size.
 pub const TEXT_ROW_HEIGHT_PX: f32 = 21.0;
 /// Top/bottom padding inside the code viewport (`py_2()`).
 pub const TEXT_LIST_PAD_Y: f32 = 8.0;
@@ -23,11 +31,22 @@ pub const TEXT_LIST_PAD_Y: f32 = 8.0;
 pub const TEXT_VIRTUAL_OVERSCAN: usize = 16;
 /// Horizontal column overscan kept left and right of the visible viewport in unwrapped mode.
 pub const TEXT_HORIZONTAL_OVERSCAN_COLS: usize = 48;
-/// Monospace column advance (`px`) shared by horizontal content width and horizontal virtual slicing.
+/// Monospace column advance (`px`) at default 14px font size.
 pub const MONO_CHAR_WIDTH_PX: f32 = 8.2;
 /// Bounded pool size for virtualized line `TextSelectionHandle` reuse (strictly exceeds max
 /// simultaneously visible + overscan rows even on tall 4K portrait displays).
 pub const MAX_TEXT_SELECTION_POOL: usize = 192;
+
+/// Returns `(row_height_px, mono_char_w_px, wrap_char_w_px)` scaled proportionally for `font_size`
+/// so 2D virtualization, word-wrap, minimap tracking, and line jumps remain pixel-exact at all sizes.
+pub fn text_layout_metrics(font_size: f32) -> (f32, f32, f32) {
+    let fs = font_size.clamp(MIN_TEXT_FONT_SIZE, MAX_TEXT_FONT_SIZE);
+    let ratio = fs / DEFAULT_TEXT_FONT_SIZE;
+    let row_h = (TEXT_ROW_HEIGHT_PX * ratio).round().max(15.0);
+    let mono_w = MONO_CHAR_WIDTH_PX * ratio;
+    let wrap_w = 8.65 * ratio;
+    (row_h, mono_w, wrap_w)
+}
 
 const MINIMAP_WIDTH_PX: f32 = 76.0;
 const MINIMAP_PAD_X: f32 = 6.0;
@@ -93,13 +112,24 @@ pub struct HorizontalTextWindow {
 }
 
 impl HorizontalTextWindow {
-    pub fn compute(max_cols: usize, scroll_x: f32, viewport_w: f32, gutter_w: f32) -> Self {
+    pub fn compute(
+        max_cols: usize,
+        scroll_x: f32,
+        viewport_w: f32,
+        gutter_w: f32,
+        mono_char_w: f32,
+    ) -> Self {
         if max_cols == 0 {
             return Self {
                 start_col: 0,
                 end_col: 0,
             };
         }
+        let char_w = if mono_char_w.is_finite() && mono_char_w > 1.0 {
+            mono_char_w
+        } else {
+            MONO_CHAR_WIDTH_PX
+        };
         let vp_w = if viewport_w.is_finite() && viewport_w > 64.0 {
             viewport_w
         } else {
@@ -111,8 +141,8 @@ impl HorizontalTextWindow {
         } else {
             0.0
         };
-        let first_col = ((code_scroll_x / MONO_CHAR_WIDTH_PX).floor() as usize).min(max_cols);
-        let visible_cols = ((vp_w / MONO_CHAR_WIDTH_PX).ceil() as usize).max(48);
+        let first_col = ((code_scroll_x / char_w).floor() as usize).min(max_cols);
+        let visible_cols = ((vp_w / char_w).ceil() as usize).max(48);
         let start_col = first_col
             .saturating_sub(TEXT_HORIZONTAL_OVERSCAN_COLS)
             .min(max_cols);
@@ -408,7 +438,12 @@ pub struct VirtualTextWindow {
 impl VirtualTextWindow {
     /// Exact O(1) visible range calculation for fixed-height visual rows (used in both unwrapped
     /// and pre-wrapped modes so total scrollable height is strictly constant with zero thumb jump).
-    pub fn compute_fixed(total_rows: usize, scroll_y: f32, viewport_h: f32) -> Self {
+    pub fn compute_fixed(
+        total_rows: usize,
+        scroll_y: f32,
+        viewport_h: f32,
+        row_height: f32,
+    ) -> Self {
         if total_rows == 0 {
             return Self {
                 start_idx: 0,
@@ -417,6 +452,11 @@ impl VirtualTextWindow {
                 bottom_spacer_h: 0.0,
             };
         }
+        let rh = if row_height.is_finite() && row_height > 4.0 {
+            row_height
+        } else {
+            TEXT_ROW_HEIGHT_PX
+        };
         let vp_h = if viewport_h.is_finite() && viewport_h > 1.0 {
             viewport_h
         } else {
@@ -427,8 +467,8 @@ impl VirtualTextWindow {
         } else {
             0.0
         };
-        let first_visible = ((scroll / TEXT_ROW_HEIGHT_PX).floor() as usize).min(total_rows);
-        let visible_count = ((vp_h / TEXT_ROW_HEIGHT_PX).ceil() as usize).max(1);
+        let first_visible = ((scroll / rh).floor() as usize).min(total_rows);
+        let visible_count = ((vp_h / rh).ceil() as usize).max(1);
         let start_idx = first_visible
             .saturating_sub(TEXT_VIRTUAL_OVERSCAN)
             .min(total_rows);
@@ -436,8 +476,8 @@ impl VirtualTextWindow {
             .saturating_add(visible_count)
             .saturating_add(TEXT_VIRTUAL_OVERSCAN)
             .min(total_rows);
-        let top_spacer_h = start_idx as f32 * TEXT_ROW_HEIGHT_PX;
-        let bottom_spacer_h = total_rows.saturating_sub(end_idx) as f32 * TEXT_ROW_HEIGHT_PX;
+        let top_spacer_h = start_idx as f32 * rh;
+        let bottom_spacer_h = total_rows.saturating_sub(end_idx) as f32 * rh;
         Self {
             start_idx,
             end_idx,
@@ -457,6 +497,10 @@ pub struct PreparedTextView {
 }
 
 impl PreparedTextView {
+    pub fn line_count(&self) -> usize {
+        self.lines.len().max(1)
+    }
+
     pub fn build(
         content: &str,
         highlighted_lines: Option<&[Vec<StyledSpan>]>,
@@ -468,8 +512,8 @@ impl PreparedTextView {
         let mut match_count = 0usize;
 
         // ALWAYS iterate ALL lines of `content` — syntax highlighting cap MUST NEVER silently
-        // truncate lines beyond `highlighted_lines.len()`; remaining lines seamlessly fall back
-        // to plain text.
+        // truncate lines beyond `highlighted_lines.len()`; remaining lines and oversized lines
+        // highlight on demand for the currently visible viewport slice.
         for (idx, raw_line) in content.lines().enumerate() {
             let (plain, highlights, segs) = if let Some(spans) =
                 highlighted_lines.and_then(|hl| hl.get(idx))
@@ -608,6 +652,9 @@ impl PreparedTextView {
     }
 }
 
+pub type TextClickHandler = Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
+pub type TextZoomHandler = Box<dyn Fn(i8, &mut Window, &mut App) + 'static>;
+
 pub struct TextViewProps<'a> {
     pub content: &'a str,
     pub encoding: &'a str,
@@ -617,7 +664,11 @@ pub struct TextViewProps<'a> {
     pub truncated: bool,
     pub total_bytes: u64,
     pub format_active: bool,
+    pub formatting_in_progress: bool,
     pub is_minified: bool,
+    pub can_format: bool,
+    pub font_size: f32,
+    pub highlighted_jump_line: Option<usize>,
     pub search: &'a SearchMatcher,
     pub active_match_line: Option<usize>,
     pub word_wrap: bool,
@@ -625,6 +676,9 @@ pub struct TextViewProps<'a> {
     pub scroll_handle: &'a ScrollHandle,
     pub selection_handles: &'a [TextSelectionHandle],
     pub minimap_drag_grab_y: &'a Rc<Cell<Option<f32>>>,
+    pub on_toggle_format: Option<TextClickHandler>,
+    pub on_open_goto_line: Option<TextClickHandler>,
+    pub on_text_zoom: Option<TextZoomHandler>,
     pub strings: &'a Strings,
 }
 
@@ -634,8 +688,9 @@ pub struct TextViewProps<'a> {
 ///   drift and rock-steady minimap tracking even on 16,000-char wrapped JSON lines)
 /// - Horizontal column virtualization in unwrapped mode so multi-MB single-line minified JSON/JS
 ///   never hands millions of glyphs to DirectWrite/CoreText
-/// - Explicit `ScrollHandle` + native `Scrollbar` (no `.overflow_scrollbar()` layout conflicts)
-/// - Toggleable Word Wrap (vertical-only scroll when wrapped; exact longest-line 2D scroll when unwrapped)
+/// - On-demand O(visible_chars) viewport syntax highlighting for lines beyond the `syntect` line
+///   cap AND for visible slices of oversized minified lines (`> 8 KiB`)
+/// - Proportional font-size zooming (`10px..=28px`), Go-to-Line indicator, and clickable status pills
 /// - Optional VS Code-style GPU-painted Code Minimap synchronized directly to live current-frame
 ///   `ScrollHandle` bounds & offset (zero flex pixel-rounding drift, zero 1-frame lag, full-window drag)
 pub fn render_text_view(props: TextViewProps<'_>, cx: &App) -> AnyElement {
@@ -648,7 +703,11 @@ pub fn render_text_view(props: TextViewProps<'_>, cx: &App) -> AnyElement {
         truncated,
         total_bytes,
         format_active,
+        formatting_in_progress,
         is_minified,
+        can_format,
+        font_size,
+        highlighted_jump_line,
         search,
         active_match_line,
         word_wrap,
@@ -656,13 +715,22 @@ pub fn render_text_view(props: TextViewProps<'_>, cx: &App) -> AnyElement {
         scroll_handle,
         selection_handles,
         minimap_drag_grab_y,
+        on_toggle_format,
+        on_open_goto_line,
+        on_text_zoom,
         strings,
     } = props;
+
+    let fs = font_size.clamp(MIN_TEXT_FONT_SIZE, MAX_TEXT_FONT_SIZE);
+    let (row_height_px, mono_char_w_px, wrap_char_w_px) = text_layout_metrics(fs);
+    let viewport_lang = ViewportLang::from_hint(language_hint);
 
     let mono_font = cx.theme().mono_font_family.clone();
     let gutter_fg = cx.theme().muted_foreground.opacity(0.55);
     let gutter_border = cx.theme().border.opacity(0.28);
     let note_muted = cx.theme().muted_foreground;
+    let (accent_base, accent_fg, accent_bg) = active_accent_colors(cx);
+    let jump_row_bg = accent_base.opacity(0.14);
     let row_match_bg = Hsla::from(rgb(0xF59E0B)).opacity(0.10);
     let active_row_bg = Hsla::from(rgb(0xF97316)).opacity(0.18);
     let span_match_bg = Hsla::from(rgb(0xF59E0B)).opacity(0.32);
@@ -690,7 +758,7 @@ pub fn render_text_view(props: TextViewProps<'_>, cx: &App) -> AnyElement {
     } else {
         42.0
     };
-    let exact_content_width = (max_cols as f32 * MONO_CHAR_WIDTH_PX + gutter_w + 46.0).max(320.0);
+    let exact_content_width = (max_cols as f32 * mono_char_w_px + gutter_w + 46.0).max(320.0);
 
     let cur_scroll_x: f32 = (-scroll_handle.offset().x).into();
     let cur_scroll_y: f32 = (-scroll_handle.offset().y).into();
@@ -704,7 +772,7 @@ pub fn render_text_view(props: TextViewProps<'_>, cx: &App) -> AnyElement {
         .flex_shrink_0()
         .py(px(TEXT_LIST_PAD_Y))
         .font_family(mono_font)
-        .text_sm()
+        .text_size(px(fs))
         .text_color(fg_default)
         .gap_0();
 
@@ -725,14 +793,15 @@ pub fn render_text_view(props: TextViewProps<'_>, cx: &App) -> AnyElement {
         };
         // Subtract gutter + gap (12px) + px_3*2 (24px) + scrollbar breathing room (20px).
         let avail_code_w = (effective_vp_w - gutter_w - 56.0).max(140.0);
-        let wrap_cols = ((avail_code_w / 8.65).floor() as usize).max(16);
+        let wrap_cols = ((avail_code_w / wrap_char_w_px).floor() as usize).max(16);
         view.ensure_wrapped(wrap_cols);
 
         let wrapped_ref = view.wrapped_cache.borrow();
         let wrapped = wrapped_ref.as_ref().expect("wrapped cache populated");
         active_minimap_rows = Rc::clone(&wrapped.minimap_rows);
 
-        let vwin = VirtualTextWindow::compute_fixed(wrapped.rows.len(), cur_scroll_y, vp_h);
+        let vwin =
+            VirtualTextWindow::compute_fixed(wrapped.rows.len(), cur_scroll_y, vp_h, row_height_px);
         if vwin.top_spacer_h > 0.5 {
             rows = rows.child(div().w_full().h(px(vwin.top_spacer_h)).flex_shrink_0());
         }
@@ -744,12 +813,13 @@ pub fn render_text_view(props: TextViewProps<'_>, cx: &App) -> AnyElement {
             let seg_matches = slice_matches_for_segment(&line.matches, &vrow.byte_range);
             let is_match = !seg_matches.is_empty();
             let is_active = active_match_line == Some(logical_idx) && !line.matches.is_empty();
+            let is_jump = highlighted_jump_line == Some(logical_idx);
 
             let mut line_el = div()
                 .flex()
                 .flex_row()
                 .w_full()
-                .h(px(TEXT_ROW_HEIGHT_PX))
+                .h(px(row_height_px))
                 .items_center()
                 .flex_shrink_0()
                 .px_3()
@@ -758,6 +828,8 @@ pub fn render_text_view(props: TextViewProps<'_>, cx: &App) -> AnyElement {
                 line_el = line_el.bg(active_row_bg);
             } else if is_match {
                 line_el = line_el.bg(row_match_bg);
+            } else if is_jump {
+                line_el = line_el.bg(jump_row_bg);
             }
 
             let gutter_label = if vrow.is_first_segment {
@@ -772,6 +844,8 @@ pub fn render_text_view(props: TextViewProps<'_>, cx: &App) -> AnyElement {
                 .border_r_1()
                 .border_color(if is_active {
                     Hsla::from(rgb(0xF97316))
+                } else if is_jump {
+                    accent_base
                 } else {
                     gutter_border
                 })
@@ -779,6 +853,8 @@ pub fn render_text_view(props: TextViewProps<'_>, cx: &App) -> AnyElement {
                 .text_xs()
                 .text_color(if is_active {
                     Hsla::from(rgb(0xEA580C))
+                } else if is_jump {
+                    accent_fg
                 } else {
                     gutter_fg
                 })
@@ -791,7 +867,13 @@ pub fn render_text_view(props: TextViewProps<'_>, cx: &App) -> AnyElement {
                 seg_text.to_string()
             };
 
-            let seg_highlights = slice_highlights_for_segment(&line.highlights, &vrow.byte_range);
+            let seg_highlights = if !line.highlights.is_empty() {
+                slice_highlights_for_segment(&line.highlights, &vrow.byte_range)
+            } else if let Some(vlang) = viewport_lang {
+                highlight_viewport_slice(&line.plain, vrow.byte_range.clone(), vlang)
+            } else {
+                Vec::new()
+            };
             let merged_highlights = if is_match {
                 merge_search_highlights(
                     seg_highlights,
@@ -838,8 +920,9 @@ pub fn render_text_view(props: TextViewProps<'_>, cx: &App) -> AnyElement {
         }
     } else {
         active_minimap_rows = Rc::clone(&view.minimap_rows);
-        let vwin = VirtualTextWindow::compute_fixed(total_lines, cur_scroll_y, vp_h);
-        let hwin = HorizontalTextWindow::compute(max_cols, cur_scroll_x, vp_w, gutter_w);
+        let vwin = VirtualTextWindow::compute_fixed(total_lines, cur_scroll_y, vp_h, row_height_px);
+        let hwin =
+            HorizontalTextWindow::compute(max_cols, cur_scroll_x, vp_w, gutter_w, mono_char_w_px);
         if vwin.top_spacer_h > 0.5 {
             rows = rows.child(div().w_full().h(px(vwin.top_spacer_h)).flex_shrink_0());
         }
@@ -848,11 +931,12 @@ pub fn render_text_view(props: TextViewProps<'_>, cx: &App) -> AnyElement {
             let line = &prepared[idx];
             let is_match = !line.matches.is_empty();
             let is_active = active_match_line == Some(idx) && is_match;
+            let is_jump = highlighted_jump_line == Some(idx);
             let mut line_el = div()
                 .flex()
                 .flex_row()
                 .w_full()
-                .h(px(TEXT_ROW_HEIGHT_PX))
+                .h(px(row_height_px))
                 .items_center()
                 .flex_shrink_0()
                 .px_3()
@@ -861,6 +945,8 @@ pub fn render_text_view(props: TextViewProps<'_>, cx: &App) -> AnyElement {
                 line_el = line_el.bg(active_row_bg);
             } else if is_match {
                 line_el = line_el.bg(row_match_bg);
+            } else if is_jump {
+                line_el = line_el.bg(jump_row_bg);
             }
 
             let gutter = div()
@@ -870,6 +956,8 @@ pub fn render_text_view(props: TextViewProps<'_>, cx: &App) -> AnyElement {
                 .border_r_1()
                 .border_color(if is_active {
                     Hsla::from(rgb(0xF97316))
+                } else if is_jump {
+                    accent_base
                 } else {
                     gutter_border
                 })
@@ -877,6 +965,8 @@ pub fn render_text_view(props: TextViewProps<'_>, cx: &App) -> AnyElement {
                 .text_xs()
                 .text_color(if is_active {
                     Hsla::from(rgb(0xEA580C))
+                } else if is_jump {
+                    accent_fg
                 } else {
                     gutter_fg
                 })
@@ -892,7 +982,13 @@ pub fn render_text_view(props: TextViewProps<'_>, cx: &App) -> AnyElement {
                 } else {
                     seg_str.to_string()
                 };
-                let seg_hl = slice_highlights_for_segment(&line.highlights, &seg_range);
+                let seg_hl = if !line.highlights.is_empty() {
+                    slice_highlights_for_segment(&line.highlights, &seg_range)
+                } else if let Some(vlang) = viewport_lang {
+                    highlight_viewport_slice(&line.plain, seg_range.clone(), vlang)
+                } else {
+                    Vec::new()
+                };
                 let seg_matches = slice_matches_for_segment(&line.matches, &seg_range);
                 let merged = if !seg_matches.is_empty() {
                     merge_search_highlights(
@@ -907,20 +1003,23 @@ pub fn render_text_view(props: TextViewProps<'_>, cx: &App) -> AnyElement {
                 } else {
                     seg_hl
                 };
-                (
-                    display,
-                    merged,
-                    actual_start_col as f32 * MONO_CHAR_WIDTH_PX,
-                )
+                (display, merged, actual_start_col as f32 * mono_char_w_px)
             } else {
                 let display = if line.plain.is_empty() {
                     " ".to_string()
                 } else {
                     line.plain.clone()
                 };
+                let base_hl = if !line.highlights.is_empty() {
+                    line.highlights.clone()
+                } else if let Some(vlang) = viewport_lang {
+                    highlight_viewport_slice(&line.plain, 0..line.plain.len(), vlang)
+                } else {
+                    Vec::new()
+                };
                 let merged = if is_match {
                     merge_search_highlights(
-                        line.highlights.clone(),
+                        base_hl,
                         &line.matches,
                         if is_active {
                             active_span_bg
@@ -929,7 +1028,7 @@ pub fn render_text_view(props: TextViewProps<'_>, cx: &App) -> AnyElement {
                         },
                     )
                 } else {
-                    line.highlights.clone()
+                    base_hl
                 };
                 (display, merged, 0.0)
             };
@@ -1271,57 +1370,219 @@ pub fn render_text_view(props: TextViewProps<'_>, cx: &App) -> AnyElement {
         .h_full()
         .child(workspace_row);
 
-    let mut notes = Vec::new();
+    let hover_bg = cx.theme().accent.opacity(0.16);
+    let mut left_items: Vec<AnyElement> = Vec::new();
+    let push_sep = |items: &mut Vec<AnyElement>| {
+        if !items.is_empty() {
+            items.push(
+                div()
+                    .text_color(note_muted.opacity(0.55))
+                    .child("·")
+                    .into_any_element(),
+            );
+        }
+    };
+
     if let Some(lang) = language_hint
         && !lang.is_empty()
     {
-        notes.push(lang.to_string());
+        left_items.push(div().child(lang.to_string()).into_any_element());
     }
     if !encoding.is_empty() {
-        notes.push(encoding.to_string());
+        push_sep(&mut left_items);
+        left_items.push(div().child(encoding.to_string()).into_any_element());
     }
-    notes.push(format!("{total_lines} {}", strings.unit_lines));
-    if format_active {
-        notes.push(strings.text_formatted_badge.to_string());
-    } else if is_minified {
-        notes.push(strings.text_minified_hint.to_string());
-    }
-    if search.error().is_some() {
-        notes.push(strings.search_invalid_regex.to_string());
-    } else if search.is_active() {
-        notes.push(format!(
-            "{match_count} {} (\"{}\")",
-            strings.unit_matches,
-            search.query()
-        ));
-    }
-    if truncated {
-        notes.push(format!(
-            "{} ({} {})",
-            strings.text_excerpt,
-            strings.text_total,
-            format_bytes(total_bytes)
-        ));
-    }
-    if !notes.is_empty() {
-        container = container.child(
+    push_sep(&mut left_items);
+    let line_label = format!("{total_lines} {}", strings.unit_lines);
+    if let Some(on_goto) = on_open_goto_line {
+        left_items.push(
             div()
-                .px_3()
-                .py(px(5.0))
-                .border_t_1()
-                .border_color(border)
-                .text_xs()
-                .text_color(note_muted)
-                .child(notes.join(" · ")),
+                .id("text-status-goto-line")
+                .px(px(5.0))
+                .py(px(1.0))
+                .rounded_sm()
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover_bg))
+                .on_click(move |ev, window, cx| on_goto(ev, window, cx))
+                .child(line_label)
+                .into_any_element(),
+        );
+    } else {
+        left_items.push(div().child(line_label).into_any_element());
+    }
+
+    if formatting_in_progress {
+        push_sep(&mut left_items);
+        left_items.push(
+            div()
+                .px(px(7.0))
+                .py(px(1.0))
+                .rounded_full()
+                .bg(accent_bg)
+                .text_color(accent_fg)
+                .child(strings.text_formatting)
+                .into_any_element(),
+        );
+    } else if format_active {
+        push_sep(&mut left_items);
+        let mut pill = div()
+            .id("text-status-formatted-pill")
+            .px(px(7.0))
+            .py(px(1.0))
+            .rounded_full()
+            .bg(accent_bg)
+            .text_color(accent_fg)
+            .font_weight(FontWeight::MEDIUM)
+            .child(strings.text_formatted_badge);
+        if let Some(on_fmt) = on_toggle_format {
+            pill = pill
+                .cursor_pointer()
+                .on_click(move |ev, window, cx| on_fmt(ev, window, cx));
+        }
+        left_items.push(pill.into_any_element());
+    } else if is_minified && can_format {
+        push_sep(&mut left_items);
+        let mut pill = div()
+            .id("text-status-format-cta")
+            .px(px(8.0))
+            .py(px(1.0))
+            .rounded_full()
+            .bg(accent_bg)
+            .border_1()
+            .border_color(accent_base.opacity(0.45))
+            .text_color(accent_fg)
+            .font_weight(FontWeight::MEDIUM)
+            .child(strings.text_minified_hint);
+        if let Some(on_fmt) = on_toggle_format {
+            pill = pill
+                .cursor_pointer()
+                .hover(move |s| s.bg(accent_base.opacity(0.26)))
+                .on_click(move |ev, window, cx| on_fmt(ev, window, cx));
+        }
+        left_items.push(pill.into_any_element());
+    }
+
+    if search.error().is_some() {
+        push_sep(&mut left_items);
+        left_items.push(
+            div()
+                .text_color(Hsla::from(rgb(0xDC2626)))
+                .child(strings.search_invalid_regex)
+                .into_any_element(),
+        );
+    } else if search.is_active() {
+        push_sep(&mut left_items);
+        left_items.push(
+            div()
+                .child(format!(
+                    "{match_count} {} (\"{}\")",
+                    strings.unit_matches,
+                    search.query()
+                ))
+                .into_any_element(),
         );
     }
+
+    if truncated {
+        push_sep(&mut left_items);
+        left_items.push(
+            div()
+                .child(format!(
+                    "{} ({} {})",
+                    strings.text_excerpt,
+                    strings.text_total,
+                    format_bytes(total_bytes)
+                ))
+                .into_any_element(),
+        );
+    }
+
+    let mut status_bar = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .px_3()
+        .py(px(4.0))
+        .flex_shrink_0()
+        .border_t_1()
+        .border_color(border)
+        .text_xs()
+        .text_color(note_muted)
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .flex_1()
+                .min_w(px(0.0))
+                .gap(px(5.0))
+                .overflow_hidden()
+                .children(left_items),
+        );
+
+    if let Some(on_zoom) = on_text_zoom {
+        let on_zoom = Rc::new(on_zoom);
+        let z_out = Rc::clone(&on_zoom);
+        let z_reset = Rc::clone(&on_zoom);
+        let z_in = on_zoom;
+        let is_custom_fs = (fs - DEFAULT_TEXT_FONT_SIZE).abs() > 0.1;
+        status_bar = status_bar.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .flex_shrink_0()
+                .gap(px(2.0))
+                .child(
+                    div()
+                        .id("text-zoom-out")
+                        .px(px(5.0))
+                        .py(px(1.0))
+                        .rounded_sm()
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(hover_bg))
+                        .on_click(move |_, window, cx| z_out(-1, window, cx))
+                        .child("−"),
+                )
+                .child(
+                    div()
+                        .id("text-zoom-reset")
+                        .px(px(5.0))
+                        .py(px(1.0))
+                        .rounded_sm()
+                        .cursor_pointer()
+                        .text_color(if is_custom_fs { accent_fg } else { note_muted })
+                        .hover(move |s| s.bg(hover_bg))
+                        .on_click(move |_, window, cx| z_reset(0, window, cx))
+                        .child(format!("{}px", fs.round() as u32)),
+                )
+                .child(
+                    div()
+                        .id("text-zoom-in")
+                        .px(px(5.0))
+                        .py(px(1.0))
+                        .rounded_sm()
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(hover_bg))
+                        .on_click(move |_, window, cx| z_in(1, window, cx))
+                        .child("+"),
+                ),
+        );
+    }
+
+    container = container.child(status_bar);
 
     container.into_any_element()
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{MINIMAP_MIN_SEG_W, MINIMAP_PAD_Y, MinimapGeometry, compute_minimap_segment_spans};
+    use super::{
+        MINIMAP_MIN_SEG_W, MINIMAP_PAD_Y, MinimapGeometry, compute_minimap_segment_spans,
+        text_layout_metrics,
+    };
 
     #[test]
     fn minimap_segment_spans_never_panic_on_publish_baseline_dead_zone_lines() {
@@ -1463,7 +1724,7 @@ mod tests {
         let total = 20_000usize;
         let vp_h = 630.0; // 30 visible rows
 
-        let top = VirtualTextWindow::compute_fixed(total, 0.0, vp_h);
+        let top = VirtualTextWindow::compute_fixed(total, 0.0, vp_h, TEXT_ROW_HEIGHT_PX);
         assert_eq!(top.start_idx, 0);
         assert!(top.end_idx <= 64);
         assert_eq!(top.top_spacer_h, 0.0);
@@ -1474,13 +1735,22 @@ mod tests {
                 < 1.0
         );
 
-        let mid = VirtualTextWindow::compute_fixed(total, 10_000.0 * TEXT_ROW_HEIGHT_PX, vp_h);
+        let mid = VirtualTextWindow::compute_fixed(
+            total,
+            10_000.0 * TEXT_ROW_HEIGHT_PX,
+            vp_h,
+            TEXT_ROW_HEIGHT_PX,
+        );
         assert!(mid.start_idx > 9_950 && mid.start_idx < 10_000);
         assert!(mid.end_idx - mid.start_idx <= 70);
         assert!(mid.top_spacer_h > 0.0 && mid.bottom_spacer_h > 0.0);
 
-        let bot =
-            VirtualTextWindow::compute_fixed(total, (total as f32) * TEXT_ROW_HEIGHT_PX, vp_h);
+        let bot = VirtualTextWindow::compute_fixed(
+            total,
+            (total as f32) * TEXT_ROW_HEIGHT_PX,
+            vp_h,
+            TEXT_ROW_HEIGHT_PX,
+        );
         assert_eq!(bot.end_idx, total);
         assert_eq!(bot.bottom_spacer_h, 0.0);
         assert!(bot.end_idx - bot.start_idx <= 70);
@@ -1563,7 +1833,8 @@ mod tests {
         let vp_h = 630.0;
         for step in 0..=20 {
             let scroll_y = (step as f32 / 20.0) * expected_total_h;
-            let win = VirtualTextWindow::compute_fixed(total_visual, scroll_y, vp_h);
+            let win =
+                VirtualTextWindow::compute_fixed(total_visual, scroll_y, vp_h, TEXT_ROW_HEIGHT_PX);
             let rendered_h = win.top_spacer_h
                 + (win.end_idx - win.start_idx) as f32 * TEXT_ROW_HEIGHT_PX
                 + win.bottom_spacer_h;
@@ -1581,6 +1852,10 @@ mod tests {
             slice_line_by_visual_cols,
         };
 
+        let (row_h_14, mono_14, _) = text_layout_metrics(14.0);
+        assert!((row_h_14 - 21.0).abs() < 1e-3);
+        assert!((mono_14 - MONO_CHAR_WIDTH_PX).abs() < 1e-3);
+
         // 1. 2MB single-line minified JSON with empty skipped highlight list must preserve verbatim
         //    text and slice horizontally in O(1) to a tiny visible window.
         let minified = format!(
@@ -1595,14 +1870,21 @@ mod tests {
         assert_eq!(view.lines.len(), 1);
         assert_eq!(view.lines[0].plain.len(), minified.len());
 
-        let hwin_left = HorizontalTextWindow::compute(view.max_cols, 0.0, 960.0, 42.0);
+        let hwin_left =
+            HorizontalTextWindow::compute(view.max_cols, 0.0, 960.0, 42.0, MONO_CHAR_WIDTH_PX);
         let (r_left, col_left) =
             slice_line_by_visual_cols(&view.lines[0].plain, hwin_left.start_col, hwin_left.end_col);
         assert_eq!(col_left, 0);
         assert!(r_left.len() < 300, "visible slice must stay bounded");
 
         let mid_scroll_x = 1_000_000.0 * MONO_CHAR_WIDTH_PX;
-        let hwin_mid = HorizontalTextWindow::compute(view.max_cols, mid_scroll_x, 960.0, 42.0);
+        let hwin_mid = HorizontalTextWindow::compute(
+            view.max_cols,
+            mid_scroll_x,
+            960.0,
+            42.0,
+            MONO_CHAR_WIDTH_PX,
+        );
         let (r_mid, col_mid) =
             slice_line_by_visual_cols(&view.lines[0].plain, hwin_mid.start_col, hwin_mid.end_col);
         assert!(col_mid > 999_000);

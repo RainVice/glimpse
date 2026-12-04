@@ -332,6 +332,151 @@ pub fn extract_html_attr(attrs: &str, name: &str) -> Option<String> {
     }
 }
 
+/// Zero-allocation case-insensitive ASCII substring search over arbitrary bytes.
+fn bytes_contains_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> bool {
+    if needle_lower.is_empty() || haystack.len() < needle_lower.len() {
+        return false;
+    }
+    let first = needle_lower[0];
+    let last_start = haystack.len() - needle_lower.len();
+    let mut i = 0usize;
+    while i <= last_start {
+        if haystack[i].to_ascii_lowercase() == first
+            && haystack[i..i + needle_lower.len()].eq_ignore_ascii_case(needle_lower)
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Classifies whether an SVG requires a full browser engine (WebView2 / WKWebView) instead of
+/// pure-Rust `resvg` dynamic rasterization.
+///
+/// Returns `true` for modern/interactive SVGs containing HTML `<foreignObject>` (Mermaid, draw.io,
+/// Excalidraw), CSS custom properties (`var(--`), `color-mix(`, SMIL/CSS animations, `<script>`,
+/// or CSS `@import` rules. Simple vector icons, logos, illustrations, and charts return `false`
+/// and render natively inside GPUI with zero WebView overhead and zero flash.
+pub fn svg_requires_browser_renderer(bytes: &[u8]) -> bool {
+    const BROWSER_FEATURES: &[&[u8]] = &[
+        b"<foreignobject",
+        b"var(--",
+        b"color-mix(",
+        b"<animate",
+        b"<set ",
+        b"<set\t",
+        b"<set\n",
+        b"<set\r",
+        b"<script",
+        b"@import",
+        b"@keyframes",
+    ];
+    BROWSER_FEATURES
+        .iter()
+        .any(|needle| bytes_contains_ascii_ci(bytes, needle))
+}
+
+/// Returns `true` when `content` looks like a minified/compressed single-line file that would
+/// strongly benefit from pretty-printing via a Formatter plugin.
+pub fn is_likely_minified(content: &str) -> bool {
+    if content.len() < 1024 {
+        return false;
+    }
+    let mut long_early_line = false;
+    let mut line_count = 0usize;
+    for line in content.lines().take(8) {
+        line_count += 1;
+        if line.len() >= 1024 {
+            long_early_line = true;
+            break;
+        }
+    }
+    long_early_line || (content.len() >= 2048 && line_count <= 3)
+}
+
+/// Maps a syntax highlighter language label or file extension to canonical lowercase extension
+/// tokens used for matching `PluginKind::Formatter` plugins.
+pub fn normalize_language_tokens(
+    language_hint: Option<&str>,
+    file_name: &str,
+    content: &str,
+) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut push_unique = |tok: &str| {
+        let clean = tok.trim().trim_start_matches('.').to_ascii_lowercase();
+        if !clean.is_empty() && !tokens.iter().any(|t| t == &clean) {
+            tokens.push(clean);
+        }
+    };
+
+    if let Some(ext) = file_name
+        .rsplit('.')
+        .next()
+        .filter(|_| file_name.contains('.'))
+    {
+        push_unique(ext);
+    }
+
+    if let Some(hint) = language_hint {
+        let stripped = hint
+            .trim()
+            .strip_suffix("(auto)")
+            .unwrap_or(hint)
+            .trim()
+            .to_ascii_lowercase();
+        if !stripped.is_empty() {
+            push_unique(&stripped);
+            match stripped.as_str() {
+                "javascript" | "javascript (babel)" | "ecmascript" => push_unique("js"),
+                "typescript" => push_unique("ts"),
+                "typescriptreact" | "tsx" => {
+                    push_unique("tsx");
+                    push_unique("ts");
+                }
+                "jsx" => {
+                    push_unique("jsx");
+                    push_unique("js");
+                }
+                "rust" => push_unique("rs"),
+                "json with comments" | "jsonc" => {
+                    push_unique("jsonc");
+                    push_unique("json");
+                }
+                "json lines" | "ndjson" | "jsonl" => {
+                    push_unique("jsonl");
+                    push_unique("json");
+                }
+                "xml" | "svg" => push_unique("xml"),
+                "html" | "xhtml" => push_unique("html"),
+                "scss" | "sass" => push_unique("scss"),
+                "less" => push_unique("less"),
+                "css" => push_unique("css"),
+                "sql" | "postgresql" | "mysql" | "sqlite" | "tsql" => push_unique("sql"),
+                "toml" => push_unique("toml"),
+                _ => {}
+            }
+        }
+    }
+
+    // Content sniff fallback for `.txt` or extensionless payloads containing raw JSON/XML.
+    let trimmed = content.trim_start();
+    if (trimmed.starts_with('{') || trimmed.starts_with('['))
+        && trimmed[..trimmed.floor_char_boundary(trimmed.len().min(512))].contains('"')
+    {
+        push_unique("json");
+    } else if trimmed.starts_with("<?xml")
+        || trimmed.starts_with("<!DOCTYPE")
+        || trimmed.starts_with("<!doctype")
+        || trimmed.starts_with("<svg")
+        || trimmed.starts_with("<html")
+    {
+        push_unique("xml");
+    }
+
+    tokens
+}
+
 /// Resolves a local filesystem image/asset path referenced inside Markdown or HTML documents
 /// relative to `base_dir`, ignoring remote URLs (`http:`, `https:`, `data:`, `//`).
 pub fn resolve_local_asset_path(src: &str, base_dir: Option<&Path>) -> Option<String> {
@@ -393,6 +538,41 @@ mod tests {
         }
         svg.push_str("中文边界验证</g></svg>");
         assert_eq!(parse_svg_dimensions(svg.as_bytes()), (Some(960), Some(540)));
+    }
+
+    #[test]
+    fn classifies_simple_vs_complex_svgs_for_hybrid_pipeline() {
+        let simple_icon = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M2 2h20v20H2z" fill="#2563eb"/></svg>"##;
+        assert!(!svg_requires_browser_renderer(simple_icon));
+
+        let mermaid_foreign = br#"<svg xmlns="http://www.w3.org/2000/svg"><foreignObject width="100" height="24"><div>Node</div></foreignObject></svg>"#;
+        assert!(svg_requires_browser_renderer(mermaid_foreign));
+
+        let css_var_svg =
+            br#"<svg xmlns="http://www.w3.org/2000/svg"><style>path{fill:var(--accent)}</style></svg>"#;
+        assert!(svg_requires_browser_renderer(css_var_svg));
+
+        let color_mix_svg =
+            br#"<svg><rect style="fill: color-mix(in srgb, red 40%, blue)"/></svg>"#;
+        assert!(svg_requires_browser_renderer(color_mix_svg));
+
+        let animated_svg =
+            br#"<svg><rect><animate attributeName="x" from="0" to="10"/></rect></svg>"#;
+        assert!(svg_requires_browser_renderer(animated_svg));
+    }
+
+    #[test]
+    fn detects_minified_and_normalizes_language_tokens() {
+        let minified = format!(r#"{{"items":[{}]}}"#, r#"{"k":"value"},"#.repeat(120));
+        assert!(is_likely_minified(&minified));
+        assert!(!is_likely_minified("{\n  \"a\": 1\n}\n"));
+
+        let tokens = normalize_language_tokens(Some("JavaScript (auto)"), "bundle.txt", "var a=1;");
+        assert!(tokens.iter().any(|t| t == "js"));
+        assert!(tokens.iter().any(|t| t == "javascript"));
+
+        let sniffed = normalize_language_tokens(None, "payload.txt", r#"{"hello":"world"}"#);
+        assert!(sniffed.iter().any(|t| t == "json"));
     }
 
     #[test]
