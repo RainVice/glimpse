@@ -327,27 +327,6 @@ pub fn parse_svg_dimensions(bytes: &[u8]) -> (Option<u32>, Option<u32>) {
     (w, h)
 }
 
-/// Returns `true` when an SVG uses modern browser-only features (`<foreignObject>`, CSS variables,
-/// `color-mix()`, SMIL animations, `<script>`, `@import`, `@keyframes`) that pure-Rust `usvg/resvg`
-/// cannot faithfully render, signaling the caller to route it to `UiNode::WebFrame`.
-pub fn svg_requires_browser_renderer(bytes: &[u8]) -> bool {
-    let text = String::from_utf8_lossy(bytes);
-    let lower = text.to_ascii_lowercase();
-    [
-        "<foreignobject",
-        "var(--",
-        "color-mix(",
-        "<animate",
-        "<set ",
-        "<set>",
-        "<script",
-        "@import",
-        "@keyframes",
-    ]
-    .iter()
-    .any(|needle| lower.contains(needle))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -361,13 +340,11 @@ mod tests {
     }
 
     #[test]
-    fn parses_svg_dimensions_and_classifies_complex_svgs() {
+    fn parses_svg_dimensions_from_viewbox() {
         let simple = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M2 2h20" fill="#2563eb"/></svg>"##;
         assert_eq!(parse_svg_dimensions(simple), (Some(24), Some(24)));
-        assert!(!svg_requires_browser_renderer(simple));
 
-        let mermaid = br#"<svg viewBox="0 0 400 200"><foreignObject width="100" height="24"><div>Node</div></foreignObject></svg>"#;
-        assert_eq!(parse_svg_dimensions(mermaid), (Some(400), Some(200)));
-        assert!(svg_requires_browser_renderer(mermaid));
+        let styled = br#"<svg viewBox="0 0 400 200"><rect width="400" height="200"/></svg>"#;
+        assert_eq!(parse_svg_dimensions(styled), (Some(400), Some(200)));
     }
 }

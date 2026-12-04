@@ -300,12 +300,15 @@ pub enum EventTarget {
         event_id: String,
         payload: Option<String>,
     },
-    /// Dispatch a contributed action (e.g. text transform) to an external capability plugin.
+    /// Dispatch a contributed action to any external capability plugin.
     Contributor {
         plugin_id: String,
         capability: String,
         action_id: String,
         payload: Option<String>,
+        /// Optional human-readable busy indicator shown by the host while this action runs.
+        #[serde(default)]
+        busy_label: Option<String>,
     },
     /// Execute a host UI/OS effect directly.
     Host { effect: HostEffect },
@@ -336,6 +339,22 @@ impl EventTarget {
             capability: capability.into(),
             action_id: action_id.into(),
             payload: None,
+            busy_label: None,
+        }
+    }
+
+    pub fn contributor_with_busy(
+        plugin_id: impl Into<String>,
+        capability: impl Into<String>,
+        action_id: impl Into<String>,
+        busy_label: impl Into<String>,
+    ) -> Self {
+        Self::Contributor {
+            plugin_id: plugin_id.into(),
+            capability: capability.into(),
+            action_id: action_id.into(),
+            payload: None,
+            busy_label: Some(busy_label.into()),
         }
     }
 
@@ -356,6 +375,7 @@ pub struct SegmentOption {
 }
 
 /// Strictly constrained item types plugins may contribute to the standardized Header Bar.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum HeaderItem {
@@ -830,8 +850,47 @@ impl UiNode {
         }
     }
 
+    /// Collects the distinct generic widget primitives present in this UI tree so external
+    /// `chrome.contribute` plugins can inspect active surfaces without format-specific host hooks.
+    pub fn collect_widget_kinds(&self, out: &mut Vec<WidgetKind>) {
+        let mut push = |k: WidgetKind| {
+            if !out.contains(&k) {
+                out.push(k);
+            }
+        };
+        match self {
+            Self::VirtualText { .. } => push(WidgetKind::VirtualText),
+            Self::MediaStage { .. } => push(WidgetKind::MediaStage),
+            Self::DataGrid { .. } => push(WidgetKind::DataGrid),
+            Self::VirtualList { items, .. } => {
+                push(WidgetKind::VirtualList);
+                for it in items {
+                    it.content.collect_widget_kinds(out);
+                }
+            }
+            Self::WebFrame { .. } => push(WidgetKind::WebFrame),
+            Self::VectorCanvas { .. } => push(WidgetKind::VectorCanvas),
+            Self::Stack { children, .. } => {
+                for c in children {
+                    c.collect_widget_kinds(out);
+                }
+            }
+            Self::Scroll { child, .. } => child.collect_widget_kinds(out),
+            Self::Split { left, right, .. } => {
+                left.collect_widget_kinds(out);
+                right.collect_widget_kinds(out);
+            }
+            Self::Tabs { active, tabs, .. } => {
+                if let Some(tab) = tabs.iter().find(|t| &t.id == active).or(tabs.first()) {
+                    tab.body.collect_widget_kinds(out);
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// Finds the primary `VirtualText` node in this UI tree (if any), used generically by host
-    /// chrome/search/transform/GoToLine utilities without knowing any plugin format.
+    /// chrome/search/contributor/GoToLine utilities without knowing any plugin format.
     pub fn find_virtual_text(&self) -> Option<(&str, &str, Option<&str>, &str)> {
         match self {
             Self::VirtualText {
@@ -859,6 +918,18 @@ impl UiNode {
             _ => None,
         }
     }
+}
+
+/// Distinct high-level UI primitive kinds present in a rendered [`PluginView`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WidgetKind {
+    VirtualText,
+    MediaStage,
+    DataGrid,
+    VirtualList,
+    WebFrame,
+    VectorCanvas,
 }
 
 /// Unified, format-blind UI document returned by any Glimpse v2 plugin (`Open` / `Dispatch`).

@@ -34,19 +34,26 @@ pub const PRIMARY_WORKER_IDLE_SECS: u64 = 15;
 pub const PRELOADER_WORKER_IDLE_SECS: u64 = 8;
 pub const MAX_VIEWPORT_HL_CACHE_ENTRIES: usize = 512;
 
-/// Cached output of an external `text.transform` capability contributor (e.g. pretty-printer)
-/// attached to a `UiNode::VirtualText` instance.
-pub struct ActiveTextTransform {
+/// Reversible text/highlight overlay applied to a `UiNode::VirtualText` node by any external
+/// contributor capability returning `ContributorActionResponse::ReplaceVirtualText`.
+pub struct VirtualTextOverlay {
     pub plugin_id: String,
+    pub capability: String,
     pub action_id: String,
     pub enabled: bool,
-    pub in_progress: bool,
     pub content: String,
     pub highlighted_lines: Option<Vec<Vec<StyledSpan>>>,
-    pub status_label: Option<String>,
+    pub active_label: Option<String>,
 }
 
-/// Per-`UiNode::VirtualText` transient interaction, scroll, highlight-cache, and transform state.
+/// Active background contributor capability invocation attached to a view surface.
+pub struct BusyContributorJob {
+    pub plugin_id: String,
+    pub action_id: String,
+    pub busy_label: Option<String>,
+}
+
+/// Per-`UiNode::VirtualText` transient interaction, scroll, highlight-cache, and overlay state.
 pub struct VirtualTextSurface {
     pub prepared: Option<PreparedTextView>,
     pub last_scroll_x: f32,
@@ -60,7 +67,7 @@ pub struct VirtualTextSurface {
     pub minimap_drag_grab_y: Rc<Cell<Option<f32>>>,
     pub viewport_hl_cache: HashMap<ViewportSliceKey, Vec<(Range<usize>, HighlightStyle)>>,
     pub viewport_hl_inflight: HashSet<ViewportSliceKey>,
-    pub transform: Option<ActiveTextTransform>,
+    pub overlay: Option<VirtualTextOverlay>,
 }
 
 impl Default for VirtualTextSurface {
@@ -78,16 +85,16 @@ impl Default for VirtualTextSurface {
             minimap_drag_grab_y: Rc::new(Cell::new(None)),
             viewport_hl_cache: HashMap::new(),
             viewport_hl_inflight: HashSet::new(),
-            transform: None,
+            overlay: None,
         }
     }
 }
 
 impl VirtualTextSurface {
-    pub fn active_transform_content(&self) -> Option<(&str, Option<&[Vec<StyledSpan>]>)> {
-        let tf = self.transform.as_ref()?;
-        if tf.enabled && !tf.content.is_empty() {
-            Some((tf.content.as_str(), tf.highlighted_lines.as_deref()))
+    pub fn active_overlay_content(&self) -> Option<(&str, Option<&[Vec<StyledSpan>]>)> {
+        let ov = self.overlay.as_ref()?;
+        if ov.enabled && !ov.content.is_empty() {
+            Some((ov.content.as_str(), ov.highlighted_lines.as_deref()))
         } else {
             None
         }
@@ -117,7 +124,7 @@ pub type ViewportHighlightEntry = (ViewportSliceKey, Vec<(Range<usize>, Highligh
 /// Cached rasterized SVG paired with its `(device_w, device_h, rotation_quarters)` key.
 pub type RenderedSvgEntry = (Arc<RenderImage>, (u32, u32, u8));
 
-/// Async viewport highlight result returned from `glimpse-worker`'s `text.highlight` capability.
+/// Async viewport highlight result returned from `glimpse-worker`'s highlight capability provider.
 pub struct ViewportHighlightResult {
     pub generation: u64,
     pub is_embedded: bool,
@@ -143,6 +150,7 @@ pub struct ViewSurfaceState {
     pub media_checkerboards: HashMap<String, bool>,
     pub scroll_handles: HashMap<String, ScrollHandle>,
     pub virtual_texts: HashMap<String, VirtualTextSurface>,
+    pub busy_contributor: Option<BusyContributorJob>,
     pub grid_selections: HashMap<String, (usize, usize)>,
     pub text_inputs: HashMap<String, (Entity<InputState>, String)>,
     pub input_subscriptions: Vec<Subscription>,
@@ -169,6 +177,7 @@ impl Default for ViewSurfaceState {
             media_checkerboards: HashMap::new(),
             scroll_handles: HashMap::new(),
             virtual_texts: HashMap::new(),
+            busy_contributor: None,
             grid_selections: HashMap::new(),
             text_inputs: HashMap::new(),
             input_subscriptions: Vec::new(),
@@ -272,7 +281,6 @@ pub struct GlimpseViewer {
     pub current_index: usize,
     pub view: Option<Arc<PluginView>>,
     pub loading_target: Option<(String, u64, bool)>,
-    pub fast_preview_path: Option<PathBuf>,
 
     // Generic format-blind surfaces & embedded slot
     pub surface: ViewSurfaceState,

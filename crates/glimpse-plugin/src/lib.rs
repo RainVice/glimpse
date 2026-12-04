@@ -553,29 +553,34 @@ impl PluginRegistry {
         view.inspector_sections
             .sort_by_key(|s| std::cmp::Reverse(s.priority));
 
-        // 2. Chrome contributor plugins (`chrome.contribute` — e.g. Formatter, Base64, JWT, etc.)
-        let vt_info = view.body.find_virtual_text();
+        // 2. Chrome contributor plugins (`chrome.contribute` — generic across all widget primitives)
         let contrib_providers = self.providers_for(cap::CHROME_CONTRIBUTE);
         if !contrib_providers.is_empty() {
-            let (lang_hint, text_sample, has_virtual_text, file_name) = match vt_info {
-                Some((_, content, lang, fname)) => {
+            let mut active_widgets = Vec::new();
+            view.body.collect_widget_kinds(&mut active_widgets);
+
+            let vt_info = view.body.find_virtual_text();
+            let (lang_hint, file_name, virtual_text) = match vt_info {
+                Some((node_id, content, lang, fname)) => {
                     let cap_end = content.floor_char_boundary(content.len().min(16 * 1024));
                     (
                         lang.map(str::to_string),
-                        Some(content[..cap_end].to_string()),
-                        true,
                         fname.to_string(),
+                        Some(glimpse_core::VirtualTextContext {
+                            node_id: node_id.to_string(),
+                            language_hint: lang.map(str::to_string),
+                            sample: content[..cap_end].to_string(),
+                        }),
                     )
                 }
-                None => (None, None, false, probe.file_name.clone()),
+                None => (None, probe.file_name.clone(), None),
             };
             let req_payload = serde_json::to_value(glimpse_core::ChromeContributeRequest {
                 path: probe.path.clone(),
                 file_name,
                 extension: probe.extension.clone(),
-                language_hint: lang_hint.clone(),
-                text_sample,
-                has_virtual_text,
+                active_widgets,
+                virtual_text,
             })
             .unwrap_or(serde_json::Value::Null);
 

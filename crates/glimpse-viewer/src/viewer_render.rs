@@ -6,8 +6,8 @@ use std::{
 
 use glimpse_core::{
     ContextMenuItem, EmbeddedTarget, EventTarget, FileProbe, HeaderItem, HostEffect,
-    InspectorField, InspectorSection, PluginView, StatusAlign, StatusItem, UiTone, cap,
-    format_bytes, format_epoch_utc,
+    InspectorField, InspectorSection, PluginView, StatusAlign, StatusItem, UiTone, format_bytes,
+    format_epoch_utc,
 };
 use glimpse_platform::{PlatformBridge, native_platform};
 use gpui_kit::{
@@ -565,16 +565,15 @@ impl GlimpseViewer {
                 .unwrap_or(false),
             EventTarget::Contributor {
                 plugin_id,
-                capability,
                 action_id,
                 ..
-            } if capability == cap::TEXT_TRANSFORM => self
+            } => self
                 .surface_for(is_embedded)
                 .virtual_texts
                 .values()
                 .any(|vt| {
-                    vt.transform.as_ref().is_some_and(|tf| {
-                        tf.plugin_id == *plugin_id && tf.action_id == *action_id && tf.enabled
+                    vt.overlay.as_ref().is_some_and(|ov| {
+                        ov.plugin_id == *plugin_id && ov.action_id == *action_id && ov.enabled
                     })
                 }),
             _ => false,
@@ -589,7 +588,7 @@ impl GlimpseViewer {
     }
 
     /// Standardized Bottom Status Bar aggregating plugin + contributor `StatusItem`s plus live
-    /// generic `VirtualText` metrics (line count Go-to-Line, transform status, search matches, zoom).
+    /// generic surface metrics (busy/active contributor pills, VirtualText line count, search, zoom).
     fn render_status_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let view = self.active_view()?;
         let is_embedded = self.embedded.as_ref().is_some_and(|e| e.view.is_some());
@@ -610,27 +609,39 @@ impl GlimpseViewer {
                 .and_then(|v| v.prepared.as_ref())
                 .map(|p| p.match_count)
                 .unwrap_or(0);
-            let tf_in_progress = vt
-                .and_then(|v| v.transform.as_ref())
-                .is_some_and(|tf| tf.in_progress);
-            let tf_active_label = vt.and_then(|v| v.transform.as_ref()).and_then(|tf| {
-                if tf.enabled {
+            let active_overlay = vt.and_then(|v| v.overlay.as_ref()).and_then(|ov| {
+                if ov.enabled {
                     Some((
-                        tf.plugin_id.clone(),
-                        tf.action_id.clone(),
-                        tf.status_label
+                        ov.plugin_id.clone(),
+                        ov.capability.clone(),
+                        ov.action_id.clone(),
+                        ov.active_label
                             .clone()
-                            .unwrap_or_else(|| s.text_formatted_badge.to_string()),
+                            .unwrap_or_else(|| s.status_active_badge.to_string()),
                     ))
                 } else {
                     None
                 }
             });
-            (lines, matches, tf_in_progress, tf_active_label)
+            (lines, matches, active_overlay)
+        });
+
+        let busy_job = surface.busy_contributor.as_ref().map(|job| {
+            (
+                job.plugin_id.clone(),
+                job.action_id.clone(),
+                job.busy_label
+                    .clone()
+                    .unwrap_or_else(|| s.status_working.to_string()),
+            )
         });
 
         let has_plugin_status = !view.status_items.is_empty();
-        if !has_plugin_status && vt_info.is_none() && !self.search.matcher.is_active() {
+        if !has_plugin_status
+            && vt_info.is_none()
+            && busy_job.is_none()
+            && !self.search.matcher.is_active()
+        {
             return None;
         }
 
@@ -661,25 +672,53 @@ impl GlimpseViewer {
             }
         };
 
-        let tf_is_active = vt_info
-            .as_ref()
-            .is_some_and(|(_, _, in_prog, active)| *in_prog || active.is_some());
+        let is_suppressed_cta = |item: &StatusItem| -> bool {
+            let Some(EventTarget::Contributor {
+                plugin_id,
+                action_id,
+                ..
+            }) = &item.action
+            else {
+                return false;
+            };
+            if let Some((b_pid, b_aid, _)) = &busy_job
+                && b_pid == plugin_id
+                && b_aid == action_id
+            {
+                return true;
+            }
+            if let Some((_, _, Some((o_pid, _, o_aid, _)))) = &vt_info
+                && o_pid == plugin_id
+                && o_aid == action_id
+            {
+                return true;
+            }
+            false
+        };
 
         for item in left_items {
-            // Suppress redundant contributor CTA pill while the transform is already active/running.
-            if tf_is_active
-                && matches!(
-                    &item.action,
-                    Some(EventTarget::Contributor { capability, .. }) if capability == cap::TEXT_TRANSFORM
-                )
-            {
+            if is_suppressed_cta(item) {
                 continue;
             }
             push_sep(&mut left_els);
             left_els.push(self.render_status_item(item, is_embedded, cx));
         }
 
-        if let Some((total_lines, match_count, tf_in_progress, tf_active)) = vt_info {
+        if let Some((_, _, busy_label)) = &busy_job {
+            push_sep(&mut left_els);
+            left_els.push(
+                div()
+                    .px(px(7.0))
+                    .py(px(1.0))
+                    .rounded_full()
+                    .bg(accent_bg)
+                    .text_color(accent_fg)
+                    .child(busy_label.clone())
+                    .into_any_element(),
+            );
+        }
+
+        if let Some((total_lines, match_count, active_overlay)) = &vt_info {
             push_sep(&mut left_els);
             let line_lbl = format!("{total_lines} {}", s.unit_lines);
             left_els.push(
@@ -697,23 +736,16 @@ impl GlimpseViewer {
                     .into_any_element(),
             );
 
-            if tf_in_progress {
+            if busy_job.is_none()
+                && let Some((pid, cap_name, aid, label)) = active_overlay
+            {
+                let pid = pid.clone();
+                let cap_name = cap_name.clone();
+                let aid = aid.clone();
                 push_sep(&mut left_els);
                 left_els.push(
                     div()
-                        .px(px(7.0))
-                        .py(px(1.0))
-                        .rounded_full()
-                        .bg(accent_bg)
-                        .text_color(accent_fg)
-                        .child(s.text_formatting)
-                        .into_any_element(),
-                );
-            } else if let Some((pid, aid, label)) = tf_active {
-                push_sep(&mut left_els);
-                left_els.push(
-                    div()
-                        .id("status-active-transform")
+                        .id("status-active-overlay")
                         .px(px(7.0))
                         .py(px(1.0))
                         .rounded_full()
@@ -725,7 +757,7 @@ impl GlimpseViewer {
                             this.dispatch_event(
                                 EventTarget::contributor(
                                     pid.clone(),
-                                    cap::TEXT_TRANSFORM,
+                                    cap_name.clone(),
                                     aid.clone(),
                                 ),
                                 is_embedded,
@@ -733,7 +765,7 @@ impl GlimpseViewer {
                                 cx,
                             );
                         }))
-                        .child(label)
+                        .child(label.clone())
                         .into_any_element(),
                 );
             }
@@ -813,6 +845,9 @@ impl GlimpseViewer {
         }
 
         for item in right_items {
+            if is_suppressed_cta(item) {
+                continue;
+            }
             push_sep(&mut right_els);
             right_els.push(self.render_status_item(item, is_embedded, cx));
         }

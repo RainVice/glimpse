@@ -598,10 +598,9 @@ pub fn render_ui_node(node: &UiNode, env: &UiRenderEnv<'_>, cx: &App) -> AnyElem
             let empty_hl_cache = std::collections::HashMap::new();
             let fallback_grab = Rc::new(std::cell::Cell::new(None));
 
-            // If an external `text.transform` contributor is toggled active on this node, render
-            // the transformed text/highlights transparently!
-            let active_transform = vt_state.and_then(|s| s.active_transform_content());
-            let (eff_content, eff_hl) = match active_transform {
+            // If an external contributor applied a reversible text overlay on this node, render it.
+            let active_overlay = vt_state.and_then(|s| s.active_overlay_content());
+            let (eff_content, eff_hl) = match active_overlay {
                 Some((txt, hl)) => (txt, hl),
                 None => (content.as_str(), highlighted_lines.as_deref()),
             };

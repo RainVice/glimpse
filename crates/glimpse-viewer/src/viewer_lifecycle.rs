@@ -165,7 +165,6 @@ impl GlimpseViewer {
             current_index,
             view: None,
             loading_target: None,
-            fast_preview_path: None,
             surface: ViewSurfaceState::default(),
             embedded: None,
             search: SearchState {
@@ -588,7 +587,6 @@ impl GlimpseViewer {
 
         self.webview.hide();
         self.loading_target = None;
-        self.fast_preview_path = None;
         self.clear_embedded_slot(Some(window), cx);
         self.cache.clear();
         self.release_surface_images(window, cx);

@@ -241,7 +241,7 @@ impl GlimpseViewer {
 
         if let Some((vt_id, _, _, _)) = view.body.find_virtual_text()
             && let Some(vt) = self.active_surface().virtual_texts.get(vt_id)
-            && let Some((txt, _)) = vt.active_transform_content()
+            && let Some((txt, _)) = vt.active_overlay_content()
         {
             cx.write_to_clipboard(ClipboardItem::new_string(txt.to_string()));
             self.status_notice = Some(s.toast_text_copied.into());
@@ -284,7 +284,7 @@ impl GlimpseViewer {
             return None;
         }
         Some(
-            vt.active_transform_content()
+            vt.active_overlay_content()
                 .map(|(t, _)| t.to_string())
                 .unwrap_or_else(|| raw.to_string()),
         )
@@ -354,7 +354,7 @@ impl GlimpseViewer {
                 .active_surface()
                 .virtual_texts
                 .get(vt_id)
-                .and_then(|vt| vt.active_transform_content().map(|(t, _)| t))
+                .and_then(|vt| vt.active_overlay_content().map(|(t, _)| t))
                 .unwrap_or(raw);
             for (idx, line) in text.lines().enumerate() {
                 if self.search.matcher.is_match(line) {

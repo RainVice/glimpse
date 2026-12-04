@@ -9,9 +9,9 @@ use std::{
 };
 
 use glimpse_core::{
-    CancelToken, EmbeddedTarget, EventTarget, FileProbe, HighlightRequest, HighlightResponse,
-    HostEffect, ImageFormatKind, MediaSource, PluginView, PreviewErrorInfo, TextTransformRequest,
-    TextTransformResponse, UiNode, build_hex_fallback_view, cap,
+    CancelToken, ContributorActionRequest, ContributorActionResponse, EmbeddedTarget, EventTarget,
+    FileProbe, HighlightRequest, HighlightResponse, HostEffect, ImageFormatKind, MediaSource,
+    PluginView, PreviewErrorInfo, UiNode, VirtualTextSnapshot, build_hex_fallback_view,
 };
 use glimpse_platform::{PlatformBridge, native_platform};
 use gpui_kit::{
@@ -21,11 +21,11 @@ use gpui_kit::{
 };
 
 use crate::{
-    ipc_queue::{open_via_worker_cached, try_build_fast_text_preview},
+    ipc_queue::open_via_worker_cached,
     state::{
-        ActiveTextTransform, ActiveWebFrame, EmbeddedSlotState, GlimpseViewer, LightboxState,
+        ActiveWebFrame, BusyContributorJob, EmbeddedSlotState, GlimpseViewer, LightboxState,
         MAX_VIEWPORT_HL_CACHE_ENTRIES, ViewSurfaceState, ViewportHighlightResult,
-        VirtualTextSurface,
+        VirtualTextOverlay, VirtualTextSurface,
     },
     ui_runtime::{
         media_stage::{
@@ -139,7 +139,6 @@ impl GlimpseViewer {
         self.clear_embedded_slot(Some(window), cx);
         self.status_notice = None;
         self.error_info = None;
-        self.fast_preview_path = None;
         crate::crash_guard::clear_pending_ui_error();
         TextSelection::clear(window, cx);
 
@@ -172,16 +171,10 @@ impl GlimpseViewer {
                 self.preload_neighbors(cx);
                 return;
             }
-            if let Some(fast_view) = try_build_fast_text_preview(&probe) {
-                let fast_arc = Arc::new(fast_view);
-                self.fast_preview_path = Some(path.clone());
-                self.apply_primary_view(fast_arc, &path, window, cx);
-            } else {
-                let name = probe.file_name.clone();
-                self.loading_target = Some((name.clone(), probe.file_size, probe.is_dir));
-                self.view = None;
-                window.set_window_title(&format!("Glimpse — {name}"));
-            }
+            let name = probe.file_name.clone();
+            self.loading_target = Some((name.clone(), probe.file_size, probe.is_dir));
+            self.view = None;
+            window.set_window_title(&format!("Glimpse — {name}"));
         } else {
             let name = path
                 .file_name()
@@ -210,12 +203,10 @@ impl GlimpseViewer {
                 this.loading_target = None;
                 match result {
                     Ok(view) => {
-                        this.fast_preview_path = None;
                         this.apply_primary_view(view, &target_path, window, cx);
                         this.preload_neighbors(cx);
                     }
                     Err(err) => {
-                        this.fast_preview_path = None;
                         this.view = None;
                         let info = extract_worker_error(&err).cloned().unwrap_or_else(|| {
                             PreviewErrorInfo::core(
@@ -868,6 +859,7 @@ impl GlimpseViewer {
                 capability,
                 action_id,
                 payload,
+                busy_label,
             } => {
                 self.dispatch_contributor_event(
                     is_embedded,
@@ -875,6 +867,7 @@ impl GlimpseViewer {
                     capability,
                     action_id,
                     payload,
+                    busy_label,
                     window,
                     cx,
                 );
@@ -1173,162 +1166,207 @@ impl GlimpseViewer {
         capability: String,
         action_id: String,
         payload: Option<String>,
+        busy_label: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // Generic `text.transform` contributor toggle (e.g. code pretty-printing / decoding).
-        if capability == cap::TEXT_TRANSFORM {
-            let view_opt = if is_embedded {
-                self.embedded.as_ref().and_then(|e| e.view.clone())
-            } else {
-                self.view.clone()
-            };
-            let Some(view) = view_opt else {
+        let (view, target_path) = if is_embedded {
+            let Some(emb) = &self.embedded else {
                 return;
             };
-            let Some((node_id, raw_content, lang_hint, file_name)) = view.body.find_virtual_text()
-            else {
+            let Some(v) = emb.view.clone() else {
                 return;
             };
-            let node_id = node_id.to_string();
-            let raw_content = raw_content.to_string();
-            let lang_hint = lang_hint.map(str::to_string);
-            let file_name = file_name.to_string();
+            (v, emb.target_path().clone())
+        } else {
+            let Some(v) = self.view.clone() else {
+                return;
+            };
+            let Some(p) = self.current_path().cloned() else {
+                return;
+            };
+            (v, p)
+        };
 
+        let surf = if is_embedded {
+            &mut self.embedded.as_mut().unwrap().surface
+        } else {
+            &mut self.surface
+        };
+
+        // 1. Instant 0 ms toggle if a reversible `VirtualTextOverlay` already exists for this action.
+        let matching_vt_id = surf.virtual_texts.iter().find_map(|(id, vt)| {
+            vt.overlay.as_ref().and_then(|ov| {
+                (ov.plugin_id == plugin_id && ov.action_id == action_id && !ov.content.is_empty())
+                    .then(|| id.clone())
+            })
+        });
+        if let Some(node_id) = matching_vt_id {
+            let search = self.search.matcher.clone();
+            let raw_orig = find_virtual_text_by_id(&view.body, &node_id)
+                .map(|(_, content, _, _)| content.to_string());
+            let orig_hl = find_virtual_text_hl_by_id(&view.body, &node_id);
             let surf = if is_embedded {
                 &mut self.embedded.as_mut().unwrap().surface
             } else {
                 &mut self.surface
             };
-            let vt = surf.virtual_texts.entry(node_id.clone()).or_default();
-
-            // Instant toggle if we already ran this contributor transform on this view!
-            if let Some(tf) = &mut vt.transform
-                && tf.plugin_id == plugin_id
-                && tf.action_id == action_id
-                && !tf.in_progress
-                && !tf.content.is_empty()
+            if let Some(vt) = surf.virtual_texts.get_mut(&node_id)
+                && let Some(ov) = &mut vt.overlay
             {
-                tf.enabled = !tf.enabled;
+                ov.enabled = !ov.enabled;
                 vt.viewport_hl_cache.clear();
                 vt.viewport_hl_inflight.clear();
-                let search = self.search.matcher.clone();
-                if tf.enabled {
+                if ov.enabled {
                     vt.prepared = Some(PreparedTextView::build(
-                        &tf.content,
-                        tf.highlighted_lines.as_deref(),
+                        &ov.content,
+                        ov.highlighted_lines.as_deref(),
                         &search,
                     ));
-                } else {
-                    let orig_hl = find_virtual_text_hl_by_id(&view.body, &node_id);
-                    vt.prepared = Some(PreparedTextView::build(&raw_content, orig_hl, &search));
+                } else if let Some(raw) = raw_orig {
+                    vt.prepared = Some(PreparedTextView::build(&raw, orig_hl, &search));
                 }
-                self.refresh_search_matches();
-                cx.notify();
-                return;
             }
-
-            if vt.transform.as_ref().is_some_and(|tf| tf.in_progress) {
-                return;
-            }
-
-            vt.transform = Some(ActiveTextTransform {
-                plugin_id: plugin_id.clone(),
-                action_id: action_id.clone(),
-                enabled: false,
-                in_progress: true,
-                content: String::new(),
-                highlighted_lines: None,
-                status_label: None,
-            });
+            self.refresh_search_matches();
             cx.notify();
-
-            let worker = Arc::clone(&self.worker);
-            let gen_id = self.decode_generation;
-            let req = TextTransformRequest {
-                action_id: action_id.clone(),
-                content: raw_content,
-                language_hint: lang_hint,
-                file_name,
-            };
-
-            cx.spawn_in(window, async move |weak_self, cx| {
-                let result = cx
-                    .background_executor()
-                    .spawn(async move {
-                        let req_json = serde_json::to_string(&req)?;
-                        let resp_json = worker
-                            .call_capability(cap::TEXT_TRANSFORM, Some(&plugin_id), &req_json)?
-                            .ok_or_else(|| {
-                                anyhow::anyhow!("transform capability provider unavailable")
-                            })?;
-                        let resp: TextTransformResponse = serde_json::from_str(&resp_json)?;
-                        Ok::<_, anyhow::Error>(resp)
-                    })
-                    .await;
-
-                let _ = weak_self.update(cx, |this, cx| {
-                    if this.decode_generation != gen_id {
-                        return;
-                    }
-                    let search = this.search.matcher.clone();
-                    let surf = if is_embedded {
-                        this.embedded.as_mut().map(|e| &mut e.surface)
-                    } else {
-                        Some(&mut this.surface)
-                    };
-                    match result {
-                        Ok(resp) => {
-                            if let Some(vt) = surf.and_then(|s| s.virtual_texts.get_mut(&node_id)) {
-                                vt.viewport_hl_cache.clear();
-                                vt.viewport_hl_inflight.clear();
-                                vt.prepared = Some(PreparedTextView::build(
-                                    &resp.content,
-                                    resp.highlighted_lines.as_deref(),
-                                    &search,
-                                ));
-                                if let Some(tf) = &mut vt.transform {
-                                    tf.in_progress = false;
-                                    tf.enabled = true;
-                                    tf.content = resp.content;
-                                    tf.highlighted_lines = resp.highlighted_lines;
-                                    tf.status_label = resp.active_status_label;
-                                }
-                            }
-                            this.refresh_search_matches();
-                        }
-                        Err(err) => {
-                            if let Some(vt) = surf.and_then(|s| s.virtual_texts.get_mut(&node_id)) {
-                                vt.transform = None;
-                            }
-                            this.status_notice = Some(format!(
-                                "{}: {err}",
-                                this.locale.strings().toast_format_failed
-                            ));
-                        }
-                    }
-                    cx.notify();
-                });
-            })
-            .detach();
             return;
         }
 
-        // Generic fallback: invoke arbitrary external capability and optionally show toast.
+        // Prevent duplicate concurrent contributor calls on the same surface.
+        if surf.busy_contributor.is_some() {
+            return;
+        }
+        surf.busy_contributor = Some(BusyContributorJob {
+            plugin_id: plugin_id.clone(),
+            action_id: action_id.clone(),
+            busy_label,
+        });
+        cx.notify();
+
+        let file_name = target_path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let virtual_text =
+            view.body
+                .find_virtual_text()
+                .map(
+                    |(node_id, content, lang_hint, vt_fname)| VirtualTextSnapshot {
+                        node_id: node_id.to_string(),
+                        content: content.to_string(),
+                        language_hint: lang_hint.map(str::to_string),
+                        file_name: vt_fname.to_string(),
+                    },
+                );
+
+        let req = ContributorActionRequest {
+            action_id: action_id.clone(),
+            path: target_path.clone(),
+            file_name,
+            payload,
+            virtual_text,
+        };
+
         let worker = Arc::clone(&self.worker);
-        let payload_json =
-            payload.unwrap_or_else(|| serde_json::json!({ "action_id": action_id }).to_string());
+        let gen_id = self.decode_generation;
+        let pid_bg = plugin_id.clone();
+        let cap_bg = capability.clone();
+
         cx.spawn_in(window, async move |weak_self, cx| {
-            let res = cx
+            let result = cx
                 .background_executor()
                 .spawn(async move {
-                    worker.call_capability(&capability, Some(&plugin_id), &payload_json)
+                    let req_json = serde_json::to_string(&req)?;
+                    let resp_json = worker
+                        .call_capability(&cap_bg, Some(&pid_bg), &req_json)?
+                        .ok_or_else(|| {
+                            anyhow::anyhow!("capability provider `{pid_bg}` unavailable")
+                        })?;
+                    let resp: ContributorActionResponse = serde_json::from_str(&resp_json)?;
+                    Ok::<_, anyhow::Error>(resp)
                 })
                 .await;
-            let _ = weak_self.update(cx, |this, cx| {
-                if let Err(err) = res {
-                    this.status_notice = Some(format!("Capability call failed: {err}"));
-                    cx.notify();
+
+            let _ = weak_self.update_in(cx, |this, window, cx| {
+                if this.decode_generation != gen_id {
+                    return;
+                }
+                if is_embedded {
+                    if let Some(emb) = &mut this.embedded {
+                        emb.surface.busy_contributor = None;
+                    }
+                } else {
+                    this.surface.busy_contributor = None;
+                }
+
+                match result {
+                    Ok(ContributorActionResponse::ReplaceVirtualText {
+                        node_id,
+                        content,
+                        highlighted_lines,
+                        active_label,
+                    }) => {
+                        let search = this.search.matcher.clone();
+                        let surf = if is_embedded {
+                            this.embedded.as_mut().map(|e| &mut e.surface)
+                        } else {
+                            Some(&mut this.surface)
+                        };
+                        if let Some(vt) = surf.map(|s| s.virtual_texts.entry(node_id).or_default())
+                        {
+                            vt.viewport_hl_cache.clear();
+                            vt.viewport_hl_inflight.clear();
+                            vt.prepared = Some(PreparedTextView::build(
+                                &content,
+                                highlighted_lines.as_deref(),
+                                &search,
+                            ));
+                            vt.overlay = Some(VirtualTextOverlay {
+                                plugin_id,
+                                capability,
+                                action_id,
+                                enabled: true,
+                                content,
+                                highlighted_lines,
+                                active_label,
+                            });
+                        }
+                        this.refresh_search_matches();
+                        cx.notify();
+                    }
+                    Ok(ContributorActionResponse::ReplaceView { view: new_view }) => {
+                        let arc_view: Arc<PluginView> = Arc::from(new_view);
+                        if is_embedded {
+                            if let Some(emb) = &mut this.embedded {
+                                Self::release_surface_images_for(&mut emb.surface, window, cx);
+                                emb.surface = ViewSurfaceState::default();
+                                emb.view = Some(arc_view.clone());
+                            }
+                            this.prepare_view_surfaces(
+                                &arc_view,
+                                true,
+                                target_path.parent(),
+                                window,
+                                cx,
+                            );
+                            cx.notify();
+                        } else {
+                            this.apply_primary_view(arc_view, &target_path, window, cx);
+                        }
+                    }
+                    Ok(ContributorActionResponse::Effects { effects }) => {
+                        for eff in effects {
+                            this.execute_host_effect(eff, is_embedded, window, cx);
+                        }
+                        cx.notify();
+                    }
+                    Err(err) => {
+                        this.status_notice = Some(format!(
+                            "{}: {err}",
+                            this.locale.strings().toast_action_failed
+                        ));
+                        cx.notify();
+                    }
                 }
             });
         })
@@ -1863,7 +1901,7 @@ fn rebuild_vt_caches_for(
             ..
         } => {
             if let Some(vt) = surface.virtual_texts.get_mut(id) {
-                let (eff_txt, eff_hl) = match vt.active_transform_content() {
+                let (eff_txt, eff_hl) = match vt.active_overlay_content() {
                     Some((t, hl)) => (t.to_string(), hl.map(|s| s.to_vec())),
                     None => (content.clone(), highlighted_lines.clone()),
                 };
@@ -1920,12 +1958,14 @@ fn inject_event_payload(target: &EventTarget, payload: String) -> EventTarget {
             plugin_id,
             capability,
             action_id,
+            busy_label,
             ..
         } => EventTarget::Contributor {
             plugin_id: plugin_id.clone(),
             capability: capability.clone(),
             action_id: action_id.clone(),
             payload: Some(payload),
+            busy_label: busy_label.clone(),
         },
         EventTarget::Host { effect } => EventTarget::Host {
             effect: effect.clone(),

@@ -13,9 +13,10 @@ pub mod util;
 pub use cache::{CacheKey, PreviewCache};
 pub use cancel::{CancelToken, RequestId, RequestIdGenerator};
 pub use capabilities::{
-    ChromeContributeRequest, ChromeContributeResponse, DetectLanguageRequest,
-    DetectLanguageResponse, HighlightRequest, HighlightResponse, InspectorExtractRequest,
-    InspectorExtractResponse, TextTransformRequest, TextTransformResponse, cap,
+    ChromeContributeRequest, ChromeContributeResponse, ContributorActionRequest,
+    ContributorActionResponse, DetectLanguageRequest, DetectLanguageResponse, HighlightRequest,
+    HighlightResponse, InspectorExtractRequest, InspectorExtractResponse, VirtualTextContext,
+    VirtualTextSnapshot, cap,
 };
 pub use config::AppConfig;
 pub use decoder::{Decoder, DecoderRegistry, priority};
@@ -33,10 +34,10 @@ pub use ui::{
     InspectorField, InspectorSection, Justify, ListItem, MAX_HEX_PREVIEW_BYTES, MediaSource,
     PluginView, SegmentOption, SidebarSlot, StatusAlign, StatusItem, StyledSpan, SurfaceStyle,
     TabItem, TableAlignment, TextSize, TextWeight, UiNode, UiTone, VectorShape, WebFrameSource,
-    build_hex_fallback_view, spans_plain_text,
+    WidgetKind, build_hex_fallback_view, spans_plain_text,
 };
 pub use util::{
     absolutize_path, configure_no_window, default_plugins_dir, format_bytes, format_epoch_utc,
     parse_svg_dimensions, parse_svg_viewbox, portable_root_dir, resolve_local_asset_path,
-    resolve_sibling_binary, svg_requires_browser_renderer,
+    resolve_sibling_binary,
 };

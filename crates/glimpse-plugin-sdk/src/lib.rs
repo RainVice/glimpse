@@ -9,16 +9,16 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 pub use glimpse_core::{
     Align, CancelToken, CapabilityDecl, ChromeContributeRequest, ChromeContributeResponse,
-    ContextMenuItem, Decoder, DefaultCopy, DetectLanguageRequest, DetectLanguageResponse,
-    Direction, EmbeddedTarget, EventTarget, FileProbe, FontAsset, GridCell, GridColumn, GridRow,
-    HeaderItem, HighlightRequest, HighlightResponse, HostEffect, IconToken, ImageFormatKind,
-    InlineSpan, InspectorExtractRequest, InspectorExtractResponse, InspectorField,
-    InspectorSection, Justify, ListItem, MediaSource, PluginManifest, PluginPermission,
-    PluginRuntime, PluginView, SegmentOption, SidebarSlot, StatusAlign, StatusItem, StyledSpan,
-    SurfaceStyle, TabItem, TableAlignment, TargetMatchKind, TextSize, TextTransformRequest,
-    TextTransformResponse, TextWeight, UiNode, UiTone, VectorShape, WebFrameSource, cap,
-    format_bytes, format_epoch_utc, parse_svg_dimensions, parse_svg_viewbox, priority,
-    resolve_local_asset_path, spans_plain_text, svg_requires_browser_renderer,
+    ContextMenuItem, ContributorActionRequest, ContributorActionResponse, Decoder, DefaultCopy,
+    DetectLanguageRequest, DetectLanguageResponse, Direction, EmbeddedTarget, EventTarget,
+    FileProbe, FontAsset, GridCell, GridColumn, GridRow, HeaderItem, HighlightRequest,
+    HighlightResponse, HostEffect, IconToken, ImageFormatKind, InlineSpan, InspectorExtractRequest,
+    InspectorExtractResponse, InspectorField, InspectorSection, Justify, ListItem, MediaSource,
+    PluginManifest, PluginPermission, PluginRuntime, PluginView, SegmentOption, SidebarSlot,
+    StatusAlign, StatusItem, StyledSpan, SurfaceStyle, TabItem, TableAlignment, TargetMatchKind,
+    TextSize, TextWeight, UiNode, UiTone, VectorShape, VirtualTextContext, VirtualTextSnapshot,
+    WebFrameSource, WidgetKind, cap, format_bytes, format_epoch_utc, parse_svg_dimensions,
+    parse_svg_viewbox, priority, resolve_local_asset_path, spans_plain_text,
 };
 
 /// C-ABI version exported by `runtime = "native"` (`.dll` / `.dylib` / `.so`) plugins.

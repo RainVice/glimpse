@@ -57,35 +57,75 @@ pub struct DetectLanguageResponse {
     pub language: Option<String>,
 }
 
-// ── `text.transform` ────────────────────────────────────────────────────────────────────────────
+// ── Universal Contributor Action (`EventTarget::Contributor`) ──────────────────────────────────
 
+/// Generic snapshot of the primary `VirtualText` widget in the active view (if present).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TextTransformRequest {
-    pub action_id: String,
+pub struct VirtualTextSnapshot {
+    pub node_id: String,
     pub content: String,
     pub language_hint: Option<String>,
     pub file_name: String,
 }
 
+/// Generic payload passed by the host when invoking any external contributor capability via
+/// [`crate::EventTarget::Contributor`]. Works identically for text transformers, image filters,
+/// data exporters, and third-party capabilities without host-side special cases.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TextTransformResponse {
-    pub content: String,
-    pub highlighted_lines: Option<Vec<Vec<StyledSpan>>>,
-    /// Optional concise active badge text displayed in the status bar while the transform is on.
-    pub active_status_label: Option<String>,
+pub struct ContributorActionRequest {
+    pub action_id: String,
+    pub path: PathBuf,
+    pub file_name: String,
+    #[serde(default)]
+    pub payload: Option<String>,
+    /// Populated generically whenever the active view contains a primary `VirtualText` widget.
+    #[serde(default)]
+    pub virtual_text: Option<VirtualTextSnapshot>,
+}
+
+/// Generic patch / effect returned by any contributor capability invoked via
+/// [`crate::EventTarget::Contributor`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ContributorActionResponse {
+    /// Apply a reversible text/highlight overlay onto a `VirtualText` node (clicking the active
+    /// button or status badge again toggles back to the original content in 0 ms).
+    ReplaceVirtualText {
+        node_id: String,
+        content: String,
+        #[serde(default)]
+        highlighted_lines: Option<Vec<Vec<StyledSpan>>>,
+        /// Concise status badge text declared by the contributor while this overlay is active.
+        #[serde(default)]
+        active_label: Option<String>,
+    },
+    /// Replace the active [`crate::PluginView`] with a newly generated declarative view.
+    ReplaceView { view: Box<crate::PluginView> },
+    /// Execute one or more host UI/OS effects (Toast, CopyText, OpenLightbox, OpenUrl, etc.).
+    Effects { effects: Vec<crate::HostEffect> },
 }
 
 // ── `chrome.contribute` ─────────────────────────────────────────────────────────────────────────
+
+/// Bounded context about the active view's primary `VirtualText` widget (up to 16 KiB UTF-8).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VirtualTextContext {
+    pub node_id: String,
+    pub language_hint: Option<String>,
+    pub sample: String,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChromeContributeRequest {
     pub path: PathBuf,
     pub file_name: String,
     pub extension: Option<String>,
-    pub language_hint: Option<String>,
-    /// Bounded UTF-8 prefix sample (up to 16 KiB) of the primary `VirtualText` if present.
-    pub text_sample: Option<String>,
-    pub has_virtual_text: bool,
+    /// Distinct generic widget primitives present in the active view's UI tree.
+    #[serde(default)]
+    pub active_widgets: Vec<crate::WidgetKind>,
+    /// Populated generically when `active_widgets` includes [`crate::WidgetKind::VirtualText`].
+    #[serde(default)]
+    pub virtual_text: Option<VirtualTextContext>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]

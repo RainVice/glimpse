@@ -354,12 +354,14 @@ fn with_sort_col_payload(base: &EventTarget, col_idx: usize) -> EventTarget {
             plugin_id,
             capability,
             action_id,
+            busy_label,
             ..
         } => EventTarget::Contributor {
             plugin_id: plugin_id.clone(),
             capability: capability.clone(),
             action_id: action_id.clone(),
             payload: Some(col_idx.to_string()),
+            busy_label: busy_label.clone(),
         },
         EventTarget::Host { effect } => EventTarget::Host {
             effect: effect.clone(),
