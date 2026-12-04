@@ -9,11 +9,11 @@ use gpui_kit::{base::TextSelection, component::input::Escape as InputEscape, *};
 
 use crate::{
     CopyCurrent, Dismiss, NextFile, OpenCurrent, PrevFile, SelectAllText, SpaceDismiss, TogglePin,
-    ToggleSearch, ToggleSpotter, ZoomIn, ZoomOut, ZoomReset,
+    ToggleSearch, ToggleSpotter, ToggleWordWrap, ZoomIn, ZoomOut, ZoomReset,
     state::{GlimpseViewer, LightboxState, TableCopyMode},
     views::{
         SearchMatcher,
-        image_view::{IMAGE_ZOOM_STEPS, ImageStageState},
+        image_view::{IMAGE_ZOOM_STEPS, ImageStageState, to_gpui_image_format},
         pdf_view::{PDF_CARD_GAP_Y, PDF_VIEWPORT_PAD_Y, PdfNavTab, pdf_page_card_height},
         text_view::{TEXT_LIST_PAD_Y, TEXT_ROW_HEIGHT_PX},
     },
@@ -364,12 +364,20 @@ impl GlimpseViewer {
         let s = self.locale.strings();
 
         match &doc.body {
-            PreviewBody::Image { .. } => {
+            PreviewBody::Image {
+                format,
+                encoded_bytes,
+                ..
+            } => {
                 if let Some(img) = &self.surface.image.cached_image {
                     cx.write_to_clipboard(ClipboardItem::new_image(img.as_ref()));
-                    self.status_notice = Some(s.toast_image_copied.into());
-                    cx.notify();
+                } else {
+                    let img =
+                        Image::from_bytes(to_gpui_image_format(*format), encoded_bytes.clone());
+                    cx.write_to_clipboard(ClipboardItem::new_image(&img));
                 }
+                self.status_notice = Some(s.toast_image_copied.into());
+                cx.notify();
             }
             PreviewBody::Pdf { .. } => {
                 if let Some(img) = self
@@ -385,7 +393,11 @@ impl GlimpseViewer {
                 }
             }
             PreviewBody::Text { content, .. } => {
-                cx.write_to_clipboard(ClipboardItem::new_string(content.clone()));
+                let txt = self
+                    .active_source_text(&doc)
+                    .map(|(t, _)| t.to_string())
+                    .unwrap_or_else(|| content.clone());
+                cx.write_to_clipboard(ClipboardItem::new_string(txt));
                 self.status_notice = Some(s.toast_text_copied.into());
                 cx.notify();
             }
@@ -397,7 +409,12 @@ impl GlimpseViewer {
             PreviewBody::Html {
                 raw_html, link_url, ..
             } => {
-                let txt = link_url.as_deref().unwrap_or(raw_html.as_str()).to_string();
+                let txt = self
+                    .active_source_text(&doc)
+                    .map(|(t, _)| t.to_string())
+                    .unwrap_or_else(|| {
+                        link_url.as_deref().unwrap_or(raw_html.as_str()).to_string()
+                    });
                 cx.write_to_clipboard(ClipboardItem::new_string(txt));
                 self.status_notice = Some(s.toast_text_copied.into());
                 cx.notify();
@@ -725,6 +742,21 @@ impl GlimpseViewer {
     pub fn on_toggle_pin(&mut self, _: &TogglePin, _window: &mut Window, cx: &mut Context<Self>) {
         self.prefs.pinned = !self.prefs.pinned;
         cx.notify();
+    }
+
+    pub fn on_toggle_word_wrap(
+        &mut self,
+        _: &ToggleWordWrap,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .active_doc()
+            .is_some_and(|doc| self.active_source_text(doc).is_some())
+        {
+            self.prefs.word_wrap = !self.prefs.word_wrap;
+            cx.notify();
+        }
     }
 
     pub fn on_zoom_in(&mut self, _: &ZoomIn, _window: &mut Window, cx: &mut Context<Self>) {

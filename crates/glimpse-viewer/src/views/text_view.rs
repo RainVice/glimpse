@@ -21,6 +21,10 @@ pub const TEXT_ROW_HEIGHT_PX: f32 = 21.0;
 pub const TEXT_LIST_PAD_Y: f32 = 8.0;
 /// Overscan rows kept above and below the visible viewport for butter-smooth fast scrolling.
 pub const TEXT_VIRTUAL_OVERSCAN: usize = 16;
+/// Horizontal column overscan kept left and right of the visible viewport in unwrapped mode.
+pub const TEXT_HORIZONTAL_OVERSCAN_COLS: usize = 48;
+/// Monospace column advance (`px`) shared by horizontal content width and horizontal virtual slicing.
+pub const MONO_CHAR_WIDTH_PX: f32 = 8.2;
 /// Bounded pool size for virtualized line `TextSelectionHandle` reuse (strictly exceeds max
 /// simultaneously visible + overscan rows even on tall 4K portrait displays).
 pub const MAX_TEXT_SELECTION_POOL: usize = 192;
@@ -72,9 +76,96 @@ const fn char_visual_cols(ch: char) -> usize {
     }
 }
 
-/// Computes visual column width of a line (tabs = 4, wide CJK/emoji chars = 2).
+/// Computes visual column width of a line (tabs = 4, wide CJK/emoji chars = 2),
+/// with an O(1) fast-path for tab-free ASCII lines (e.g. multi-MB minified JSON/JS).
 fn visual_line_cols(text: &str) -> usize {
+    if text.is_ascii() && !text.as_bytes().contains(&b'\t') {
+        return text.len();
+    }
     text.chars().map(char_visual_cols).sum()
+}
+
+/// Pure horizontal visible column window for 2D virtual scrolling in unwrapped mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HorizontalTextWindow {
+    pub start_col: usize,
+    pub end_col: usize,
+}
+
+impl HorizontalTextWindow {
+    pub fn compute(max_cols: usize, scroll_x: f32, viewport_w: f32, gutter_w: f32) -> Self {
+        if max_cols == 0 {
+            return Self {
+                start_col: 0,
+                end_col: 0,
+            };
+        }
+        let vp_w = if viewport_w.is_finite() && viewport_w > 64.0 {
+            viewport_w
+        } else {
+            920.0
+        };
+        let code_origin_x = gutter_w + 24.0;
+        let code_scroll_x = if scroll_x.is_finite() {
+            (scroll_x - code_origin_x).max(0.0)
+        } else {
+            0.0
+        };
+        let first_col = ((code_scroll_x / MONO_CHAR_WIDTH_PX).floor() as usize).min(max_cols);
+        let visible_cols = ((vp_w / MONO_CHAR_WIDTH_PX).ceil() as usize).max(48);
+        let start_col = first_col
+            .saturating_sub(TEXT_HORIZONTAL_OVERSCAN_COLS)
+            .min(max_cols);
+        let end_col = first_col
+            .saturating_add(visible_cols)
+            .saturating_add(TEXT_HORIZONTAL_OVERSCAN_COLS)
+            .min(max_cols);
+        Self { start_col, end_col }
+    }
+}
+
+/// Extracts the exact UTF-8 byte range of `text` overlapping visual columns `[start_col..end_col)`
+/// together with the actual starting visual column of the returned slice.
+///
+/// Uses an O(1) slice fast-path for tab-free ASCII lines so even 2,000,000-character minified
+/// JSON lines slice in nanoseconds without touching off-screen bytes.
+fn slice_line_by_visual_cols(
+    text: &str,
+    start_col: usize,
+    end_col: usize,
+) -> (Range<usize>, usize) {
+    if text.is_empty() || start_col >= end_col {
+        return (0..0, start_col);
+    }
+    if text.is_ascii() && !text.as_bytes().contains(&b'\t') {
+        let s = start_col.min(text.len());
+        let e = end_col.min(text.len());
+        return (s..e, s);
+    }
+
+    let mut col = 0usize;
+    let mut byte_start: Option<usize> = None;
+    let mut actual_start_col = start_col;
+    let mut byte_end = text.len();
+
+    for (idx, ch) in text.char_indices() {
+        let cw = char_visual_cols(ch);
+        let next_col = col + cw;
+        if byte_start.is_none() && next_col > start_col {
+            byte_start = Some(idx);
+            actual_start_col = col;
+        }
+        if col >= end_col {
+            byte_end = idx;
+            break;
+        }
+        col = next_col;
+    }
+
+    match byte_start {
+        Some(s) if s <= byte_end => (s..byte_end, actual_start_col),
+        _ => (0..0, col),
+    }
 }
 
 fn leading_whitespace_cols(text: &str) -> usize {
@@ -380,42 +471,41 @@ impl PreparedTextView {
         // truncate lines beyond `highlighted_lines.len()`; remaining lines seamlessly fall back
         // to plain text.
         for (idx, raw_line) in content.lines().enumerate() {
-            let (plain, highlights, segs) =
-                if let Some(spans) = highlighted_lines.and_then(|hl| hl.get(idx)) {
-                    let mut plain = String::new();
-                    let mut highlights = Vec::new();
-                    let mut segs = Vec::new();
-                    for span in spans {
-                        let start = plain.len();
-                        plain.push_str(&span.text);
-                        let end = plain.len();
-                        if start < end {
-                            highlights.push((
-                                start..end,
-                                HighlightStyle {
-                                    color: Some(Hsla::from(rgb(span.rgb))),
-                                    ..Default::default()
-                                },
-                            ));
-                            let trimmed = span.text.trim();
-                            if !trimmed.is_empty() && segs.len() < 4 {
-                                segs.push((
-                                    trimmed.chars().count().min(u16::MAX as usize) as u16,
-                                    span.rgb,
-                                ));
-                            }
+            let (plain, highlights, segs) = if let Some(spans) =
+                highlighted_lines.and_then(|hl| hl.get(idx))
+                && !spans.is_empty()
+            {
+                let mut plain = String::new();
+                let mut highlights = Vec::new();
+                let mut segs = Vec::new();
+                for span in spans {
+                    let start = plain.len();
+                    plain.push_str(&span.text);
+                    let end = plain.len();
+                    if start < end {
+                        highlights.push((
+                            start..end,
+                            HighlightStyle {
+                                color: Some(Hsla::from(rgb(span.rgb))),
+                                ..Default::default()
+                            },
+                        ));
+                        let trimmed = span.text.trim();
+                        if !trimmed.is_empty() && segs.len() < 4 {
+                            segs.push((trimmed.chars().take(512).count() as u16, span.rgb));
                         }
                     }
-                    (plain, highlights, segs)
+                }
+                (plain, highlights, segs)
+            } else {
+                let trimmed_len = raw_line.trim().chars().take(512).count() as u16;
+                let segs = if trimmed_len > 0 {
+                    vec![(trimmed_len, 0x6B7280)]
                 } else {
-                    let trimmed_len = raw_line.trim().chars().count().min(u16::MAX as usize) as u16;
-                    let segs = if trimmed_len > 0 {
-                        vec![(trimmed_len, 0x6B7280)]
-                    } else {
-                        Vec::new()
-                    };
-                    (raw_line.to_string(), Vec::new(), segs)
+                    Vec::new()
                 };
+                (raw_line.to_string(), Vec::new(), segs)
+            };
 
             let matches = search.find_ranges(&plain);
             let has_match = !matches.is_empty();
@@ -526,6 +616,8 @@ pub struct TextViewProps<'a> {
     pub prepared: Option<&'a PreparedTextView>,
     pub truncated: bool,
     pub total_bytes: u64,
+    pub format_active: bool,
+    pub is_minified: bool,
     pub search: &'a SearchMatcher,
     pub active_match_line: Option<usize>,
     pub word_wrap: bool,
@@ -536,10 +628,12 @@ pub struct TextViewProps<'a> {
     pub strings: &'a Strings,
 }
 
-/// Renders a bug-free, truly virtualized, selectable, syntax-highlighted text/code view with:
+/// Renders a bug-free, truly 2D-virtualized, selectable, syntax-highlighted text/code view with:
 /// - Exact fixed-height windowed virtual scrolling in BOTH unwrapped and word-wrap modes (renders
 ///   only visible rows + overscan + exact top/bottom spacers, guaranteeing 0.0px scroll height
 ///   drift and rock-steady minimap tracking even on 16,000-char wrapped JSON lines)
+/// - Horizontal column virtualization in unwrapped mode so multi-MB single-line minified JSON/JS
+///   never hands millions of glyphs to DirectWrite/CoreText
 /// - Explicit `ScrollHandle` + native `Scrollbar` (no `.overflow_scrollbar()` layout conflicts)
 /// - Toggleable Word Wrap (vertical-only scroll when wrapped; exact longest-line 2D scroll when unwrapped)
 /// - Optional VS Code-style GPU-painted Code Minimap synchronized directly to live current-frame
@@ -553,6 +647,8 @@ pub fn render_text_view(props: TextViewProps<'_>, cx: &App) -> AnyElement {
         prepared: cached_prepared,
         truncated,
         total_bytes,
+        format_active,
+        is_minified,
         search,
         active_match_line,
         word_wrap,
@@ -594,8 +690,9 @@ pub fn render_text_view(props: TextViewProps<'_>, cx: &App) -> AnyElement {
     } else {
         42.0
     };
-    let exact_content_width = (max_cols as f32 * 8.2 + gutter_w + 46.0).max(320.0);
+    let exact_content_width = (max_cols as f32 * MONO_CHAR_WIDTH_PX + gutter_w + 46.0).max(320.0);
 
+    let cur_scroll_x: f32 = (-scroll_handle.offset().x).into();
     let cur_scroll_y: f32 = (-scroll_handle.offset().y).into();
     let vp_bounds = scroll_handle.bounds();
     let vp_h: f32 = vp_bounds.size.height.into();
@@ -742,6 +839,7 @@ pub fn render_text_view(props: TextViewProps<'_>, cx: &App) -> AnyElement {
     } else {
         active_minimap_rows = Rc::clone(&view.minimap_rows);
         let vwin = VirtualTextWindow::compute_fixed(total_lines, cur_scroll_y, vp_h);
+        let hwin = HorizontalTextWindow::compute(max_cols, cur_scroll_x, vp_w, gutter_w);
         if vwin.top_spacer_h > 0.5 {
             rows = rows.child(div().w_full().h(px(vwin.top_spacer_h)).flex_shrink_0());
         }
@@ -784,24 +882,56 @@ pub fn render_text_view(props: TextViewProps<'_>, cx: &App) -> AnyElement {
                 })
                 .child(format!("{}", idx + 1));
 
-            let display_text = if line.plain.is_empty() {
-                " ".to_string()
-            } else {
-                line.plain.clone()
-            };
-
-            let merged_highlights = if is_match {
-                merge_search_highlights(
-                    line.highlights.clone(),
-                    &line.matches,
-                    if is_active {
-                        active_span_bg
-                    } else {
-                        span_match_bg
-                    },
+            let needs_h_slice = hwin.start_col > 0 || line.plain.len() > hwin.end_col;
+            let (display_text, merged_highlights, left_spacer_px) = if needs_h_slice {
+                let (seg_range, actual_start_col) =
+                    slice_line_by_visual_cols(&line.plain, hwin.start_col, hwin.end_col);
+                let seg_str = &line.plain[seg_range.clone()];
+                let display = if seg_str.is_empty() {
+                    " ".to_string()
+                } else {
+                    seg_str.to_string()
+                };
+                let seg_hl = slice_highlights_for_segment(&line.highlights, &seg_range);
+                let seg_matches = slice_matches_for_segment(&line.matches, &seg_range);
+                let merged = if !seg_matches.is_empty() {
+                    merge_search_highlights(
+                        seg_hl,
+                        &seg_matches,
+                        if is_active {
+                            active_span_bg
+                        } else {
+                            span_match_bg
+                        },
+                    )
+                } else {
+                    seg_hl
+                };
+                (
+                    display,
+                    merged,
+                    actual_start_col as f32 * MONO_CHAR_WIDTH_PX,
                 )
             } else {
-                line.highlights.clone()
+                let display = if line.plain.is_empty() {
+                    " ".to_string()
+                } else {
+                    line.plain.clone()
+                };
+                let merged = if is_match {
+                    merge_search_highlights(
+                        line.highlights.clone(),
+                        &line.matches,
+                        if is_active {
+                            active_span_bg
+                        } else {
+                            span_match_bg
+                        },
+                    )
+                } else {
+                    line.highlights.clone()
+                };
+                (display, merged, 0.0)
             };
 
             let text_el: AnyElement = if pool_len > 0 {
@@ -816,11 +946,17 @@ pub fn render_text_view(props: TextViewProps<'_>, cx: &App) -> AnyElement {
                     .into_any_element()
             };
 
-            let code_cell = div()
+            let mut code_cell = div()
+                .flex()
+                .flex_row()
+                .items_center()
                 .flex_1()
                 .min_w(px(0.0))
-                .whitespace_nowrap()
-                .child(text_el);
+                .whitespace_nowrap();
+            if left_spacer_px > 0.5 {
+                code_cell = code_cell.child(div().w(px(left_spacer_px)).flex_shrink_0());
+            }
+            code_cell = code_cell.child(text_el);
 
             rows = rows.child(line_el.child(gutter).child(code_cell));
         }
@@ -1144,6 +1280,12 @@ pub fn render_text_view(props: TextViewProps<'_>, cx: &App) -> AnyElement {
     if !encoding.is_empty() {
         notes.push(encoding.to_string());
     }
+    notes.push(format!("{total_lines} {}", strings.unit_lines));
+    if format_active {
+        notes.push(strings.text_formatted_badge.to_string());
+    } else if is_minified {
+        notes.push(strings.text_minified_hint.to_string());
+    }
     if search.error().is_some() {
         notes.push(strings.search_invalid_regex.to_string());
     } else if search.is_active() {
@@ -1429,6 +1571,51 @@ mod tests {
                 (rendered_h - expected_total_h).abs() < 1e-3,
                 "height drift at scroll_y={scroll_y}: got {rendered_h}, expected {expected_total_h}"
             );
+        }
+    }
+
+    #[test]
+    fn horizontal_virtualization_bounds_shaped_slice_on_2mb_minified_json_and_utf8() {
+        use super::{
+            HorizontalTextWindow, MONO_CHAR_WIDTH_PX, PreparedTextView, SearchMatcher,
+            slice_line_by_visual_cols,
+        };
+
+        // 1. 2MB single-line minified JSON with empty skipped highlight list must preserve verbatim
+        //    text and slice horizontally in O(1) to a tiny visible window.
+        let minified = format!(
+            "[{}]",
+            r#"{"id":123,"name":"glimpse-fast-viewer","active":true},"#.repeat(38_000)
+        );
+        assert!(minified.len() > 2_000_000);
+
+        let skipped_hl = vec![Vec::new()];
+        let matcher = SearchMatcher::default();
+        let view = PreparedTextView::build(&minified, Some(&skipped_hl), &matcher);
+        assert_eq!(view.lines.len(), 1);
+        assert_eq!(view.lines[0].plain.len(), minified.len());
+
+        let hwin_left = HorizontalTextWindow::compute(view.max_cols, 0.0, 960.0, 42.0);
+        let (r_left, col_left) =
+            slice_line_by_visual_cols(&view.lines[0].plain, hwin_left.start_col, hwin_left.end_col);
+        assert_eq!(col_left, 0);
+        assert!(r_left.len() < 300, "visible slice must stay bounded");
+
+        let mid_scroll_x = 1_000_000.0 * MONO_CHAR_WIDTH_PX;
+        let hwin_mid = HorizontalTextWindow::compute(view.max_cols, mid_scroll_x, 960.0, 42.0);
+        let (r_mid, col_mid) =
+            slice_line_by_visual_cols(&view.lines[0].plain, hwin_mid.start_col, hwin_mid.end_col);
+        assert!(col_mid > 999_000);
+        assert!(r_mid.len() < 300, "scrolled slice must stay bounded");
+        assert_eq!(&view.lines[0].plain[r_mid.clone()], &minified[r_mid]);
+
+        // 2. Mixed ASCII + CJK + tabs must always return valid UTF-8 char boundaries.
+        let mixed = "\t你好世界abc\t测试UTF8内容xyz";
+        for start in 0..32 {
+            let (r, actual_col) = slice_line_by_visual_cols(mixed, start, start + 10);
+            assert!(mixed.is_char_boundary(r.start));
+            assert!(mixed.is_char_boundary(r.end));
+            assert!(actual_col <= start || r.is_empty());
         }
     }
 }

@@ -93,11 +93,15 @@ impl Default for PdfSurfaceState {
 
 pub struct TextSurfaceState {
     pub scroll_handle: ScrollHandle,
+    pub last_scroll_x: f32,
+    pub last_max_scroll_x: f32,
     pub last_scroll_y: f32,
     pub last_max_scroll_y: f32,
     pub last_viewport_h: f32,
     pub last_viewport_w: f32,
     pub selected_all: bool,
+    pub format_enabled: bool,
+    pub formatted_cache: Option<(String, Option<Vec<Vec<glimpse_core::StyledSpan>>>)>,
     pub minimap_drag_grab_y: Rc<Cell<Option<f32>>>,
     pub prepared: Option<PreparedTextView>,
 }
@@ -106,11 +110,15 @@ impl Default for TextSurfaceState {
     fn default() -> Self {
         Self {
             scroll_handle: ScrollHandle::new(),
+            last_scroll_x: 0.0,
+            last_max_scroll_x: 0.0,
             last_scroll_y: 0.0,
             last_max_scroll_y: 0.0,
             last_viewport_h: 0.0,
             last_viewport_w: 0.0,
             selected_all: false,
+            format_enabled: false,
+            formatted_cache: None,
             minimap_drag_grab_y: Rc::new(Cell::new(None)),
             prepared: None,
         }

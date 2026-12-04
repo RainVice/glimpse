@@ -1,47 +1,30 @@
 pub mod installer;
+#[cfg(feature = "runtime")]
 pub mod runtime;
 
-use std::{
-    collections::HashMap,
-    fs,
-    path::{Path, PathBuf},
-};
+use std::path::PathBuf;
+#[cfg(feature = "runtime")]
+use std::{collections::HashMap, fs, path::Path};
 
+#[cfg(feature = "runtime")]
 use anyhow::{Result, bail};
+use glimpse_core::PluginManifest;
+#[cfg(feature = "runtime")]
 use glimpse_core::{
-    CancelToken, DecoderRegistry, FileProbe, PluginKind, PluginManifest, PreviewBody,
-    PreviewDocument, PreviewErrorInfo, PropertyItem,
+    CancelToken, DecoderRegistry, FileProbe, PluginKind, PreviewBody, PreviewDocument,
+    PreviewErrorInfo, PropertyItem,
 };
+#[cfg(feature = "runtime")]
 use glimpse_plugin_sdk::{PluginRequest, PluginResponse};
+#[cfg(feature = "runtime")]
 use tracing::{debug, warn};
 
 pub use installer::{
     bundled_template_dirs, default_plugins_dir, inspect_package, install_package,
     sync_bundled_plugins_default, sync_bundled_plugins_into, uninstall_plugin,
 };
+#[cfg(feature = "runtime")]
 pub use runtime::{PluginHost, PluginLifecycleHook};
-
-/// Structured error emitted when an installed plugin explicitly fails to decode, extract,
-/// or execute an action on a matched file, preserving exact plugin attribution.
-#[derive(Debug, Clone)]
-pub struct PluginDecodeError {
-    pub info: Box<PreviewErrorInfo>,
-}
-
-impl std::fmt::Display for PluginDecodeError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.info.summary)
-    }
-}
-
-impl std::error::Error for PluginDecodeError {}
-
-/// Extracts a structured [`PreviewErrorInfo`] from an `anyhow::Error` if it originated
-/// from a [`PluginDecodeError`].
-pub fn extract_plugin_error(err: &anyhow::Error) -> Option<&PreviewErrorInfo> {
-    err.downcast_ref::<PluginDecodeError>()
-        .map(|e| e.info.as_ref())
-}
 
 /// Metadata record for an installed plugin discovered purely by reading its
 /// `manifest.toml` — no plugin code is loaded or executed during discovery.
@@ -58,14 +41,42 @@ impl InstalledPlugin {
     }
 }
 
+/// Structured error emitted when an installed plugin explicitly fails to decode, extract,
+/// or execute an action on a matched file, preserving exact plugin attribution.
+#[cfg(feature = "runtime")]
+#[derive(Debug, Clone)]
+pub struct PluginDecodeError {
+    pub info: Box<PreviewErrorInfo>,
+}
+
+#[cfg(feature = "runtime")]
+impl std::fmt::Display for PluginDecodeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.info.summary)
+    }
+}
+
+#[cfg(feature = "runtime")]
+impl std::error::Error for PluginDecodeError {}
+
+/// Extracts a structured [`PreviewErrorInfo`] from an `anyhow::Error` if it originated
+/// from a [`PluginDecodeError`].
+#[cfg(feature = "runtime")]
+pub fn extract_plugin_error(err: &anyhow::Error) -> Option<&PreviewErrorInfo> {
+    err.downcast_ref::<PluginDecodeError>()
+        .map(|e| e.info.as_ref())
+}
+
 /// Lazy plugin registry supporting Format and Inspector plugins across
 /// Native (`.dll`/`.dylib`), WASM, and Subprocess runtimes.
+#[cfg(feature = "runtime")]
 #[derive(Debug, Default)]
 pub struct PluginRegistry {
     plugins: Vec<InstalledPlugin>,
     by_extension: HashMap<String, Vec<usize>>,
 }
 
+#[cfg(feature = "runtime")]
 impl PluginRegistry {
     pub fn new() -> Self {
         Self::default()
@@ -523,7 +534,7 @@ impl PluginRegistry {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "runtime"))]
 mod tests {
     use super::*;
     use glimpse_core::PluginRuntime;

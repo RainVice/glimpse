@@ -279,7 +279,9 @@ impl GlimpseViewer {
                         this.poll_remote_images(cx);
                         this.sync_scroll_visuals(cx);
                         this.sync_native_webview(window, cx);
-                        this.webview.reap_if_idle(Duration::from_secs(60));
+                        if this.webview.reap_if_idle(Duration::from_secs(60)) {
+                            native_platform().trim_working_set();
+                        }
                         let keep = this.check_idle_exit(cx);
                         (keep, this.maintenance_interval())
                     })
@@ -608,7 +610,14 @@ impl GlimpseViewer {
         self.clear_split_preview();
         self.container = ContainerTreeState::default();
         self.cache.clear();
+        self.release_surface_images(window, cx);
         self.surface = DocumentSurfaceState::default();
+        self.paths = Vec::new();
+        self.current_index = 0;
+        self.search.show = false;
+        self.search.query = String::new();
+        self.search.match_positions = Vec::new();
+        self.search.active_match = 0;
         crate::crash_guard::clear_pending_ui_error();
         crate::crash_guard::set_active_preview_target(None);
         TextSelection::clear(window, cx);
@@ -681,16 +690,22 @@ impl GlimpseViewer {
         };
 
         if self.active_source_text(&doc).is_some() {
+            let cur_x: f32 = (-self.surface.text.scroll_handle.offset().x).into();
+            let max_x: f32 = self.surface.text.scroll_handle.max_offset().x.into();
             let cur_y: f32 = (-self.surface.text.scroll_handle.offset().y).into();
             let max_y: f32 = self.surface.text.scroll_handle.max_offset().y.into();
             let bounds = self.surface.text.scroll_handle.bounds();
             let vp_h: f32 = bounds.size.height.into();
             let vp_w: f32 = bounds.size.width.into();
-            if (cur_y - self.surface.text.last_scroll_y).abs() > 0.5
+            if (cur_x - self.surface.text.last_scroll_x).abs() > 0.5
+                || (max_x - self.surface.text.last_max_scroll_x).abs() > 0.5
+                || (cur_y - self.surface.text.last_scroll_y).abs() > 0.5
                 || (max_y - self.surface.text.last_max_scroll_y).abs() > 0.5
                 || (vp_h - self.surface.text.last_viewport_h).abs() > 0.5
                 || (vp_w - self.surface.text.last_viewport_w).abs() > 0.5
             {
+                self.surface.text.last_scroll_x = cur_x;
+                self.surface.text.last_max_scroll_x = max_x;
                 self.surface.text.last_scroll_y = cur_y;
                 self.surface.text.last_max_scroll_y = max_y;
                 self.surface.text.last_viewport_h = vp_h;

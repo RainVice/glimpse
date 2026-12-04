@@ -136,14 +136,16 @@ mod native {
         }
 
         /// Releases the hidden WebView process & RAM once idle longer than `max_idle`.
-        pub fn reap_if_idle(&mut self, max_idle: Duration) {
+        pub fn reap_if_idle(&mut self, max_idle: Duration) -> bool {
             if !self.visible
                 && self.pending_reveal_since.is_none()
                 && self.webview.is_some()
                 && self.hidden_since.is_some_and(|t| t.elapsed() >= max_idle)
             {
                 self.destroy();
+                return true;
             }
+            false
         }
 
         /// Destroys the embedded child WebView immediately, releasing its browser process/RAM.
@@ -376,7 +378,9 @@ mod native {
 
         pub fn hide(&mut self) {}
 
-        pub fn reap_if_idle(&mut self, _max_idle: Duration) {}
+        pub fn reap_if_idle(&mut self, _max_idle: Duration) -> bool {
+            false
+        }
 
         pub fn destroy(&mut self) {}
 

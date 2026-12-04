@@ -84,26 +84,33 @@ impl GlimpseViewer {
                 highlighted_lines,
                 truncated,
                 total_bytes,
-            } => render_text_view(
-                TextViewProps {
-                    content,
-                    encoding,
-                    language_hint: language_hint.as_deref(),
-                    highlighted_lines: highlighted_lines.as_deref(),
-                    prepared: self.surface.text.prepared.as_ref(),
-                    truncated: *truncated,
-                    total_bytes: *total_bytes,
-                    search: &self.search.matcher,
-                    active_match_line: self.active_search_target_index(),
-                    word_wrap: self.prefs.word_wrap,
-                    show_minimap: self.prefs.show_minimap,
-                    scroll_handle: &self.surface.text.scroll_handle,
-                    selection_handles: &self.surface.selection_handles,
-                    minimap_drag_grab_y: &self.surface.text.minimap_drag_grab_y,
-                    strings: s,
-                },
-                cx,
-            ),
+            } => {
+                let (display_content, display_hl) = self
+                    .active_source_text(doc)
+                    .unwrap_or((content.as_str(), highlighted_lines.as_deref()));
+                render_text_view(
+                    TextViewProps {
+                        content: display_content,
+                        encoding,
+                        language_hint: language_hint.as_deref(),
+                        highlighted_lines: display_hl,
+                        prepared: self.surface.text.prepared.as_ref(),
+                        truncated: *truncated,
+                        total_bytes: *total_bytes,
+                        format_active: self.surface.text.format_enabled,
+                        is_minified: self.is_active_source_minified(doc),
+                        search: &self.search.matcher,
+                        active_match_line: self.active_search_target_index(),
+                        word_wrap: self.prefs.word_wrap,
+                        show_minimap: self.prefs.show_minimap,
+                        scroll_handle: &self.surface.text.scroll_handle,
+                        selection_handles: &self.surface.selection_handles,
+                        minimap_drag_grab_y: &self.surface.text.minimap_drag_grab_y,
+                        strings: s,
+                    },
+                    cx,
+                )
+            }
             PreviewBody::Image {
                 width,
                 height,
@@ -200,6 +207,8 @@ impl GlimpseViewer {
                         source_mode: self.surface.rich.markdown_source_mode,
                         word_wrap: self.prefs.word_wrap,
                         show_minimap: self.prefs.show_minimap,
+                        format_active: false,
+                        is_minified: false,
                         active_heading_block: self.surface.rich.active_heading_block,
                         scroll_handle: &self.surface.rich.rich_scroll_handle,
                         text_scroll_handle: &self.surface.text.scroll_handle,
@@ -259,11 +268,14 @@ impl GlimpseViewer {
                 let e_copy = cx.weak_entity();
                 let e_img = cx.weak_entity();
                 let wv_bounds = self.surface.rich.webview_bounds.clone();
+                let (display_html, display_hl) = self
+                    .active_source_text(doc)
+                    .unwrap_or((raw_html.as_str(), source_highlighted_lines.as_deref()));
                 render_html_view(
                     HtmlViewProps {
                         blocks,
-                        raw_html,
-                        source_highlighted_lines: source_highlighted_lines.as_deref(),
+                        raw_html: display_html,
+                        source_highlighted_lines: display_hl,
                         prepared_source: self.surface.text.prepared.as_ref(),
                         link_url: link_url.as_deref(),
                         truncated: *truncated,
@@ -272,6 +284,8 @@ impl GlimpseViewer {
                         mode: self.surface.rich.html_mode,
                         word_wrap: self.prefs.word_wrap,
                         show_minimap: self.prefs.show_minimap,
+                        format_active: self.surface.text.format_enabled,
+                        is_minified: self.is_active_source_minified(doc),
                         webview_supported: NativeWebViewHost::is_supported(),
                         webview_error: self.webview.last_error(),
                         active_heading_block: self.surface.rich.active_heading_block,

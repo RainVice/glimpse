@@ -19,12 +19,14 @@ Glimpse uses a strict **3-process microkernel architecture**:
    - **STRICTLY ZERO** dependency on `gpui-kit`, `glimpse-plugin`, `wasmi`, `zip`, `libloading`, `glimpse-highlight`, or any decoder crate.
    - Shared lightweight path/config utilities (e.g. `default_plugins_dir()`) belong in `glimpse-core`, never pulled from `glimpse-plugin`.
    - Call `native_platform().trim_working_set()` after startup settles and once after idle Explorer/tray activity settles (never in a busy polling loop).
-2. **`glimpse-viewer` MUST use `gpui-fast` (NEVER `gpui-pre`) AND embed its Windows `RT_MANIFEST`**:
+2. **`glimpse-viewer` MUST use `gpui-fast` (NEVER `gpui-pre`), stay slim (no `wasmi`/`libloading`), evict GPUI image assets, AND embed its Windows `RT_MANIFEST`**:
    - Workspace `Cargo.toml` MUST keep `gpui-kit = { ..., default-features = false, features = ["gpui-fast", "component", "assets", "x11", "web-threads"] }`.
+   - `glimpse-viewer/Cargo.toml` MUST depend on `glimpse-plugin = { path = "../glimpse-plugin", default-features = false }` (installer-only) so `wasmi`, `libloading`, and `glimpse-plugin-sdk` are NEVER linked into `glimpse-viewer.exe`.
+   - Always call `release_surface_images(window, cx)` (`window.drop_image` + `img.remove_asset(cx)`) before resetting `self.surface` on document switch and on `dismiss_or_hide` so GPUI never leaks decoded RGBA buffers or GPU sprite-atlas textures across previews.
    - `gpui-pre` runs an unconditional `DwmFlush()` + `RedrawWindow` VSync spin loop even while hidden (~17% CPU). `gpui-fast` parks the VSync thread on a `Condvar` (0.0% idle CPU) and provides accurate initial Win32 placement & safe nested message-pump borrows for WebView2.
    - `gpui-kit` enables `gpui-fast/windows-manifest-provided-by-host`, so **`crates/glimpse-viewer/build.rs` MUST always embed `resources/windows/glimpse-viewer.manifest.xml` declaring `Microsoft.Windows.Common-Controls` `6.0.0.0`** (plus `PerMonitorV2` DPI & `SegmentHeap`). Omitting this manifest causes Windows to load legacy `comctl32.dll` v5.82 and crash immediately on startup with `无法定位程序输入点 TaskDialogIndirect`.
    - While hidden (`!self.visible`) and not awaiting idle exit (`idle_exit_secs == 0`) or WebView reaping, the UI maintenance loop MUST park indefinitely on a Waker (`AsyncWakeSignal`) — **zero periodic timers, zero wakeups, 0% CPU**.
-   - Call `native_platform().trim_working_set()` after hiding completes and after hidden pre-warm settles.
+   - Call `native_platform().trim_working_set()` after hiding completes, after hidden pre-warm settles, and whenever an idle WebView is reaped.
 3. **Unified Single Plugin Directory (Visible, Uninstallable & Updatable Built-in Plugins)**:
    - NEVER silently shadow-load a second hidden copy of built-in plugins ahead of user deletions.
    - **Windows Installer (`glimpse.iss`)**: installs selected official plugins directly into `{localappdata}\Glimpse\plugins\dev.glimpse.*`.
@@ -39,15 +41,17 @@ Glimpse uses a strict **3-process microkernel architecture**:
 ## 2. Rendering, Virtual Scrolling & Zero Silent Truncation
 
 1. **NEVER silently drop file content beyond a syntax-highlighting or block cap**:
-   - `glimpse-highlight::DEFAULT_MAX_HIGHLIGHT_LINES` (currently `2000`) limits only how many lines receive expensive syntax tokenization.
-   - `PreparedTextView::build`, `refresh_search_matches`, `rebuild_selection_handles`, and `MarkdownBlock::CodeBlock` MUST always preserve **all lines** present in `content`/`code`. Lines beyond `highlighted_lines.len()` MUST seamlessly render as plain text.
+   - `glimpse-highlight::DEFAULT_MAX_HIGHLIGHT_LINES` (`2000`) and `MAX_HIGHLIGHT_LINE_BYTES` (`8 KiB`) limit only regex syntax tokenization (preventing `syntect` hangs on multi-MB minified JSON/JS lines).
+   - `PreparedTextView::build`, `refresh_search_matches`, `rebuild_selection_handles`, and `MarkdownBlock::CodeBlock` MUST always preserve **all lines** present in `content`/`code`. Lines beyond `highlighted_lines.len()` or skipped with empty span lists MUST seamlessly render as plain text.
    - Markdown/HTML block caps (`MAX_BLOCKS = 4000`) MUST explicitly set `truncated = true` when reached — never silently drop trailing content.
    - Markdown & HTML tables (`headers: Vec<Vec<InlineSpan>>`, `rows: Vec<Vec<Vec<InlineSpan>>>`, `alignments`) and headings (`spans: Vec<InlineSpan>`) store rich inline spans directly as the single source of truth, with proportional column widths and nested list `depth`.
    - The only permissible content truncation is the explicit file-size byte cap in the text decoder (which sets `truncated = true` and displays a clear footer notice with total file size).
-2. **TRUE virtual scrolling only — NEVER fake full-DOM line caps**:
+2. **TRUE 2D (Vertical + Horizontal) virtual scrolling only — NEVER fake full-DOM line caps**:
    - Never introduce a hardcoded DOM row cap like `MAX_RENDERED_LINES = 600` over a flat `flex_col`.
-   - Source/text views MUST use windowed virtualization with **exact fixed-height visual rows (`TEXT_ROW_HEIGHT_PX`)** in BOTH unwrapped and word-wrap modes: in word-wrap mode, pre-wrap logical lines into cached UTF-8 visual row slices (`WrappedTextCache`, rebuilt only on `wrap_cols`/document/search changes), render `whitespace_nowrap()` + `overflow_hidden()` fixed-height rows with exact top/bottom spacers, and align the GPU minimap 1:1 to visual rows — **NEVER** estimate wrapped spacer heights with heuristic line-wrapping math (causes `max_offset` oscillation and violent minimap thumb jumping on multi-kilobyte JSON lines).
-   - Virtualization MUST preserve 2D scrollbars, word-wrap toggle, `Ctrl+F` search jumping to any line index, `Ctrl+A`/`Ctrl+C` full-file & drag copy, and frame-exact GPU minimap synchronization.
+   - Source/text views MUST use windowed virtualization with **exact fixed-height visual rows (`TEXT_ROW_HEIGHT_PX`)** in BOTH unwrapped and word-wrap modes:
+     - In **unwrapped mode**, also apply **horizontal column virtualization** (`HorizontalTextWindow` + O(1) ASCII fast-path `slice_line_by_visual_cols`) so multi-MB single-line minified files never pass millions of glyphs to DirectWrite/CoreText.
+     - In **word-wrap mode**, pre-wrap logical lines into cached UTF-8 visual row slices (`WrappedTextCache`, rebuilt only on `wrap_cols`/document/search changes), render `whitespace_nowrap()` + `overflow_hidden()` fixed-height rows with exact top/bottom spacers, and align the GPU minimap 1:1 to visual rows — **NEVER** estimate wrapped spacer heights with heuristic line-wrapping math (causes `max_offset` oscillation and violent minimap thumb jumping on multi-kilobyte JSON lines).
+   - Virtualization MUST preserve 2D scrollbars, word-wrap toggle (`Alt+Z`), streaming source pretty-print formatting (JSON/XML/CSS), `Ctrl+F` search jumping to any line index, `Ctrl+A`/`Ctrl+C` full-file & drag copy, and frame-exact GPU minimap synchronization.
 3. **Scroll & Minimap Safety**:
    - NEVER call `f32::clamp(min, max)` without guaranteeing `min.is_finite() && max.is_finite() && min <= max`. Always guard `remaining < MIN_SEG_W` using the exact same constant as the clamp lower bound.
 

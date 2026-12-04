@@ -11,7 +11,7 @@ anyhow.workspace = true
 glimpse-core.workspace = true
 glimpse-ipc.workspace = true
 glimpse-platform.workspace = true
-glimpse-plugin.workspace = true
+glimpse-plugin = { path = "../glimpse-plugin", default-features = false }
 gpui-kit.workspace = true
 raw-window-handle.workspace = true
 regex.workspace = true

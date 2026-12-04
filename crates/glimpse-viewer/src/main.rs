@@ -2,6 +2,7 @@
 
 mod crash_guard;
 mod document_ops;
+mod formatter;
 mod ipc_queue;
 mod islands;
 mod media_loader;
@@ -87,6 +88,7 @@ actions!(
         SelectAllText,
         ToggleSpotter,
         TogglePin,
+        ToggleWordWrap,
         ZoomIn,
         ZoomOut,
         ZoomReset
@@ -106,6 +108,7 @@ fn bind_shortcuts(cx: &mut App) {
         KeyBinding::new("enter", OpenCurrent, VIEWER_NO_INPUT),
         KeyBinding::new("left", PrevFile, VIEWER_NO_INPUT),
         KeyBinding::new("right", NextFile, VIEWER_NO_INPUT),
+        KeyBinding::new("alt-z", ToggleWordWrap, VIEWER_NO_INPUT),
     ]);
 
     #[cfg(target_os = "macos")]

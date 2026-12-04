@@ -529,6 +529,66 @@ where
         summary.push_str(&format!(" · {}", strings.archive_truncated));
     }
 
+    let body: AnyElement = if entries.is_empty() {
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .w_full()
+            .h_full()
+            .items_center()
+            .justify_center()
+            .p_6()
+            .gap_2()
+            .child(
+                Icon::new(IconName::FileArchive)
+                    .w(px(24.0))
+                    .h(px(24.0))
+                    .text_color(muted),
+            )
+            .child(
+                div()
+                    .text_sm()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(cx.theme().foreground)
+                    .child(strings.archive_empty_title),
+            )
+            .into_any_element()
+    } else if visible_rows.is_empty() {
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .w_full()
+            .h_full()
+            .items_center()
+            .justify_center()
+            .p_6()
+            .gap_2()
+            .child(
+                Icon::new(IconName::Search)
+                    .w(px(22.0))
+                    .h(px(22.0))
+                    .text_color(muted),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(muted)
+                    .child(strings.search_empty_tree),
+            )
+            .into_any_element()
+    } else {
+        div()
+            .flex_1()
+            .w_full()
+            .min_h(px(0.0))
+            .child(rows)
+            .overflow_y_scrollbar()
+            .id("archive-tree-scroll")
+            .into_any_element()
+    };
+
     let container = div()
         .flex()
         .flex_col()
@@ -540,15 +600,7 @@ where
 
     container
         .child(header)
-        .child(
-            div()
-                .flex_1()
-                .w_full()
-                .min_h(px(0.0))
-                .child(rows)
-                .overflow_y_scrollbar()
-                .id("archive-tree-scroll"),
-        )
+        .child(body)
         .child(
             div()
                 .px_3()

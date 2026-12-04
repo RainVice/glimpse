@@ -26,6 +26,10 @@ pub(crate) fn highlight_special(
         if cancel.is_cancelled() {
             bail!("special syntax highlight cancelled");
         }
+        if line.len() > crate::MAX_HIGHLIGHT_LINE_BYTES {
+            out.push(Vec::new());
+            continue;
+        }
         let spans = match kind {
             SpecialSyntax::PowerShell => highlight_powershell_line(line),
             SpecialSyntax::InnoSetup => highlight_inno_setup_line(line),

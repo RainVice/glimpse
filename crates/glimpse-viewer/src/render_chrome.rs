@@ -99,7 +99,20 @@ impl GlimpseViewer {
             .or_else(|| self.error_info.as_ref().and_then(|e| e.file_name.clone()))
             .unwrap_or_else(|| "Glimpse".to_string());
         let subtitle = active_doc
-            .and_then(|d| d.subtitle.clone())
+            .and_then(|d| match &d.body {
+                PreviewBody::Folder {
+                    dir_count,
+                    file_count,
+                    total_bytes,
+                    ..
+                } => Some(format!(
+                    "{dir_count} {} · {file_count} {} · {}",
+                    s.unit_folders,
+                    s.unit_files,
+                    format_bytes(*total_bytes)
+                )),
+                _ => d.subtitle.clone(),
+            })
             .or_else(|| {
                 self.loading_target
                     .as_ref()
@@ -125,6 +138,7 @@ impl GlimpseViewer {
         );
         let is_html = matches!(active_doc.map(|d| &d.body), Some(PreviewBody::Html { .. }));
         let is_text_or_source = active_doc.is_some_and(|d| self.active_source_text(d).is_some());
+        let can_format_source = active_doc.is_some_and(|d| self.active_format_kind(d).is_some());
 
         let pdf_pages_len = match active_doc.map(|d| &d.body) {
             Some(PreviewBody::Pdf { pages, .. }) => pages.len(),
@@ -339,6 +353,22 @@ impl GlimpseViewer {
         }
 
         if is_text_or_source {
+            if can_format_source {
+                let mut fmt_btn = Button::new("format-source-toggle")
+                    .xsmall()
+                    .icon(Icon::new(IconName::Code).w(px(13.0)).h(px(13.0)))
+                    .label(s.format_short)
+                    .tooltip(s.tip_format_code)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.toggle_format_source(window, cx);
+                    }));
+                fmt_btn = if self.surface.text.format_enabled {
+                    fmt_btn.custom(active_toggle_variant(cx))
+                } else {
+                    fmt_btn.ghost()
+                };
+                right_cluster = right_cluster.child(fmt_btn);
+            }
             right_cluster = right_cluster
                 .child(
                     toolbar_icon_btn(
@@ -570,6 +600,8 @@ impl GlimpseViewer {
                         })
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.surface.rich.html_mode = HtmlViewMode::Fast;
+                            this.surface.text.format_enabled = false;
+                            this.surface.text.formatted_cache = None;
                             this.webview.hide();
                             if let Some(d) = this.active_doc().cloned() {
                                 this.rebuild_selection_handles(&d, window, cx);
@@ -593,6 +625,8 @@ impl GlimpseViewer {
                         })
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.surface.rich.html_mode = HtmlViewMode::WebView;
+                            this.surface.text.format_enabled = false;
+                            this.surface.text.formatted_cache = None;
                             this.refresh_search_matches();
                             this.rebuild_prepared_text_cache();
                             cx.notify();
@@ -612,6 +646,8 @@ impl GlimpseViewer {
                         })
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.surface.rich.html_mode = HtmlViewMode::Source;
+                            this.surface.text.format_enabled = false;
+                            this.surface.text.formatted_cache = None;
                             this.webview.hide();
                             if let Some(d) = this.active_doc().cloned() {
                                 this.rebuild_selection_handles(&d, window, cx);
@@ -1097,6 +1133,7 @@ impl Render for GlimpseViewer {
             .on_action(cx.listener(Self::on_select_all))
             .on_action(cx.listener(Self::on_toggle_spotter))
             .on_action(cx.listener(Self::on_toggle_pin))
+            .on_action(cx.listener(Self::on_toggle_word_wrap))
             .on_action(cx.listener(Self::on_zoom_in))
             .on_action(cx.listener(Self::on_zoom_out))
             .on_action(cx.listener(Self::on_zoom_reset))

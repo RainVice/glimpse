@@ -56,9 +56,9 @@ impl GlimpseViewer {
         )
     }
 
-    /// Single source of truth determining whether `doc` is currently displaying plain/highlighted
-    /// source text (covers `PreviewBody::Text`, `Markdown` in source mode, and `Html` in source mode).
-    pub fn active_source_text<'a>(
+    /// Returns the raw (unformatted) source text & highlights when `doc` is currently displaying
+    /// source code (`PreviewBody::Text`, `Markdown` in source mode, or `Html` in source mode).
+    pub fn raw_source_text<'a>(
         &self,
         doc: &'a PreviewDocument,
     ) -> Option<(&'a str, Option<&'a [Vec<StyledSpan>]>)> {
@@ -86,6 +86,78 @@ impl GlimpseViewer {
         }
     }
 
+    /// Single source of truth determining whether `doc` is currently displaying plain/highlighted
+    /// source text (returns formatted view when `self.surface.text.format_enabled` is active).
+    pub fn active_source_text<'a>(
+        &'a self,
+        doc: &'a PreviewDocument,
+    ) -> Option<(&'a str, Option<&'a [Vec<StyledSpan>]>)> {
+        let raw = self.raw_source_text(doc)?;
+        if self.surface.text.format_enabled
+            && let Some((formatted, hl)) = &self.surface.text.formatted_cache
+        {
+            return Some((formatted.as_str(), hl.as_deref()));
+        }
+        Some(raw)
+    }
+
+    /// Returns the streaming formatter kind when the active source view supports pretty-printing.
+    pub fn active_format_kind(
+        &self,
+        doc: &PreviewDocument,
+    ) -> Option<crate::formatter::FormatKind> {
+        let (raw, _) = self.raw_source_text(doc)?;
+        let lang_hint = match &doc.body {
+            PreviewBody::Text { language_hint, .. } => language_hint.as_deref(),
+            PreviewBody::Html { .. } => Some("html"),
+            _ => None,
+        };
+        crate::formatter::detect_format_kind(lang_hint, &doc.title, raw)
+    }
+
+    /// Returns `true` when the active source view looks like minified single-line content that can
+    /// be pretty-printed.
+    pub fn is_active_source_minified(&self, doc: &PreviewDocument) -> bool {
+        self.active_format_kind(doc).is_some()
+            && self
+                .raw_source_text(doc)
+                .is_some_and(|(raw, _)| crate::formatter::is_likely_minified(raw))
+    }
+
+    /// Toggles streaming pretty-print formatting for JSON / XML / HTML / CSS source previews.
+    pub fn toggle_format_source(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(doc) = self.active_doc().cloned() else {
+            return;
+        };
+        let Some(kind) = self.active_format_kind(&doc) else {
+            return;
+        };
+
+        if self.surface.text.format_enabled {
+            self.surface.text.format_enabled = false;
+        } else {
+            if self.surface.text.formatted_cache.is_none()
+                && let Some((raw, _)) = self.raw_source_text(&doc)
+            {
+                self.surface.text.formatted_cache = crate::formatter::format_source(raw, kind);
+            }
+            if self.surface.text.formatted_cache.is_some() {
+                self.surface.text.format_enabled = true;
+            }
+        }
+
+        self.surface
+            .text
+            .scroll_handle
+            .set_offset(point(px(0.0), px(0.0)));
+        self.surface.text.last_scroll_x = 0.0;
+        self.surface.text.last_scroll_y = 0.0;
+        self.rebuild_selection_handles(&doc, window, cx);
+        self.refresh_search_matches();
+        self.rebuild_prepared_text_cache();
+        cx.notify();
+    }
+
     /// Rebuilds the cached [`PreparedTextView`] when the active document, source mode, or search
     /// matcher changes, eliminating per-frame string/highlight/regex work during 60fps scrolling.
     pub fn rebuild_prepared_text_cache(&mut self) {
@@ -100,6 +172,41 @@ impl GlimpseViewer {
         self.surface.text.prepared = built;
     }
 
+    /// Evicts all GPUI-decoded `Image` assets & GPU sprite atlas textures owned by the current
+    /// document surface so switching files or hiding to resident standby leaks zero RAM/VRAM.
+    pub fn release_surface_images(&mut self, window: &mut Window, cx: &mut App) {
+        let mut drop_rendered = |img: Arc<Image>| {
+            if let Some(render_img) = img.clone().get_render_image(window, cx) {
+                let _ = window.drop_image(render_img);
+            }
+            img.remove_asset(cx);
+        };
+
+        if let Some(img) = self.surface.image.cached_image.take() {
+            drop_rendered(img);
+        }
+        if let Some(img) = self.surface.cached_audio_cover.take() {
+            drop_rendered(img);
+        }
+        if let Some(lb) = self.surface.lightbox.take() {
+            drop_rendered(lb.image);
+        }
+        for (_, loaded) in self.surface.rich.inline_images.drain() {
+            drop_rendered(loaded.image);
+        }
+        // Evict every PDF page from GPUI's asset cache without decoding unrendered pages,
+        // and explicitly release GPU textures around the active viewport.
+        let active = self.surface.pdf.active_page;
+        for (idx, page) in self.surface.pdf.cached_pages.drain(..).enumerate() {
+            if idx.abs_diff(active) <= 3
+                && let Some(render_img) = page.clone().get_render_image(window, cx)
+            {
+                let _ = window.drop_image(render_img);
+            }
+            page.remove_asset(cx);
+        }
+    }
+
     /// Rebuilds stable `TextSelectionHandle` instances for every selectable line/block/table-cell
     /// of the active view and subscribes each handle to refresh the window live while dragging.
     pub fn rebuild_selection_handles(
@@ -108,11 +215,6 @@ impl GlimpseViewer {
         window: &mut Window,
         cx: &mut App,
     ) {
-        self.surface.selection_handles.clear();
-        self.surface.selection_subscriptions.clear();
-        self.surface.text.selected_all = false;
-        TextSelection::clear(window, cx);
-
         let count = if let Some((content, _)) = self.active_source_text(doc) {
             content.lines().take(MAX_TEXT_SELECTION_POOL).count()
         } else {
@@ -124,6 +226,11 @@ impl GlimpseViewer {
                 _ => 0,
             }
         };
+
+        self.surface.selection_handles.clear();
+        self.surface.selection_subscriptions.clear();
+        self.surface.text.selected_all = false;
+        TextSelection::clear(window, cx);
 
         self.surface.selection_handles.reserve(count);
         self.surface.selection_subscriptions.reserve(count);
@@ -146,6 +253,7 @@ impl GlimpseViewer {
     ) {
         self.webview.hide();
         self.remote_image_gen.fetch_add(1, Ordering::Relaxed);
+        self.release_surface_images(window, cx);
         self.surface = DocumentSurfaceState::default();
 
         match &doc.body {
@@ -154,8 +262,6 @@ impl GlimpseViewer {
                 encoded_bytes,
                 ..
             } => {
-                let img = Image::from_bytes(to_gpui_image_format(*format), encoded_bytes.clone());
-                self.surface.image.cached_image = Some(Arc::new(img));
                 if *format == ImageFormatKind::Svg && NativeWebViewHost::is_supported() {
                     let (_, bg_hex) =
                         crate::webview::hsla_to_bg_rgba_and_hex(cx.theme().background);
@@ -165,6 +271,10 @@ impl GlimpseViewer {
                         self.prefs.image_checkerboard,
                         &bg_hex,
                     ));
+                } else {
+                    let img =
+                        Image::from_bytes(to_gpui_image_format(*format), encoded_bytes.clone());
+                    self.surface.image.cached_image = Some(Arc::new(img));
                 }
             }
             PreviewBody::Pdf {

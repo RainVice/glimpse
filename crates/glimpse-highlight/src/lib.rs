@@ -21,6 +21,11 @@ use two_face::{
 };
 
 pub const DEFAULT_MAX_HIGHLIGHT_LINES: usize = 2000;
+/// Maximum byte length of a single line passed into regex-based syntax highlighters.
+/// Lines exceeding this limit (e.g. minified 2 MiB JSON/JS bundles) skip per-token highlighting
+/// and emit an empty span list so the viewer falls back to zero-copy plain text with 2D virtual
+/// scrolling instead of hanging `syntect`.
+pub const MAX_HIGHLIGHT_LINE_BYTES: usize = 8 * 1024;
 
 static SYNTAX_SET: OnceLock<SyntaxSet> = OnceLock::new();
 static HIGHLIGHT_THEME: OnceLock<Theme> = OnceLock::new();
@@ -245,6 +250,10 @@ fn highlight_with_two_face(
     for raw_line in LinesWithEndings::from(content).take(max_lines) {
         if cancel.is_cancelled() {
             bail!("syntax highlight cancelled");
+        }
+        if raw_line.len() > MAX_HIGHLIGHT_LINE_BYTES {
+            lines.push(Vec::new());
+            continue;
         }
         let regions: Vec<(Style, &str)> =
             highlighter.highlight_line(raw_line, ss).unwrap_or_default();
@@ -499,5 +508,29 @@ mod tests {
             }
             other => panic!("expected Markdown, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn skips_tokenizing_oversized_minified_lines_without_hanging() {
+        let cancel = CancelToken::new();
+        let minified = format!(
+            "[{}]",
+            r#"{"id":1,"name":"glimpse","tags":["fast","vector"]},"#.repeat(10_000)
+        );
+        assert!(minified.len() > 500_000);
+        let started = std::time::Instant::now();
+        let out = highlight_auto(&minified, Some("json"), "big.min.json", 2000, &cancel).unwrap();
+        assert!(
+            started.elapsed().as_millis() < 500,
+            "minified JSON took too long: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(out.language.as_deref(), Some("JSON"));
+        let lines = out.lines.expect("should return per-line vector");
+        assert_eq!(lines.len(), 1);
+        assert!(
+            lines[0].is_empty(),
+            "oversized minified line should emit empty span list so viewer uses zero-copy plain text"
+        );
     }
 }
