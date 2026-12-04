@@ -21,3 +21,6 @@ tracing-subscriber.workspace = true
 
 [target.'cfg(any(target_os = "windows", target_os = "macos"))'.dependencies]
 wry.workspace = true
+
+[target.'cfg(windows)'.build-dependencies]
+embed-resource = "3.0"

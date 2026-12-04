@@ -25,7 +25,6 @@ pub const WORKER_PLUGIN_EXIT_MARKER: &str = "[glimpse-plugin:exit]";
 pub enum WorkerRequest {
     Decode {
         path: PathBuf,
-        #[serde(default = "default_max_redirects")]
         max_redirects: u8,
     },
     RunAction {
@@ -38,10 +37,6 @@ pub enum WorkerRequest {
     },
     ReloadPlugins,
     Shutdown,
-}
-
-const fn default_max_redirects() -> u8 {
-    3
 }
 
 /// Responses sent from `glimpse-worker` back to `glimpse-viewer`.
@@ -57,7 +52,6 @@ pub enum WorkerResponse {
     Ok,
     Error {
         message: String,
-        #[serde(default)]
         detail: Option<Box<PreviewErrorInfo>>,
     },
 }

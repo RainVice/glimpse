@@ -68,11 +68,13 @@ pub fn count_markdown_selection_handles(blocks: &[MarkdownBlock]) -> usize {
     raw.min(MAX_MARKDOWN_SELECTION_HANDLES)
 }
 
-/// Computes visual character width of text (CJK/wide chars count as 2 columns).
-fn visual_text_width(text: &str) -> usize {
+/// Computes visual character width of inline spans (CJK/wide chars count as 2 columns).
+fn visual_spans_width(spans: &[InlineSpan]) -> usize {
     let mut cols = 0usize;
-    for ch in text.chars() {
-        cols += if ch as u32 > 0x2E7F { 2 } else { 1 };
+    for span in spans {
+        for ch in span.text().chars() {
+            cols += if ch as u32 > 0x2E7F { 2 } else { 1 };
+        }
     }
     cols
 }
@@ -82,21 +84,21 @@ fn visual_text_width(text: &str) -> usize {
 /// generous room instead of equal `1/N` squeezing.
 fn compute_table_column_layout(
     col_count: usize,
-    headers: &[String],
-    rows: &[Vec<String>],
+    headers: &[Vec<InlineSpan>],
+    rows: &[Vec<Vec<InlineSpan>>],
 ) -> Vec<(f32, f32)> {
     if col_count == 0 {
         return Vec::new();
     }
     let mut out = Vec::with_capacity(col_count);
     for col in 0..col_count {
-        let mut max_w = headers.get(col).map_or(0, |h| visual_text_width(h.trim()));
+        let mut max_w = headers.get(col).map_or(0, |h| visual_spans_width(h));
         let mut sum_w = max_w;
         let mut count = usize::from(max_w > 0);
 
         for row in rows.iter().take(64) {
             if let Some(cell) = row.get(col) {
-                let w = visual_text_width(cell.trim());
+                let w = visual_spans_width(cell);
                 if w > max_w {
                     max_w = w;
                 }
@@ -291,12 +293,12 @@ where
     let (_, accent_fg, active_toc_bg) = active_accent_colors(cx);
     let hover_bg = cx.theme().accent.opacity(0.14);
 
-    let headings: Vec<(usize, u8, &str)> = blocks
+    let headings: Vec<(usize, u8, String)> = blocks
         .iter()
         .enumerate()
         .filter_map(|(idx, b)| match b {
-            MarkdownBlock::Heading { level, text, .. } if *level <= 4 => {
-                Some((idx, *level, text.as_str()))
+            MarkdownBlock::Heading { level, spans } if *level <= 4 => {
+                Some((idx, *level, spans_plain_text(spans)))
             }
             _ => None,
         })
@@ -335,7 +337,7 @@ where
                 .truncate()
                 .hover(move |s| s.bg(hover_bg))
                 .on_click(move |ev, window, cx| handler(ev, window, cx))
-                .child((*text).to_string());
+                .child(text.clone());
 
             item = if is_active {
                 item.bg(active_toc_bg)
@@ -538,44 +540,21 @@ where
         };
 
         let block_el: AnyElement = match block {
-            MarkdownBlock::Heading { level, text, spans } => {
-                let heading_matches = search.find_ranges(text);
-                let heading_child: AnyElement = if !spans.is_empty() {
-                    render_rich_inline(
-                        spans,
-                        search,
-                        is_active_match,
-                        sel_handle,
-                        order,
-                        &on_open_url,
-                        cx,
-                    )
-                } else {
-                    let heading_hl = merge_search_highlights(
-                        Vec::new(),
-                        &heading_matches,
-                        if is_active_match {
-                            active_span_bg
-                        } else {
-                            span_match_bg
-                        },
-                    );
-                    if let Some(h) = sel_handle {
-                        SelectableText::new(h.clone(), text.clone(), heading_hl, order)
-                            .into_any_element()
-                    } else if heading_hl.is_empty() {
-                        div().child(text.clone()).into_any_element()
-                    } else {
-                        StyledText::new(text.clone())
-                            .with_highlights(heading_hl)
-                            .into_any_element()
-                    }
-                };
-                let mut el = div()
-                    .w_full()
-                    .min_w(px(0.0))
-                    .flex_shrink_0()
-                    .child(heading_child);
+            MarkdownBlock::Heading { level, spans } => {
+                let mut el =
+                    div()
+                        .w_full()
+                        .min_w(px(0.0))
+                        .flex_shrink_0()
+                        .child(render_rich_inline(
+                            spans,
+                            search,
+                            is_active_match,
+                            sel_handle,
+                            order,
+                            &on_open_url,
+                            cx,
+                        ));
                 el = match level {
                     1 => el
                         .text_2xl()
@@ -594,9 +573,7 @@ where
                     3 => el.text_lg().font_weight(FontWeight::SEMIBOLD).pt_1(),
                     _ => el.text_base().font_weight(FontWeight::MEDIUM).pt_1(),
                 };
-                if !heading_matches.is_empty() && is_active_match {
-                    el = el.bg(active_block_bg).rounded_sm().px_1();
-                } else if is_selected_heading {
+                if is_selected_heading {
                     el = el.text_color(accent_fg);
                 }
                 el.into_any_element()
@@ -959,8 +936,6 @@ where
                 headers,
                 rows,
                 alignments,
-                header_spans,
-                row_spans,
             } => {
                 let col_count = headers
                     .len()
@@ -1015,14 +990,7 @@ where
                         .font_weight(FontWeight::SEMIBOLD);
                     for col_idx in 0..col_count {
                         let (cell_handle, cell_order) = next_handle(&mut handle_cursor);
-                        let fallback_plain = [InlineSpan::Plain {
-                            text: headers.get(col_idx).cloned().unwrap_or_default(),
-                        }];
-                        let cell_spans: &[InlineSpan] = header_spans
-                            .get(col_idx)
-                            .filter(|s| !s.is_empty())
-                            .map(Vec::as_slice)
-                            .unwrap_or(&fallback_plain);
+                        let cell_spans = headers.get(col_idx).map(Vec::as_slice).unwrap_or(&[]);
                         let cell_el = render_rich_inline(
                             cell_spans,
                             search,
@@ -1045,17 +1013,9 @@ where
                     if r_idx % 2 == 1 {
                         r = r.bg(cx.theme().table_even.opacity(0.42));
                     }
-                    let rich_row = row_spans.get(r_idx);
                     for col_idx in 0..col_count {
                         let (cell_handle, cell_order) = next_handle(&mut handle_cursor);
-                        let fallback_plain = [InlineSpan::Plain {
-                            text: row.get(col_idx).cloned().unwrap_or_default(),
-                        }];
-                        let cell_spans: &[InlineSpan] = rich_row
-                            .and_then(|rr| rr.get(col_idx))
-                            .filter(|s| !s.is_empty())
-                            .map(Vec::as_slice)
-                            .unwrap_or(&fallback_plain);
+                        let cell_spans = row.get(col_idx).map(Vec::as_slice).unwrap_or(&[]);
                         let cell_el = render_rich_inline(
                             cell_spans,
                             search,
@@ -1189,9 +1149,6 @@ where
         );
     }
 
-    // Check plain-text fallback for unused helper warning elimination
-    let _ = spans_plain_text;
-
     div()
         .relative()
         .flex()
@@ -1228,19 +1185,32 @@ mod tests {
         MAX_MARKDOWN_SELECTION_HANDLES, compute_table_column_layout,
         count_markdown_selection_handles,
     };
-    use glimpse_core::MarkdownBlock;
+    use glimpse_core::{InlineSpan, MarkdownBlock};
+
+    fn plain_cell(text: &str) -> Vec<InlineSpan> {
+        vec![InlineSpan::Plain {
+            text: text.to_string(),
+        }]
+    }
 
     #[test]
     fn proportional_table_layout_keeps_short_columns_compact_and_expands_rich_columns() {
         let headers = vec![
-            "编号".to_string(),
-            "状态".to_string(),
-            "Native 实现位置与实际证据".to_string(),
+            plain_cell("编号"),
+            plain_cell("状态"),
+            plain_cell("Native 实现位置与实际证据"),
         ];
         let rows = vec![vec![
-            "1".to_string(),
-            "[ ] 未解决".to_string(),
-            "EHiBase/src/main/java/cn/ydf/component/netextra/RequestMobileContext.java:14,93-95 经 Gson 输出含 Source=Android".to_string(),
+            plain_cell("1"),
+            plain_cell("[ ] 未解决"),
+            vec![
+                InlineSpan::Code {
+                    text: "EHiBase/src/main/java/cn/ydf/component/netextra/RequestMobileContext.java:14,93-95".into(),
+                },
+                InlineSpan::Plain {
+                    text: " 经 Gson 输出含 Source=Android".into(),
+                },
+            ],
         ]];
         let layout = compute_table_column_layout(3, &headers, &rows);
         assert_eq!(layout.len(), 3);
@@ -1252,15 +1222,25 @@ mod tests {
 
     #[test]
     fn selection_handle_count_is_bounded_for_giant_tables() {
-        let rows: Vec<Vec<String>> = (0..300)
-            .map(|i| vec![i.to_string(), "a".into(), "b".into(), "c".into()])
+        let rows: Vec<Vec<Vec<InlineSpan>>> = (0..300)
+            .map(|i| {
+                vec![
+                    plain_cell(&i.to_string()),
+                    plain_cell("a"),
+                    plain_cell("b"),
+                    plain_cell("c"),
+                ]
+            })
             .collect();
         let blocks = vec![MarkdownBlock::Table {
-            headers: vec!["#".into(), "A".into(), "B".into(), "C".into()],
+            headers: vec![
+                plain_cell("#"),
+                plain_cell("A"),
+                plain_cell("B"),
+                plain_cell("C"),
+            ],
             rows,
             alignments: Vec::new(),
-            header_spans: Vec::new(),
-            row_spans: Vec::new(),
         }];
         assert_eq!(
             count_markdown_selection_handles(&blocks),

@@ -35,9 +35,7 @@ pub enum ErrorSource {
         id: String,
         name: String,
         version: String,
-        #[serde(default)]
         runtime: Option<PluginRuntime>,
-        #[serde(default)]
         repository: Option<String>,
     },
 }
@@ -109,40 +107,17 @@ impl IssueTarget {
 pub struct PreviewErrorInfo {
     pub source: ErrorSource,
     pub summary: String,
-    #[serde(default)]
     pub details: String,
-    #[serde(default)]
     pub file_name: Option<String>,
-    #[serde(default)]
     pub file_extension: Option<String>,
-    #[serde(default)]
     pub file_size: Option<u64>,
-    #[serde(default)]
     pub target_path: Option<PathBuf>,
-    #[serde(default = "default_app_version")]
     pub app_version: String,
-    #[serde(default = "default_os")]
     pub os: String,
-    #[serde(default = "default_arch")]
     pub arch: String,
-    #[serde(default)]
     pub can_fallback_hex: bool,
-    #[serde(default)]
     pub recovered_from_crash: bool,
-    #[serde(default)]
     pub timestamp_secs: u64,
-}
-
-fn default_app_version() -> String {
-    env!("CARGO_PKG_VERSION").to_string()
-}
-
-fn default_os() -> String {
-    std::env::consts::OS.to_string()
-}
-
-fn default_arch() -> String {
-    std::env::consts::ARCH.to_string()
 }
 
 fn unix_timestamp_secs() -> u64 {
@@ -176,30 +151,40 @@ pub fn normalize_http_url(raw: &str) -> Option<String> {
 }
 
 impl PreviewErrorInfo {
+    fn with_source(
+        source: ErrorSource,
+        summary: impl Into<String>,
+        details: impl Into<String>,
+    ) -> Self {
+        Self {
+            source,
+            summary: summary.into(),
+            details: truncate_chars(&details.into(), MAX_DETAILS_CHARS),
+            file_name: None,
+            file_extension: None,
+            file_size: None,
+            target_path: None,
+            app_version: env!("CARGO_PKG_VERSION").to_string(),
+            os: std::env::consts::OS.to_string(),
+            arch: std::env::consts::ARCH.to_string(),
+            can_fallback_hex: false,
+            recovered_from_crash: false,
+            timestamp_secs: unix_timestamp_secs(),
+        }
+    }
+
     pub fn core(
         component: impl Into<String>,
         summary: impl Into<String>,
         details: impl Into<String>,
     ) -> Self {
-        let summary_str = summary.into();
-        let details_str = details.into();
-        Self {
-            source: ErrorSource::Core {
+        Self::with_source(
+            ErrorSource::Core {
                 component: component.into(),
             },
-            summary: summary_str,
-            details: truncate_chars(&details_str, MAX_DETAILS_CHARS),
-            file_name: None,
-            file_extension: None,
-            file_size: None,
-            target_path: None,
-            app_version: default_app_version(),
-            os: default_os(),
-            arch: default_arch(),
-            can_fallback_hex: false,
-            recovered_from_crash: false,
-            timestamp_secs: unix_timestamp_secs(),
-        }
+            summary,
+            details,
+        )
     }
 
     pub fn from_plugin(
@@ -207,21 +192,7 @@ impl PreviewErrorInfo {
         summary: impl Into<String>,
         details: impl Into<String>,
     ) -> Self {
-        Self {
-            source: ErrorSource::from_manifest(manifest),
-            summary: summary.into(),
-            details: truncate_chars(&details.into(), MAX_DETAILS_CHARS),
-            file_name: None,
-            file_extension: None,
-            file_size: None,
-            target_path: None,
-            app_version: default_app_version(),
-            os: default_os(),
-            arch: default_arch(),
-            can_fallback_hex: false,
-            recovered_from_crash: false,
-            timestamp_secs: unix_timestamp_secs(),
-        }
+        Self::with_source(ErrorSource::from_manifest(manifest), summary, details)
     }
 
     pub fn with_probe(mut self, probe: &FileProbe) -> Self {

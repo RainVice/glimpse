@@ -43,7 +43,6 @@ pub enum DaemonCommand {
         paths: Vec<PathBuf>,
         /// When true (e.g. Explorer arrow-key navigation), only switch content if
         /// the preview overlay is already visible; never reopen a hidden warm viewer.
-        #[serde(default)]
         only_if_visible: bool,
     },
     /// Toggle preview for the given selection (close if already showing same target).
@@ -56,7 +55,6 @@ pub enum DaemonCommand {
     TogglePin,
     OpenDefault,
     SetLocale {
-        #[serde(default)]
         tag: Option<String>,
     },
     /// Updates whether the user is currently inside an OS file manager (Explorer/Desktop)

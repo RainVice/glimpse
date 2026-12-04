@@ -2271,6 +2271,7 @@ name = "glimpse-daemon"
 version = "0.1.0-alpha.1"
 dependencies = [
  "anyhow",
+ "embed-resource",
  "glimpse-core",
  "glimpse-ipc",
  "glimpse-platform",
@@ -2347,6 +2348,7 @@ name = "glimpse-viewer"
 version = "0.1.0-alpha.1"
 dependencies = [
  "anyhow",
+ "embed-resource",
  "glimpse-core",
  "glimpse-ipc",
  "glimpse-platform",

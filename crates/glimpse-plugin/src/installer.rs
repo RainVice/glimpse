@@ -45,11 +45,6 @@ pub fn bundled_template_dirs() -> Vec<PathBuf> {
     dirs
 }
 
-/// Backward-compatible alias returning bundled template directories.
-pub fn bundled_plugins_dirs() -> Vec<PathBuf> {
-    bundled_template_dirs()
-}
-
 /// Synchronizes bundled template plugins into the default unified plugins directory.
 pub fn sync_bundled_plugins_default() -> Result<usize> {
     let templates = bundled_template_dirs();

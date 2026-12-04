@@ -16,8 +16,8 @@ use glimpse_plugin_sdk::{PluginRequest, PluginResponse};
 use tracing::{debug, warn};
 
 pub use installer::{
-    bundled_plugins_dirs, bundled_template_dirs, default_plugins_dir, inspect_package,
-    install_package, sync_bundled_plugins_default, sync_bundled_plugins_into, uninstall_plugin,
+    bundled_template_dirs, default_plugins_dir, inspect_package, install_package,
+    sync_bundled_plugins_default, sync_bundled_plugins_into, uninstall_plugin,
 };
 pub use runtime::{PluginHost, PluginLifecycleHook};
 

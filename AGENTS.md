@@ -19,16 +19,20 @@ Glimpse uses a strict **3-process microkernel architecture**:
    - **STRICTLY ZERO** dependency on `gpui-kit`, `glimpse-plugin`, `wasmi`, `zip`, `libloading`, `glimpse-highlight`, or any decoder crate.
    - Shared lightweight path/config utilities (e.g. `default_plugins_dir()`) belong in `glimpse-core`, never pulled from `glimpse-plugin`.
    - Call `native_platform().trim_working_set()` after startup settles and once after idle Explorer/tray activity settles (never in a busy polling loop).
-2. **`glimpse-viewer` MUST use `gpui-fast` (NEVER `gpui-pre`)**:
+2. **`glimpse-viewer` MUST use `gpui-fast` (NEVER `gpui-pre`) AND embed its Windows `RT_MANIFEST`**:
    - Workspace `Cargo.toml` MUST keep `gpui-kit = { ..., default-features = false, features = ["gpui-fast", "component", "assets", "x11", "web-threads"] }`.
    - `gpui-pre` runs an unconditional `DwmFlush()` + `RedrawWindow` VSync spin loop even while hidden (~17% CPU). `gpui-fast` parks the VSync thread on a `Condvar` (0.0% idle CPU) and provides accurate initial Win32 placement & safe nested message-pump borrows for WebView2.
+   - `gpui-kit` enables `gpui-fast/windows-manifest-provided-by-host`, so **`crates/glimpse-viewer/build.rs` MUST always embed `resources/windows/glimpse-viewer.manifest.xml` declaring `Microsoft.Windows.Common-Controls` `6.0.0.0`** (plus `PerMonitorV2` DPI & `SegmentHeap`). Omitting this manifest causes Windows to load legacy `comctl32.dll` v5.82 and crash immediately on startup with `无法定位程序输入点 TaskDialogIndirect`.
    - While hidden (`!self.visible`) and not awaiting idle exit (`idle_exit_secs == 0`) or WebView reaping, the UI maintenance loop MUST park indefinitely on a Waker (`AsyncWakeSignal`) — **zero periodic timers, zero wakeups, 0% CPU**.
    - Call `native_platform().trim_working_set()` after hiding completes and after hidden pre-warm settles.
 3. **Unified Single Plugin Directory (Visible, Uninstallable & Updatable Built-in Plugins)**:
-   - NEVER silently shadow-load a second hidden copy of built-in plugins ahead of user deletions (`{app}\plugins` must NOT revive plugins deleted from the user plugins folder).
-   - **Windows Installer (`glimpse.iss`)**: installs selected official plugins directly into `{localappdata}\Glimpse\plugins\dev.glimpse.*` and cleans legacy `{app}\plugins` via `[InstallDelete]`.
-   - **Windows Portable (`.zip`)**: ships `portable.mode` next to `Glimpse.exe`; `default_plugins_dir()` detects `portable.mode` / `.portable` and routes ALL plugin loading, installation, and tray "Open Plugins Folder" directly to `<portable_root>/plugins`.
+   - NEVER silently shadow-load a second hidden copy of built-in plugins ahead of user deletions.
+   - **Windows Installer (`glimpse.iss`)**: installs selected official plugins directly into `{localappdata}\Glimpse\plugins\dev.glimpse.*`.
+   - **Windows Portable (`.zip`)**: ships `portable.mode` next to `Glimpse.exe`; `default_plugins_dir()` detects `portable.mode` and routes ALL plugin loading, installation, and tray "Open Plugins Folder" directly to `<portable_root>/plugins`.
    - **macOS (`Glimpse.app`)**: ships read-only templates in `Contents/Resources/bundled-plugins/` and seeds them once into `~/Library/Application Support/Glimpse/plugins/` tracked by `.bundled-state.json` (never resurrects user-deleted plugins; upgrades only when `bundled_version > installed_version`).
+4. **Zero Pre-Release Backward-Compatibility Baggage**:
+   - Glimpse has NOT shipped a formal v1.0 release yet. **DO NOT** write backward-compatibility aliases, duplicated legacy IR fields, `#[serde(default)]` shims for old internal schemas, or old-install migration scripts.
+   - Evolve `glimpse-core` IR, IPC schemas, and `RainVice/glimpse-plugin` cleanly in lockstep and delete obsolete fields/helpers immediately.
 
 ---
 
@@ -38,7 +42,7 @@ Glimpse uses a strict **3-process microkernel architecture**:
    - `glimpse-highlight::DEFAULT_MAX_HIGHLIGHT_LINES` (currently `2000`) limits only how many lines receive expensive syntax tokenization.
    - `PreparedTextView::build`, `refresh_search_matches`, `rebuild_selection_handles`, and `MarkdownBlock::CodeBlock` MUST always preserve **all lines** present in `content`/`code`. Lines beyond `highlighted_lines.len()` MUST seamlessly render as plain text.
    - Markdown/HTML block caps (`MAX_BLOCKS = 4000`) MUST explicitly set `truncated = true` when reached — never silently drop trailing content.
-   - Markdown & HTML tables and headings MUST preserve rich inline spans (`InlineSpan`: `Code`, `Bold`, `Italic`, `BoldItalic`, `Strike`, `Link`, `<br>`) with backward-compatible `#[serde(default)]` IR fields, proportional column widths, and nested list `depth`.
+   - Markdown & HTML tables (`headers: Vec<Vec<InlineSpan>>`, `rows: Vec<Vec<Vec<InlineSpan>>>`, `alignments`) and headings (`spans: Vec<InlineSpan>`) store rich inline spans directly as the single source of truth, with proportional column widths and nested list `depth`.
    - The only permissible content truncation is the explicit file-size byte cap in the text decoder (which sets `truncated = true` and displays a clear footer notice with total file size).
 2. **TRUE virtual scrolling only — NEVER fake full-DOM line caps**:
    - Never introduce a hardcoded DOM row cap like `MAX_RENDERED_LINES = 600` over a flat `flex_col`.

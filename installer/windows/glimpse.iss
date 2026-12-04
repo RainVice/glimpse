@@ -60,11 +60,6 @@ Name: "plugins\audio"; Description: "Audio Viewer (WAV/FLAC/MP3 metadata, album 
 Name: "autostart"; Description: "Start Glimpse automatically with Windows (recommended)"; GroupDescription: "Startup:"; Flags: checkedonce
 Name: "desktopicon"; Description: "Create a Desktop shortcut"; GroupDescription: "Shortcuts:"; Flags: unchecked
 
-[InstallDelete]
-; Clean up legacy `{app}\plugins` directory from older Glimpse installs so built-in plugins
-; live solely in the unified `{localappdata}\Glimpse\plugins` folder and remain uninstallable.
-Type: filesandordirs; Name: "{app}\plugins"
-
 [Files]
 ; Core microkernel binaries
 Source: "..\..\dist\app\Glimpse.exe"; DestDir: "{app}"; Components: core; Flags: ignoreversion

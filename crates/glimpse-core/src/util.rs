@@ -48,13 +48,13 @@ pub fn configure_no_window(cmd: &mut Command) {
 }
 
 /// Returns the portable application root directory when Glimpse is launched from a
-/// self-contained Portable distribution (detected by a `portable.mode` or `.portable` marker
-/// file next to `Glimpse.exe`, or one level up from `bin/glimpse-viewer.exe` / `bin/glimpse-worker.exe`).
+/// self-contained Portable distribution (detected by a `portable.mode` marker file next to
+/// `Glimpse.exe`, or one level up from `bin/glimpse-viewer.exe` / `bin/glimpse-worker.exe`).
 pub fn portable_root_dir() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     let exe_dir = exe.parent()?;
     for candidate in [Some(exe_dir), exe_dir.parent()].into_iter().flatten() {
-        if candidate.join("portable.mode").is_file() || candidate.join(".portable").is_file() {
+        if candidate.join("portable.mode").is_file() {
             return Some(candidate.to_path_buf());
         }
     }
@@ -63,7 +63,7 @@ pub fn portable_root_dir() -> Option<PathBuf> {
 
 /// Returns the single unified directory storing all active Glimpse plugins (both preinstalled
 /// official plugins and user-installed `.glimpseplugin` packages):
-/// - Portable builds (`portable.mode` / `.portable` present): `<portable_root>/plugins`
+/// - Portable builds (`portable.mode` present): `<portable_root>/plugins`
 /// - Windows installed: `%LOCALAPPDATA%\Glimpse\plugins`
 /// - macOS app bundle: `~/Library/Application Support/Glimpse/plugins`
 pub fn default_plugins_dir() -> PathBuf {
