@@ -575,7 +575,7 @@ impl PluginManagerWindow {
         let update_count = self.count_updates();
 
         // Dedicated non-interactive drag strip
-        let mut drag_strip = div()
+        let drag_strip = div()
             .id("pm-hdr-drag")
             .flex()
             .flex_row()
@@ -624,15 +624,13 @@ impl PluginManagerWindow {
             );
 
         #[cfg(not(target_os = "windows"))]
-        {
-            drag_strip = drag_strip.on_mouse_down(MouseButton::Left, |ev, window, _| {
-                if ev.click_count == 2 {
-                    window.toggle_fullscreen();
-                } else {
-                    window.start_window_move();
-                }
-            });
-        }
+        let drag_strip = drag_strip.on_mouse_down(MouseButton::Left, |ev, window, _| {
+            if ev.click_count == 2 {
+                window.toggle_fullscreen();
+            } else {
+                window.start_window_move();
+            }
+        });
 
         // Interactive action controls (strictly isolated from window drag)
         let mut actions = div()
