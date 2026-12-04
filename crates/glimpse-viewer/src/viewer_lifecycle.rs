@@ -41,6 +41,7 @@ impl GlimpseViewer {
         initial_paths: Vec<PathBuf>,
         serve_mode: bool,
         hidden_mode: bool,
+        initial_bounds: Bounds<Pixels>,
         ipc_queue: Option<Arc<AsyncIpcQueue>>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -56,10 +57,39 @@ impl GlimpseViewer {
         let prefs = ViewerPreferences::default();
         let in_file_manager = native_platform().is_foreground_file_manager();
 
-        if hidden_mode {
-            native_platform().configure_floating_overlay_hidden(raw_hwnd, prefs.topmost);
-        } else {
-            native_platform().configure_floating_overlay(raw_hwnd, prefs.topmost);
+        let scale = window.scale_factor();
+        let bx: f32 = initial_bounds.origin.x.into();
+        let by: f32 = initial_bounds.origin.y.into();
+        let bw: f32 = initial_bounds.size.width.into();
+        let bh: f32 = initial_bounds.size.height.into();
+        let initial_rect = Some((
+            (bx * scale).round() as i32,
+            (by * scale).round() as i32,
+            (bw * scale).round() as i32,
+            (bh * scale).round() as i32,
+        ));
+
+        #[cfg(target_os = "windows")]
+        {
+            // Always start hidden at alpha=0 with exact centered bounds; cold visible launches
+            // reveal atomically right after Frame 1 presents (eliminating the Mica flash).
+            native_platform().configure_floating_overlay_hidden(
+                raw_hwnd,
+                prefs.topmost,
+                initial_rect,
+            );
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            if hidden_mode {
+                native_platform().configure_floating_overlay_hidden(
+                    raw_hwnd,
+                    prefs.topmost,
+                    initial_rect,
+                );
+            } else {
+                native_platform().configure_floating_overlay(raw_hwnd, prefs.topmost);
+            }
         }
 
         let search_input =
@@ -161,12 +191,23 @@ impl GlimpseViewer {
             font_custom_sample: String::new(),
             last_ime_composing_at: None,
             status_notice: None,
-            error_message: None,
+            error_info: None,
+            error_scroll_handle: ScrollHandle::new(),
             _subscriptions: vec![search_sub, font_sub],
         };
 
-        if !hidden_mode && !viewer.paths.is_empty() {
-            viewer.load_current(window, cx);
+        if !hidden_mode {
+            if !viewer.paths.is_empty() {
+                viewer.load_current(window, cx);
+            }
+            #[cfg(target_os = "windows")]
+            {
+                viewer.reveal_generation = 1;
+                viewer.pending_reveal_gen = Some(1);
+                native_platform()
+                    .show_overlay_prepare_transparent(viewer.raw_hwnd, viewer.prefs.topmost);
+                cx.notify();
+            }
         }
 
         // Trim cold initialization working set right after hidden pre-warm settles.
@@ -499,11 +540,13 @@ impl GlimpseViewer {
         self.container = ContainerTreeState::default();
         self.cache.clear();
         self.surface = DocumentSurfaceState::default();
+        crate::crash_guard::clear_pending_ui_error();
+        crate::crash_guard::set_active_preview_target(None);
         TextSelection::clear(window, cx);
 
         if self.serve_mode {
             self.document = None;
-            self.error_message = None;
+            self.error_info = None;
             self.status_notice = None;
             self.visible = false;
             self.idle_since = if self.in_file_manager {

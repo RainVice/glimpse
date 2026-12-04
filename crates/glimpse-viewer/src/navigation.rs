@@ -329,6 +329,12 @@ impl GlimpseViewer {
             return;
         }
 
+        // 3. If the Error Diagnostic Panel is displayed, copy the Markdown diagnostic report
+        if self.error_info.is_some() {
+            self.copy_error_log(cx);
+            return;
+        }
+
         let Some(doc) = self.active_doc().cloned() else {
             return;
         };

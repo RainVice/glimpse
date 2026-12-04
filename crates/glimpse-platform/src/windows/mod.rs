@@ -6,9 +6,13 @@ mod tray;
 
 use std::{path::Path, process::Command, sync::mpsc::Receiver};
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use glimpse_core::configure_no_window;
-use windows::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
+use windows::Win32::{
+    System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize},
+    UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL},
+};
+use windows_core::{HSTRING, PCWSTR, w};
 
 use crate::{HookKey, PlatformBridge, SelectionSnapshot, TrayCommand};
 
@@ -51,6 +55,30 @@ impl PlatformBridge for WindowsPlatform {
         Ok(())
     }
 
+    fn open_url(&self, url: &str) -> Result<()> {
+        let trimmed = url.trim();
+        if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
+            bail!("refusing to open non-HTTP(S) URL");
+        }
+        let url_wide = HSTRING::from(trimmed);
+        // SAFETY: Valid null-terminated wide strings passed to Win32 ShellExecuteW.
+        // Per Win32 documentation, a return HINSTANCE value > 32 indicates success.
+        let res = unsafe {
+            ShellExecuteW(
+                None,
+                w!("open"),
+                &url_wide,
+                PCWSTR::null(),
+                PCWSTR::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if (res.0 as isize) <= 32 {
+            bail!("ShellExecuteW failed with code {}", res.0 as isize);
+        }
+        Ok(())
+    }
+
     fn is_autostart_enabled(&self) -> bool {
         autostart::is_autostart_enabled()
     }
@@ -71,8 +99,13 @@ impl PlatformBridge for WindowsPlatform {
         overlay::configure_floating_overlay(raw_handle, topmost);
     }
 
-    fn configure_floating_overlay_hidden(&self, raw_handle: isize, topmost: bool) {
-        overlay::configure_floating_overlay_hidden(raw_handle, topmost);
+    fn configure_floating_overlay_hidden(
+        &self,
+        raw_handle: isize,
+        topmost: bool,
+        initial_rect: Option<(i32, i32, i32, i32)>,
+    ) {
+        overlay::configure_floating_overlay_hidden(raw_handle, topmost, initial_rect);
     }
 
     fn show_overlay_prepare_transparent(&self, raw_handle: isize, topmost: bool) {

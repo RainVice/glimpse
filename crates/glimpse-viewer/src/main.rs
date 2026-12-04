@@ -1,5 +1,6 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
+mod crash_guard;
 mod document_ops;
 mod ipc_queue;
 mod islands;
@@ -32,6 +33,7 @@ icon_assets!(
     ExtraIcons,
     [
         ArrowUpToLine,
+        Binary,
         Pin,
         PinOff,
         ZoomIn,
@@ -134,6 +136,8 @@ fn bind_shortcuts(cx: &mut App) {
 }
 
 fn main() {
+    crash_guard::install_viewer_panic_hook();
+
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -202,6 +206,13 @@ fn main() {
         #[cfg(not(target_os = "windows"))]
         let backdrop = WindowBackgroundAppearance::Blurred;
 
+        // On Windows, keep the HWND hidden during creation even for cold visible launches so
+        // DWM never flashes an empty transparent Mica frame before GPUI presents Frame 1.
+        #[cfg(target_os = "windows")]
+        let initial_show = false;
+        #[cfg(not(target_os = "windows"))]
+        let initial_show = !hidden_mode;
+
         open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -211,7 +222,7 @@ fn main() {
                     traffic_light_position: None,
                 }),
                 focus: false,
-                show: !hidden_mode,
+                show: initial_show,
                 is_movable: true,
                 is_resizable: true,
                 is_minimizable: false,
@@ -221,7 +232,9 @@ fn main() {
             },
             cx,
             move |window, cx| {
-                cx.new(|cx| GlimpseViewer::new(paths, serve_mode, hidden_mode, queue, window, cx))
+                cx.new(|cx| {
+                    GlimpseViewer::new(paths, serve_mode, hidden_mode, bounds, queue, window, cx)
+                })
             },
         )
         .expect("failed to open Glimpse preview overlay");

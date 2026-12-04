@@ -1,5 +1,6 @@
 pub mod archive_view;
 pub mod audio_view;
+pub mod error_view;
 pub mod folder_view;
 pub mod font_view;
 pub mod html_view;

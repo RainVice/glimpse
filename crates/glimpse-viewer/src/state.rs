@@ -307,8 +307,9 @@ pub struct GlimpseViewer {
     pub font_custom_sample: String,
     pub last_ime_composing_at: Option<Instant>,
 
-    // User feedback banners & subscriptions
+    // User feedback banners & structured error diagnostics
     pub status_notice: Option<String>,
-    pub error_message: Option<String>,
+    pub error_info: Option<glimpse_core::PreviewErrorInfo>,
+    pub error_scroll_handle: ScrollHandle,
     pub _subscriptions: Vec<Subscription>,
 }

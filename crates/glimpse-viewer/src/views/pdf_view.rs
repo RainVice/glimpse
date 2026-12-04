@@ -483,32 +483,42 @@ where
                 on_nav_bounds(bounds);
                 bounds
             },
-            move |bounds, _, window, _cx| {
-                let origin_y: f32 = bounds.origin.y.into();
-                let container_h: f32 = bounds.size.height.into();
-                let container_w: f32 = bounds.size.width.into();
-                if container_h <= 2.0 || container_w <= 12.0 {
-                    return;
+            move |bounds, _, window, cx| {
+                if let Err(err) =
+                    crate::crash_guard::run_error_boundary("glimpse-viewer::pdf_nav", None, || {
+                        let origin_y: f32 = bounds.origin.y.into();
+                        let container_h: f32 = bounds.size.height.into();
+                        let container_w: f32 = bounds.size.width.into();
+                        if container_h <= 2.0 || container_w <= 12.0 {
+                            return;
+                        }
+                        let raw_top = origin_y + clamped_top + nav_scroll_offset_y;
+                        let raw_bottom = origin_y + clamped_bottom + nav_scroll_offset_y;
+                        let vis_top = raw_top.max(origin_y);
+                        let vis_bottom = raw_bottom.min(origin_y + container_h);
+                        if vis_bottom <= vis_top + 2.0 {
+                            return;
+                        }
+                        let left = bounds.origin.x + px(4.0);
+                        let right = bounds.origin.x + bounds.size.width - px(8.0);
+                        let frame_bounds = Bounds::from_corners(
+                            point(left, px(vis_top)),
+                            point(right, px(vis_bottom)),
+                        );
+                        window.paint_quad(PaintQuad {
+                            bounds: frame_bounds,
+                            corner_radii: Corners::all(px(8.0)),
+                            background: fill_color.into(),
+                            border_widths: Edges::all(px(1.5)),
+                            border_color: stroke_color,
+                            border_style: BorderStyle::default(),
+                        });
+                    })
+                {
+                    let view_id = window.current_view();
+                    crate::crash_guard::report_paint_error(*err);
+                    cx.notify(view_id);
                 }
-                let raw_top = origin_y + clamped_top + nav_scroll_offset_y;
-                let raw_bottom = origin_y + clamped_bottom + nav_scroll_offset_y;
-                let vis_top = raw_top.max(origin_y);
-                let vis_bottom = raw_bottom.min(origin_y + container_h);
-                if vis_bottom <= vis_top + 2.0 {
-                    return;
-                }
-                let left = bounds.origin.x + px(4.0);
-                let right = bounds.origin.x + bounds.size.width - px(8.0);
-                let frame_bounds =
-                    Bounds::from_corners(point(left, px(vis_top)), point(right, px(vis_bottom)));
-                window.paint_quad(PaintQuad {
-                    bounds: frame_bounds,
-                    corner_radii: Corners::all(px(8.0)),
-                    background: fill_color.into(),
-                    border_widths: Edges::all(px(1.5)),
-                    border_color: stroke_color,
-                    border_style: BorderStyle::default(),
-                });
             },
         )
         .absolute()

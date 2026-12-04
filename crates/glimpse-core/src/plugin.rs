@@ -47,6 +47,10 @@ pub struct PluginManifest {
     pub version: String,
     #[serde(default)]
     pub description: String,
+    /// Optional source/issue repository URL (e.g. `https://github.com/author/my-plugin`)
+    /// used to direct users to the right issue tracker when this plugin reports an error.
+    #[serde(default)]
+    pub repository: Option<String>,
     #[serde(default = "default_plugin_kind")]
     pub kind: PluginKind,
     #[serde(default = "default_priority")]
@@ -171,6 +175,14 @@ impl PluginManifest {
             *ext = ext.trim().trim_start_matches('.').to_ascii_lowercase();
         }
         self.extensions.retain(|ext| !ext.is_empty());
+        if let Some(repo) = &mut self.repository {
+            let trimmed = repo.trim().to_string();
+            if trimmed.is_empty() {
+                self.repository = None;
+            } else {
+                *repo = trimmed;
+            }
+        }
         Ok(())
     }
 }

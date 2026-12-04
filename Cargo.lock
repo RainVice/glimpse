@@ -2261,6 +2261,7 @@ dependencies = [
  "anyhow",
  "infer",
  "serde",
+ "serde_json",
  "thiserror 2.0.21",
  "toml 0.8.23",
 ]
@@ -2354,6 +2355,7 @@ dependencies = [
  "gpui-kit",
  "raw-window-handle",
  "regex",
+ "serde_json",
  "tracing",
  "tracing-subscriber",
  "wry",
@@ -2369,6 +2371,7 @@ dependencies = [
  "glimpse-highlight",
  "glimpse-ipc",
  "glimpse-plugin",
+ "serde_json",
  "tracing",
  "tracing-subscriber",
 ]

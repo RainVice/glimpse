@@ -251,21 +251,42 @@ impl GlimpseViewer {
         self.clear_split_preview();
         self.container = ContainerTreeState::default();
         self.split.show_tree_sidebar = true;
-        self.error_message = None;
+        self.error_info = None;
         self.status_notice = None;
         self.loading_target = None;
         self.fast_preview_path = None;
+        crate::crash_guard::clear_pending_ui_error();
 
         let Some(path) = self.current_path().cloned() else {
             self.document = None;
+            crate::crash_guard::set_active_preview_target(None);
             return;
         };
+
+        crate::crash_guard::set_active_preview_target(Some(path.clone()));
+
+        if let Some(crash_report) =
+            glimpse_core::PreviewErrorInfo::take_matching_crash_report(&path)
+        {
+            self.document = None;
+            if let Some(name) = &crash_report.file_name {
+                window.set_window_title(&format!("Glimpse — {name}"));
+            }
+            self.error_info = Some(crash_report);
+            return;
+        }
 
         let probe = match FileProbe::from_path(&path) {
             Ok(p) => p,
             Err(err) => {
                 self.document = None;
-                self.error_message = Some(err.to_string());
+                let info = glimpse_core::PreviewErrorInfo::core(
+                    "glimpse-viewer",
+                    err.to_string(),
+                    format!("{err:#}"),
+                )
+                .with_path(&path);
+                self.error_info = Some(info);
                 return;
             }
         };
@@ -318,13 +339,100 @@ impl GlimpseViewer {
                     Err(err) => {
                         this.document = None;
                         this.fast_preview_path = None;
-                        this.error_message = Some(err.to_string());
+                        let info = crate::worker_client::extract_worker_error(&err)
+                            .cloned()
+                            .unwrap_or_else(|| {
+                                glimpse_core::PreviewErrorInfo::core(
+                                    "glimpse-worker",
+                                    err.to_string(),
+                                    format!("{err:#}"),
+                                )
+                                .with_path(&path)
+                            });
+                        this.error_info = Some(info);
                     }
                 }
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    /// Copies the active Error Diagnostic Panel's full Markdown bug report to the clipboard.
+    pub fn copy_error_log(&mut self, cx: &mut Context<Self>) {
+        let Some(err) = &self.error_info else {
+            return;
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(err.to_markdown_report()));
+        self.status_notice = Some(self.locale.strings().toast_error_log_copied.into());
+        cx.notify();
+    }
+
+    /// Opens the pre-filled issue submission URL for the repository responsible for the active error.
+    pub fn open_error_issue_url(&mut self, cx: &mut Context<Self>) {
+        let Some(url) = self.error_info.as_ref().and_then(|e| e.issue_url()) else {
+            return;
+        };
+        use glimpse_platform::{PlatformBridge, native_platform};
+        if let Err(err) = native_platform().open_url(&url) {
+            warn!(error = %err, "failed to launch browser for issue URL");
+            self.status_notice = Some(self.locale.strings().toast_open_issue_failed.into());
+            cx.notify();
+        }
+    }
+
+    /// Explicitly loads the current target file via the built-in Hex inspection view so users
+    /// can still inspect raw file bytes even after a plugin or renderer error.
+    pub fn open_current_as_hex(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(path) = self
+            .error_info
+            .as_ref()
+            .and_then(|e| e.target_path.clone())
+            .or_else(|| self.current_path().cloned())
+        else {
+            return;
+        };
+
+        self.decode_generation = self.decode_generation.wrapping_add(1);
+        self.loading_target = None;
+        self.fast_preview_path = None;
+        crate::crash_guard::clear_pending_ui_error();
+
+        let probe = match FileProbe::from_path(&path) {
+            Ok(p) => p,
+            Err(err) => {
+                self.error_info = Some(
+                    glimpse_core::PreviewErrorInfo::core(
+                        "glimpse-viewer",
+                        err.to_string(),
+                        format!("{err:#}"),
+                    )
+                    .with_path(&path),
+                );
+                cx.notify();
+                return;
+            }
+        };
+
+        match glimpse_core::build_hex_preview_document(&probe, &glimpse_core::CancelToken::new()) {
+            Ok(hex_doc) => {
+                self.error_info = None;
+                self.status_notice = None;
+                self.apply_loaded_document(Arc::new(hex_doc), &path, false, window, cx);
+                cx.notify();
+            }
+            Err(err) => {
+                self.error_info = Some(
+                    glimpse_core::PreviewErrorInfo::core(
+                        "glimpse-viewer",
+                        err.to_string(),
+                        format!("{err:#}"),
+                    )
+                    .with_probe(&probe),
+                );
+                cx.notify();
+            }
+        }
     }
 
     /// Toggles a subdirectory inside the IDE Folder tree, lazily loading children asynchronously

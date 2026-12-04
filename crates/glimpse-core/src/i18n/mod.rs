@@ -313,6 +313,24 @@ pub struct Strings {
     pub toast_plugin_installed: &'static str,
     pub toast_plugin_failed: &'static str,
     pub toast_language_switched: &'static str,
+    pub toast_error_log_copied: &'static str,
+    pub toast_open_issue_failed: &'static str,
+
+    // Error diagnostic panel & issue routing
+    pub error_recovered_title: &'static str,
+    pub error_source_core: &'static str,
+    pub error_source_official_plugin: &'static str,
+    pub error_source_third_party_plugin: &'static str,
+    pub error_guide_core: &'static str,
+    pub error_guide_official_plugin: &'static str,
+    pub error_guide_third_party: &'static str,
+    pub error_guide_third_party_no_repo: &'static str,
+    pub error_log_label: &'static str,
+    pub error_btn_copy_log: &'static str,
+    pub error_btn_issue_core: &'static str,
+    pub error_btn_issue_plugin: &'static str,
+    pub error_btn_view_hex: &'static str,
+    pub error_btn_retry: &'static str,
 
     // Inspector property labels
     pub prop_type: &'static str,

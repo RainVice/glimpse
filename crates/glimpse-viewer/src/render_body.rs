@@ -1,6 +1,8 @@
 use std::path::{Path, PathBuf};
 
-use glimpse_core::{ActionPlacement, MarkdownBlock, PreviewBody, PreviewDocument, format_bytes};
+use glimpse_core::{
+    ActionPlacement, MarkdownBlock, PreviewBody, PreviewDocument, PreviewErrorInfo, format_bytes,
+};
 use glimpse_platform::{PlatformBridge, native_platform};
 use gpui_kit::{
     assets::IconName,
@@ -27,6 +29,7 @@ use crate::{
         SearchMatcher,
         archive_view::{ArchiveCallbacks, ArchiveViewProps, render_archive_view},
         audio_view::{AudioViewProps, render_audio_view},
+        error_view::{ErrorActionHandler, ErrorPanelCallbacks, render_error_panel},
         folder_view::{FolderViewProps, render_folder_view},
         font_view::{FontViewProps, render_font_view},
         html_view::{HtmlCallbacks, HtmlViewMode, HtmlViewProps, render_html_view},
@@ -46,8 +49,27 @@ use crate::{
 };
 
 impl GlimpseViewer {
-    /// Renders a single decoded `PreviewDocument` body (shared between primary and split right pane).
+    /// Renders a single decoded `PreviewDocument` body (shared between primary and split right pane),
+    /// protected by a panic-catching UI Error Boundary so unexpected view bugs display the
+    /// Error Diagnostic Panel instead of terminating the preview window.
     pub fn render_document_body(
+        &self,
+        doc: &PreviewDocument,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let target = self.active_display_path();
+        match crate::crash_guard::run_error_boundary("glimpse-viewer", target.as_deref(), || {
+            self.render_document_body_inner(doc, cx)
+        }) {
+            Ok(el) => el,
+            Err(err) => {
+                crate::crash_guard::report_paint_error((*err).clone());
+                self.render_error_panel_for(&err, cx)
+            }
+        }
+    }
+
+    fn render_document_body_inner(
         &self,
         doc: &PreviewDocument,
         cx: &mut Context<Self>,
@@ -187,7 +209,11 @@ impl GlimpseViewer {
                     },
                     MarkdownCallbacks {
                         on_open_url: |url| {
-                            let _ = native_platform().open_with_default(Path::new(&url));
+                            if url.starts_with("https://") || url.starts_with("http://") {
+                                let _ = native_platform().open_url(&url);
+                            } else {
+                                let _ = native_platform().open_with_default(Path::new(&url));
+                            }
                         },
                         on_copy_code: move |code, _window, cx| {
                             if let Some(view) = e_copy.upgrade() {
@@ -256,7 +282,11 @@ impl GlimpseViewer {
                     },
                     HtmlCallbacks {
                         on_open_url: |url| {
-                            let _ = native_platform().open_with_default(Path::new(&url));
+                            if url.starts_with("https://") || url.starts_with("http://") {
+                                let _ = native_platform().open_url(&url);
+                            } else {
+                                let _ = native_platform().open_with_default(Path::new(&url));
+                            }
                         },
                         on_copy_code: move |code, _window, cx| {
                             if let Some(view) = e_copy.upgrade() {
@@ -997,29 +1027,101 @@ impl GlimpseViewer {
         )
     }
 
+    fn render_error_panel_for(&self, err: &PreviewErrorInfo, cx: &mut Context<Self>) -> AnyElement {
+        let s = self.locale.strings();
+        let err_for_copy = err.clone();
+        let e_copy = cx.weak_entity();
+        let on_copy_log: ErrorActionHandler = Box::new(move |_, _window, cx| {
+            if let Some(view) = e_copy.upgrade() {
+                view.update(cx, |this, cx| {
+                    if this.error_info.is_some() {
+                        this.copy_error_log(cx);
+                    } else {
+                        cx.write_to_clipboard(ClipboardItem::new_string(
+                            err_for_copy.to_markdown_report(),
+                        ));
+                        this.status_notice =
+                            Some(this.locale.strings().toast_error_log_copied.into());
+                        cx.notify();
+                    }
+                });
+            }
+        });
+
+        let on_open_issue = err.issue_url().map(|url| {
+            let e_issue = cx.weak_entity();
+            let cb: ErrorActionHandler = Box::new(move |_, _window, cx| {
+                if let Some(view) = e_issue.upgrade() {
+                    view.update(cx, |this, cx| {
+                        if this.error_info.is_some() {
+                            this.open_error_issue_url(cx);
+                        } else if native_platform().open_url(&url).is_err() {
+                            this.status_notice =
+                                Some(this.locale.strings().toast_open_issue_failed.into());
+                            cx.notify();
+                        }
+                    });
+                }
+            });
+            cb
+        });
+
+        let can_hex = err.can_fallback_hex
+            && err
+                .target_path
+                .as_ref()
+                .or_else(|| self.current_path())
+                .is_some_and(|p| p.is_file());
+        let on_view_hex = can_hex.then(|| {
+            let e_hex = cx.weak_entity();
+            let cb: ErrorActionHandler = Box::new(move |_, window, cx| {
+                if let Some(view) = e_hex.upgrade() {
+                    view.update(cx, |this, cx| {
+                        this.open_current_as_hex(window, cx);
+                    });
+                }
+            });
+            cb
+        });
+
+        let has_retry_target = err
+            .target_path
+            .as_ref()
+            .or_else(|| self.current_path())
+            .is_some();
+        let on_retry = has_retry_target.then(|| {
+            let e_retry = cx.weak_entity();
+            let cb: ErrorActionHandler = Box::new(move |_, window, cx| {
+                if let Some(view) = e_retry.upgrade() {
+                    view.update(cx, |this, cx| {
+                        this.load_current(window, cx);
+                        cx.notify();
+                    });
+                }
+            });
+            cb
+        });
+
+        render_error_panel(
+            err,
+            &self.error_scroll_handle,
+            s,
+            ErrorPanelCallbacks {
+                on_copy_log,
+                on_open_issue,
+                on_view_hex,
+                on_retry,
+            },
+            cx,
+        )
+    }
+
     /// Assembles all visible floating [`IslandPane`] cards into the universal draggable Islands workspace.
     pub fn render_workspace_islands(&self, cx: &mut Context<Self>) -> AnyElement {
         let s = self.locale.strings();
 
-        if let Some(err) = &self.error_message {
-            let err_card = div()
-                .flex()
-                .flex_col()
-                .flex_1()
-                .w_full()
-                .h_full()
-                .items_center()
-                .justify_center()
-                .p_6()
-                .gap_2()
-                .child(Label::new(s.unable_to_preview))
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(err.clone()),
-                )
-                .into_any_element();
+        if let Some(err) = &self.error_info {
+            let err_card = self.render_error_panel_for(err, cx);
             return self.mount_islands(vec![IslandPane::center("error", err_card)], cx);
         }
 

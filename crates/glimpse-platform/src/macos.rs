@@ -21,6 +21,15 @@ impl PlatformBridge for MacOsPlatform {
         Ok(())
     }
 
+    fn open_url(&self, url: &str) -> Result<()> {
+        let trimmed = url.trim();
+        if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
+            anyhow::bail!("refusing to open non-HTTP(S) URL");
+        }
+        Command::new("open").arg(trimmed).spawn()?;
+        Ok(())
+    }
+
     fn is_autostart_enabled(&self) -> bool {
         false
     }

@@ -84,3 +84,47 @@ fn worker_self_exits_after_idle_timeout() {
     };
     assert!(status.success());
 }
+
+#[test]
+fn worker_returns_structured_error_detail_for_missing_file() {
+    use glimpse_core::{ErrorSource, IssueTarget};
+
+    let missing =
+        std::env::temp_dir().join(format!("glimpse-nonexistent-{}.json", std::process::id()));
+    let _ = fs::remove_file(&missing);
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_glimpse-worker"))
+        .args(["--idle-secs", "15"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn glimpse-worker");
+
+    let mut stdin = BufWriter::new(child.stdin.take().unwrap());
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+
+    write_worker_request(
+        &mut stdin,
+        &WorkerRequest::Decode {
+            path: missing.clone(),
+            max_redirects: 2,
+        },
+    )
+    .unwrap();
+
+    match read_worker_response(&mut stdout).unwrap() {
+        WorkerResponse::Error { message, detail } => {
+            assert!(!message.is_empty());
+            let info = detail.expect("worker must attach structured PreviewErrorInfo");
+            assert!(matches!(info.source, ErrorSource::Core { .. }));
+            assert_eq!(info.target_path.as_deref(), Some(missing.as_path()));
+            assert!(matches!(info.issue_target(), IssueTarget::CoreRepo { .. }));
+        }
+        other => panic!("expected Error response, got {other:?}"),
+    }
+
+    write_worker_request(&mut stdin, &WorkerRequest::Shutdown).unwrap();
+    let _ = read_worker_response(&mut stdout);
+    assert!(child.wait().unwrap().success());
+}

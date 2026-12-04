@@ -62,6 +62,9 @@ pub trait PlatformBridge: Send + Sync {
     fn trim_working_set(&self) {}
     fn resolve_selection(&self) -> Result<Option<SelectionSnapshot>>;
     fn open_with_default(&self, path: &Path) -> Result<()>;
+    /// Opens an HTTP(S) URL safely in the user's default web browser (using `ShellExecuteW`
+    /// on Windows so query strings containing `&` are never split by `cmd.exe`).
+    fn open_url(&self, url: &str) -> Result<()>;
     fn is_autostart_enabled(&self) -> bool;
     fn set_autostart(&self, enabled: bool) -> Result<()>;
     fn start_keyboard_hook(&self) -> Result<Option<Receiver<HookKey>>>;
@@ -71,9 +74,16 @@ pub trait PlatformBridge: Send + Sync {
     /// (hidden from taskbar, rounded corners, topmost without stealing focus).
     fn configure_floating_overlay(&self, _raw_handle: isize, _topmost: bool) {}
 
-    /// Configures a pre-warmed preview window as a hidden floating overlay
-    /// (toolwindow + rounded corners + alpha=0, WITHOUT showing or activating it).
-    fn configure_floating_overlay_hidden(&self, _raw_handle: isize, _topmost: bool) {}
+    /// Configures a preview window as a hidden floating overlay (toolwindow + rounded corners +
+    /// alpha=0, WITHOUT showing or activating it) and optionally positions it to `initial_rect`
+    /// `(x, y, width, height)` in physical screen pixels before Frame 1 renders.
+    fn configure_floating_overlay_hidden(
+        &self,
+        _raw_handle: isize,
+        _topmost: bool,
+        _initial_rect: Option<(i32, i32, i32, i32)>,
+    ) {
+    }
 
     /// Shows/raises the overlay at alpha=0 (visually invisible, yet presentable so GPUI renders
     /// frame 1 of the new document without flashing the previous file's stale GPU backbuffer).
@@ -123,6 +133,10 @@ mod unsupported {
         }
 
         fn open_with_default(&self, _path: &Path) -> Result<()> {
+            bail!("Glimpse only supports Windows and macOS")
+        }
+
+        fn open_url(&self, _url: &str) -> Result<()> {
             bail!("Glimpse only supports Windows and macOS")
         }
 

@@ -96,12 +96,20 @@ impl GlimpseViewer {
         let title = active_doc
             .map(|d| d.title.clone())
             .or_else(|| self.loading_target.as_ref().map(|(n, _, _)| n.clone()))
+            .or_else(|| self.error_info.as_ref().and_then(|e| e.file_name.clone()))
             .unwrap_or_else(|| "Glimpse".to_string());
-        let subtitle = active_doc.and_then(|d| d.subtitle.clone()).or_else(|| {
-            self.loading_target
-                .as_ref()
-                .and_then(|(_, size, is_dir)| (!is_dir).then(|| format_bytes(*size)))
-        });
+        let subtitle = active_doc
+            .and_then(|d| d.subtitle.clone())
+            .or_else(|| {
+                self.loading_target
+                    .as_ref()
+                    .and_then(|(_, size, is_dir)| (!is_dir).then(|| format_bytes(*size)))
+            })
+            .or_else(|| {
+                self.error_info
+                    .as_ref()
+                    .and_then(|e| e.file_size.map(format_bytes))
+            });
         let is_dir_title = match active_doc.map(|d| &d.body) {
             Some(PreviewBody::Folder { .. }) => true,
             Some(_) => false,
@@ -1025,6 +1033,13 @@ impl Render for GlimpseViewer {
                 .size_full()
                 .bg(cx.theme().background)
                 .into_any_element();
+        }
+
+        if let Some(paint_err) = crate::crash_guard::take_pending_ui_error() {
+            self.document = None;
+            self.loading_target = None;
+            self.fast_preview_path = None;
+            self.error_info = Some(paint_err);
         }
 
         if let Some(reveal_gen) = self.pending_reveal_gen.take() {

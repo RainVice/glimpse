@@ -10,7 +10,7 @@ use std::{
 use anyhow::{Result, bail};
 use glimpse_core::{
     CancelToken, DecoderRegistry, FileProbe, PluginKind, PluginManifest, PreviewBody,
-    PreviewDocument, PropertyItem,
+    PreviewDocument, PreviewErrorInfo, PropertyItem,
 };
 use glimpse_plugin_sdk::{PluginRequest, PluginResponse};
 use tracing::{debug, warn};
@@ -18,7 +18,29 @@ use tracing::{debug, warn};
 pub use installer::{
     bundled_plugins_dirs, default_plugins_dir, inspect_package, install_package, uninstall_plugin,
 };
-pub use runtime::PluginHost;
+pub use runtime::{PluginHost, PluginLifecycleHook};
+
+/// Structured error emitted when an installed plugin explicitly fails to decode, extract,
+/// or execute an action on a matched file, preserving exact plugin attribution.
+#[derive(Debug, Clone)]
+pub struct PluginDecodeError {
+    pub info: Box<PreviewErrorInfo>,
+}
+
+impl std::fmt::Display for PluginDecodeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.info.summary)
+    }
+}
+
+impl std::error::Error for PluginDecodeError {}
+
+/// Extracts a structured [`PreviewErrorInfo`] from an `anyhow::Error` if it originated
+/// from a [`PluginDecodeError`].
+pub fn extract_plugin_error(err: &anyhow::Error) -> Option<&PreviewErrorInfo> {
+    err.downcast_ref::<PluginDecodeError>()
+        .map(|e| e.info.as_ref())
+}
 
 /// Metadata record for an installed plugin discovered purely by reading its
 /// `manifest.toml` — no plugin code is loaded or executed during discovery.
@@ -232,6 +254,10 @@ impl PluginRegistry {
     /// Unified document decoding pipeline shared by `glimpse-worker` and `glimpse-cli`:
     /// resolves `.lnk` redirects (up to `max_redirects`), compares plugin vs core priority,
     /// invokes `enrich` (e.g. host syntax highlighting), and appends Inspector properties.
+    ///
+    /// When a matching Format plugin explicitly fails, the structured [`PluginDecodeError`]
+    /// is propagated so the viewer can attribute the failure to that plugin and offer an
+    /// explicit "View raw file as Hex" action rather than silently swallowing the error.
     pub fn decode_with_fallback(
         &self,
         host: &PluginHost,
@@ -249,13 +275,12 @@ impl PluginRegistry {
                 .map(|d| d.priority())
                 .unwrap_or(i32::MIN);
 
-            let mut doc = if let Some(plugin_doc) =
-                self.try_render_format(host, &probe, core_prio.saturating_add(1), cancel)
-            {
-                plugin_doc
-            } else {
-                core_registry.decode(&probe, cancel)?
-            };
+            let mut doc =
+                match self.try_render_format(host, &probe, core_prio.saturating_add(1), cancel) {
+                    Ok(Some(plugin_doc)) => plugin_doc,
+                    Ok(None) => core_registry.decode(&probe, cancel)?,
+                    Err(plugin_err) => return Err(PluginDecodeError { info: plugin_err }.into()),
+                };
 
             if step < max_redirects
                 && let PreviewBody::Redirect { target_path, .. } = &doc.body
@@ -283,35 +308,64 @@ impl PluginRegistry {
 
     /// Attempts to decode `probe` using the highest-priority matching Format plugin
     /// whose priority beats `min_priority`.
+    ///
+    /// - Returns `Ok(Some(doc))` when a matching plugin succeeds.
+    /// - Returns `Ok(None)` when no eligible plugin matched (allowing core fallback).
+    /// - Returns `Err(PreviewErrorInfo)` when all matching eligible plugins failed,
+    ///   preserving exact plugin attribution for the diagnostic panel.
     pub fn try_render_format(
         &self,
         host: &PluginHost,
         probe: &FileProbe,
         min_priority: i32,
         cancel: &CancelToken,
-    ) -> Option<PreviewDocument> {
+    ) -> std::result::Result<Option<PreviewDocument>, Box<PreviewErrorInfo>> {
         let req = PluginRequest::RenderFormat {
             path: probe.path.clone(),
             extension: probe.extension.clone(),
             mime: probe.mime.clone(),
         };
 
+        let mut last_error: Option<PreviewErrorInfo> = None;
+
         for plugin in self.match_plugins(probe, PluginKind::Format) {
             if plugin.manifest.priority < min_priority {
                 break;
             }
             match host.invoke(plugin, &req, cancel) {
-                Ok(PluginResponse::Document { document }) => return Some(*document),
+                Ok(PluginResponse::Document { document }) => return Ok(Some(*document)),
                 Ok(PluginResponse::Error { message }) => {
                     warn!(plugin = %plugin.manifest.id, error = %message, "format plugin returned error");
+                    last_error = Some(
+                        PreviewErrorInfo::from_plugin(
+                            &plugin.manifest,
+                            message.clone(),
+                            format!(
+                                "Plugin `{}` ({} v{}) returned error while decoding:\n{message}",
+                                plugin.manifest.name, plugin.manifest.id, plugin.manifest.version
+                            ),
+                        )
+                        .with_probe(probe),
+                    );
                 }
                 Ok(_) => {}
                 Err(err) => {
                     warn!(plugin = %plugin.manifest.id, error = %err, "format plugin invocation failed");
+                    last_error = Some(
+                        PreviewErrorInfo::from_plugin(
+                            &plugin.manifest,
+                            err.to_string(),
+                            format!("{err:#}"),
+                        )
+                        .with_probe(probe),
+                    );
                 }
             }
         }
-        None
+        if let Some(info) = last_error {
+            return Err(Box::new(info));
+        }
+        Ok(None)
     }
 
     /// Extracts a single file entry from an archive via the matching archive plugin's
@@ -335,9 +389,37 @@ impl PluginRegistry {
             }
             match host.invoke(plugin, &req, cancel) {
                 Ok(PluginResponse::ExtractedFile { temp_path }) => return Ok(temp_path),
-                Ok(PluginResponse::Error { message }) => bail!("{message}"),
+                Ok(PluginResponse::Error { message }) => {
+                    let info = PreviewErrorInfo::from_plugin(
+                        &plugin.manifest,
+                        message.clone(),
+                        format!(
+                            "Archive plugin `{}` ({} v{}) failed to extract `{entry_path}`:\n{message}",
+                            plugin.manifest.name, plugin.manifest.id, plugin.manifest.version
+                        ),
+                    )
+                    .with_probe(&probe);
+                    return Err(PluginDecodeError {
+                        info: Box::new(info),
+                    }
+                    .into());
+                }
                 Ok(_) => {}
-                Err(err) => return Err(err),
+                Err(err) => {
+                    let info = PreviewErrorInfo::from_plugin(
+                        &plugin.manifest,
+                        err.to_string(),
+                        format!(
+                            "Archive plugin `{}` failed extracting `{entry_path}`:\n{err:#}",
+                            plugin.manifest.id
+                        ),
+                    )
+                    .with_probe(&probe);
+                    return Err(PluginDecodeError {
+                        info: Box::new(info),
+                    }
+                    .into());
+                }
             }
         }
         bail!("no installed archive plugin supports extracting `{entry_path}`")
@@ -350,17 +432,51 @@ impl PluginRegistry {
         probe: &FileProbe,
         action_id: &str,
         cancel: &CancelToken,
-    ) -> Option<PreviewDocument> {
+    ) -> Result<Option<PreviewDocument>> {
         let req = PluginRequest::RunAction {
             action_id: action_id.to_string(),
             path: probe.path.clone(),
         };
+        let mut last_error: Option<PreviewErrorInfo> = None;
         for plugin in self.match_plugins(probe, PluginKind::Format) {
-            if let Ok(PluginResponse::Document { document }) = host.invoke(plugin, &req, cancel) {
-                return Some(*document);
+            match host.invoke(plugin, &req, cancel) {
+                Ok(PluginResponse::Document { document }) => return Ok(Some(*document)),
+                Ok(PluginResponse::Error { message }) => {
+                    last_error = Some(
+                        PreviewErrorInfo::from_plugin(
+                            &plugin.manifest,
+                            message.clone(),
+                            format!(
+                                "Plugin `{}` ({}) action `{action_id}` failed:\n{message}",
+                                plugin.manifest.name, plugin.manifest.id
+                            ),
+                        )
+                        .with_probe(probe),
+                    );
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    last_error = Some(
+                        PreviewErrorInfo::from_plugin(
+                            &plugin.manifest,
+                            err.to_string(),
+                            format!(
+                                "Plugin `{}` action `{action_id}` failed:\n{err:#}",
+                                plugin.manifest.id
+                            ),
+                        )
+                        .with_probe(probe),
+                    );
+                }
             }
         }
-        None
+        if let Some(info) = last_error {
+            return Err(PluginDecodeError {
+                info: Box::new(info),
+            }
+            .into());
+        }
+        Ok(None)
     }
 
     /// Collects extra Spotter metadata properties from all matching Inspector plugins.
@@ -446,6 +562,126 @@ extensions = ["foo"]
         assert_eq!(matched[0].manifest.id, "dev.glimpse.high");
         assert_eq!(matched[0].manifest.runtime, PluginRuntime::Subprocess);
         assert_eq!(matched[1].manifest.id, "dev.glimpse.low");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn preserves_plugin_error_attribution_while_unknown_formats_fall_back() {
+        use glimpse_core::{ErrorSource, IssueTarget, build_hex_preview_document};
+
+        struct TestHexDecoder;
+        impl glimpse_core::Decoder for TestHexDecoder {
+            fn id(&self) -> &'static str {
+                "builtin.hex_fallback"
+            }
+            fn priority(&self) -> i32 {
+                glimpse_core::priority::FALLBACK
+            }
+            fn can_handle(&self, _probe: &FileProbe) -> bool {
+                true
+            }
+            fn decode(&self, probe: &FileProbe, cancel: &CancelToken) -> Result<PreviewDocument> {
+                build_hex_preview_document(probe, cancel)
+            }
+        }
+
+        let root = std::env::temp_dir().join(format!("glimpse-plug-err-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let pdir = root.join("broken-plugin");
+        fs::create_dir_all(&pdir).unwrap();
+
+        #[cfg(target_os = "windows")]
+        let entry_name = "broken.cmd";
+        #[cfg(not(target_os = "windows"))]
+        let entry_name = "broken.sh";
+
+        let script_path = pdir.join(entry_name);
+        #[cfg(target_os = "windows")]
+        fs::write(
+            &script_path,
+            "@echo off\r\nset /p line=\r\necho {\"status\":\"error\",\"message\":\"corrupt test payload\"}\r\n",
+        )
+        .unwrap();
+        #[cfg(not(target_os = "windows"))]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::write(
+                &script_path,
+                "#!/bin/sh\nread -r _line\nprintf '%s\\n' '{\"status\":\"error\",\"message\":\"corrupt test payload\"}'\n",
+            )
+            .unwrap();
+            let mut perms = fs::metadata(&script_path).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&script_path, perms).unwrap();
+        }
+
+        fs::write(
+            pdir.join("manifest.toml"),
+            format!(
+                r#"
+id = "com.example.broken"
+name = "Broken Viewer"
+version = "1.2.3"
+repository = "https://github.com/example/broken-plugin"
+runtime = "subprocess"
+entry = "{entry_name}"
+extensions = ["brk"]
+"#
+            ),
+        )
+        .unwrap();
+
+        let mut reg = PluginRegistry::new();
+        assert_eq!(reg.scan_dir(&root).unwrap(), 1);
+
+        let mut core = DecoderRegistry::new();
+        core.register(TestHexDecoder);
+        let host = PluginHost::new();
+
+        // 1. Matched plugin returning an explicit error MUST surface structured attribution
+        let brk_file = root.join("sample.brk");
+        fs::write(&brk_file, b"\x00\x01\x02hello").unwrap();
+        let err = reg
+            .decode_with_fallback(
+                &host,
+                &core,
+                &brk_file,
+                2,
+                &CancelToken::new(),
+                |_, _, _| {},
+            )
+            .unwrap_err();
+        let info = extract_plugin_error(&err).expect("must preserve PluginDecodeError");
+        assert_eq!(info.summary, "corrupt test payload");
+        assert!(info.can_fallback_hex);
+        assert!(matches!(
+            info.source,
+            ErrorSource::Plugin { ref id, .. } if id == "com.example.broken"
+        ));
+        assert_eq!(
+            info.issue_target(),
+            IssueTarget::ThirdPartyRepo {
+                url: "https://github.com/example/broken-plugin".into(),
+                plugin_name: "Broken Viewer".into(),
+            }
+        );
+
+        // 2. Unmatched unknown extension MUST still fall back cleanly to HexFallbackDecoder
+        let bin_file = root.join("unknown.bin");
+        fs::write(&bin_file, b"\xDE\xAD\xBE\xEF").unwrap();
+        let (_, doc) = reg
+            .decode_with_fallback(
+                &host,
+                &core,
+                &bin_file,
+                2,
+                &CancelToken::new(),
+                |_, _, _| {},
+            )
+            .unwrap();
+        assert_eq!(doc.decoder_id, "builtin.hex_fallback");
+        assert!(matches!(doc.body, PreviewBody::Hex { .. }));
 
         let _ = fs::remove_dir_all(&root);
     }

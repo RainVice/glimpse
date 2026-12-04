@@ -13,5 +13,6 @@ glimpse-decoders.workspace = true
 glimpse-highlight.workspace = true
 glimpse-ipc.workspace = true
 glimpse-plugin.workspace = true
+serde_json.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true

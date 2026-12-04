@@ -4,8 +4,8 @@ use windows::Win32::{
     UI::WindowsAndMessaging::{
         GWL_EXSTYLE, GetWindowLongPtrW, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, LWA_ALPHA, SW_HIDE,
         SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-        SWP_SHOWWINDOW, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos,
-        ShowWindowAsync, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
+        SWP_SHOWWINDOW, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+        WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
     },
 };
 
@@ -41,17 +41,22 @@ pub(super) fn configure_floating_overlay(raw_handle: isize, topmost: bool) {
             0,
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
         );
-        let _ = ShowWindowAsync(hwnd, SW_SHOWNOACTIVATE);
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
     }
 }
 
-pub(super) fn configure_floating_overlay_hidden(raw_handle: isize, _topmost: bool) {
+pub(super) fn configure_floating_overlay_hidden(
+    raw_handle: isize,
+    _topmost: bool,
+    initial_rect: Option<(i32, i32, i32, i32)>,
+) {
     if raw_handle == 0 {
         return;
     }
     let hwnd = HWND(raw_handle as *mut core::ffi::c_void);
     // SAFETY: Configures toolwindow + rounded corners + alpha=0 WITHOUT showing or activating,
-    // keeping pre-warmed background viewers 100% invisible with zero taskbar icon or flash.
+    // and applies exact centered window bounds while hidden (since GPUI defers SetWindowPlacement
+    // when `WindowOptions::show` is false). Keeps cold/warm launches 100% free of transparent flash.
     unsafe {
         let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
         let next_ex = (ex & !(WS_EX_APPWINDOW.0 as isize))
@@ -69,6 +74,21 @@ pub(super) fn configure_floating_overlay_hidden(raw_handle: isize, _topmost: boo
             (&raw const corner).cast(),
             std::mem::size_of_val(&corner) as u32,
         );
+
+        if let Some((x, y, w, h)) = initial_rect
+            && w > 0
+            && h > 0
+        {
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                x,
+                y,
+                w,
+                h,
+                SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+        }
     }
 }
 
@@ -77,8 +97,8 @@ pub(super) fn show_overlay_prepare_transparent(raw_handle: isize, topmost: bool)
         return;
     }
     let hwnd = HWND(raw_handle as *mut core::ffi::c_void);
-    // SAFETY: Sets WS_EX_LAYERED alpha=0 BEFORE showing the HWND so DWM never flashes the
-    // previous file's stale GPU swapchain while GPUI renders frame 1 of the new document.
+    // SAFETY: Sets WS_EX_LAYERED alpha=0 BEFORE showing the HWND so DWM never flashes an empty
+    // Mica surface or stale GPU swapchain while GPUI renders Frame 1 of the document.
     unsafe {
         let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
         let next_ex = (ex & !(WS_EX_APPWINDOW.0 as isize))
@@ -90,7 +110,6 @@ pub(super) fn show_overlay_prepare_transparent(raw_handle: isize, topmost: bool)
         let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 0, LWA_ALPHA);
 
         let insert_after = if topmost { HWND_TOPMOST } else { HWND_TOP };
-        let _ = ShowWindowAsync(hwnd, SW_SHOWNOACTIVATE);
         let _ = SetWindowPos(
             hwnd,
             Some(insert_after),
@@ -151,9 +170,10 @@ pub(super) fn hide_overlay(raw_handle: isize) {
         return;
     }
     let hwnd = HWND(raw_handle as *mut core::ffi::c_void);
-    // SAFETY: Hides our floating overlay cleanly without leaving a taskbar button.
+    // SAFETY: Synchronously hides our floating overlay cleanly without leaving a taskbar button
+    // or racing with a subsequent rapid show_overlay_prepare_transparent.
     unsafe {
-        let _ = ShowWindowAsync(hwnd, SW_HIDE);
+        let _ = ShowWindow(hwnd, SW_HIDE);
     }
 }
 

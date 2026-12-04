@@ -14,8 +14,8 @@ pub use transport::{
     IpcServer, IpcStream, is_endpoint_alive, read_message, send_message, write_message,
 };
 pub use worker::{
-    WorkerRequest, WorkerResponse, read_worker_request, read_worker_response, write_worker_request,
-    write_worker_response,
+    WORKER_PLUGIN_ENTER_MARKER, WORKER_PLUGIN_EXIT_MARKER, WorkerRequest, WorkerResponse,
+    read_worker_request, read_worker_response, write_worker_request, write_worker_response,
 };
 
 /// Defensive upper bound for a single IPC message frame (16 MiB).

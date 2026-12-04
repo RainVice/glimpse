@@ -19,6 +19,34 @@ const MINIMAP_NATURAL_PITCH: f32 = 3.0;
 /// Minimum vertical pitch per sampled bar row when compressing long files to fill the full rail.
 const MINIMAP_MIN_BAR_PITCH: f32 = 2.0;
 const MINIMAP_MIN_THUMB_H: f32 = 18.0;
+/// Minimum rendered width of a single syntax-colored minimap bar segment.
+/// Shared by both the remaining-width guard and the clamp lower bound so `min <= max` always holds.
+const MINIMAP_MIN_SEG_W: f32 = 2.5;
+const MINIMAP_SEG_GAP: f32 = 1.5;
+
+/// Computes safe `(offset_x, width, color_rgb)` spans for syntax-colored minimap micro-bars
+/// inside `[indent, max_bar_w]`, guaranteeing `f32::clamp` never violates `min <= max`.
+fn compute_minimap_segment_spans(
+    indent: f32,
+    max_bar_w: f32,
+    segs: &[(u16, u32)],
+) -> Vec<(f32, f32, u32)> {
+    if !indent.is_finite() || !max_bar_w.is_finite() || max_bar_w <= 0.0 {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(segs.len());
+    let mut used = indent.max(0.0);
+    for &(chars, color_rgb) in segs {
+        let remaining = max_bar_w - used;
+        if !remaining.is_finite() || remaining < MINIMAP_MIN_SEG_W {
+            break;
+        }
+        let seg_w = (chars as f32 * 0.65).clamp(MINIMAP_MIN_SEG_W, remaining);
+        out.push((used, seg_w, color_rgb));
+        used += seg_w + MINIMAP_SEG_GAP;
+    }
+    out
+}
 
 /// Computes visual column width of a line (tabs = 4, wide CJK/emoji chars = 2).
 fn visual_line_cols(text: &str) -> usize {
@@ -472,204 +500,224 @@ pub fn render_text_view(props: TextViewProps<'_>, cx: &App) -> AnyElement {
 
         let minimap_canvas = canvas(
             move |bounds, window, _cx| window.insert_hitbox(bounds, HitboxBehavior::Normal),
-            move |bounds, hitbox, window, _cx| {
-                let row_count = minimap_rows.len();
-                let rail_left: f32 = bounds.origin.x.into();
-                let rail_top: f32 = bounds.origin.y.into();
-                let rail_w: f32 = bounds.size.width.into();
-                let rail_h: f32 = bounds.size.height.into();
-                let vp_h: f32 = handle_for_paint.bounds().size.height.into();
-                let max_off: f32 = handle_for_paint.max_offset().y.into();
-                let cur_off: f32 = (-handle_for_paint.offset().y).into();
+            move |bounds, hitbox, window, cx| {
+                if let Err(err) =
+                    crate::crash_guard::run_error_boundary("glimpse-viewer::minimap", None, || {
+                        let row_count = minimap_rows.len();
+                        let rail_left: f32 = bounds.origin.x.into();
+                        let rail_top: f32 = bounds.origin.y.into();
+                        let rail_w: f32 = bounds.size.width.into();
+                        let rail_h: f32 = bounds.size.height.into();
+                        let vp_h: f32 = handle_for_paint.bounds().size.height.into();
+                        let max_off: f32 = handle_for_paint.max_offset().y.into();
+                        let cur_off: f32 = (-handle_for_paint.offset().y).into();
 
-                let geom =
-                    MinimapGeometry::compute(rail_top, rail_h, row_count, vp_h, max_off, cur_off);
-                let max_bar_w = (rail_w - MINIMAP_PAD_X * 2.0).max(4.0);
+                        let geom = MinimapGeometry::compute(
+                            rail_top, rail_h, row_count, vp_h, max_off, cur_off,
+                        );
+                        let max_bar_w = (rail_w - MINIMAP_PAD_X * 2.0).max(4.0);
 
-                // 1. Paint sampled syntax-colored micro-code bars + search match highlights.
-                for slot in 0..geom.slot_count {
-                    let line_start = (slot * row_count) / geom.slot_count;
-                    let line_end = (((slot + 1) * row_count) / geom.slot_count)
-                        .max(line_start + 1)
-                        .min(row_count);
-                    let chunk = &minimap_rows[line_start..line_end];
-                    let has_chunk_match = chunk.iter().any(|r| r.has_match);
-                    let rep = chunk
-                        .iter()
-                        .find(|r| !r.segs.is_empty() || r.cols > 0)
-                        .unwrap_or(&chunk[0]);
+                        // 1. Paint sampled syntax-colored micro-code bars + search match highlights.
+                        for slot in 0..geom.slot_count {
+                            let line_start = (slot * row_count) / geom.slot_count;
+                            let line_end = (((slot + 1) * row_count) / geom.slot_count)
+                                .max(line_start + 1)
+                                .min(row_count);
+                            let chunk = &minimap_rows[line_start..line_end];
+                            let has_chunk_match = chunk.iter().any(|r| r.has_match);
+                            let rep = chunk
+                                .iter()
+                                .find(|r| !r.segs.is_empty() || r.cols > 0)
+                                .unwrap_or(&chunk[0]);
 
-                    let y = geom.content_top + slot as f32 * geom.slot_pitch;
-                    let content_bottom = geom.content_top + geom.content_h;
-                    let bar_h = geom.bar_h.min((content_bottom - y).max(0.5));
+                            let y = geom.content_top + slot as f32 * geom.slot_pitch;
+                            let content_bottom = geom.content_top + geom.content_h;
+                            let bar_h = geom.bar_h.min((content_bottom - y).max(0.5));
 
-                    if has_chunk_match {
-                        window.paint_quad(fill(
-                            Bounds::new(
-                                point(px(rail_left + 2.0), px(y)),
-                                size(px((rail_w - 4.0).max(2.0)), px(bar_h.max(1.5))),
-                            ),
-                            match_strip_bg,
-                        ));
-                    }
-
-                    let indent = (rep.indent_cols as f32 * 0.7).min((max_bar_w * 0.38).min(22.0));
-                    if rep.segs.is_empty() {
-                        let w = ((rep.cols as f32) * 0.5).clamp(0.0, (max_bar_w - indent).max(0.0));
-                        if w > 0.5 {
-                            window.paint_quad(
-                                fill(
+                            if has_chunk_match {
+                                window.paint_quad(fill(
                                     Bounds::new(
-                                        point(px(rail_left + MINIMAP_PAD_X + indent), px(y)),
-                                        size(px(w), px(bar_h)),
+                                        point(px(rail_left + 2.0), px(y)),
+                                        size(px((rail_w - 4.0).max(2.0)), px(bar_h.max(1.5))),
                                     ),
-                                    muted_bar_bg,
-                                )
-                                .corner_radii(px(0.8)),
-                            );
-                        }
-                    } else {
-                        let mut used = indent;
-                        for &(chars, color_rgb) in &rep.segs {
-                            let remaining = (max_bar_w - used).max(0.0);
-                            if remaining < 2.0 {
-                                break;
+                                    match_strip_bg,
+                                ));
                             }
-                            let seg_w = (chars as f32 * 0.65).clamp(2.5, remaining);
-                            window.paint_quad(
-                                fill(
-                                    Bounds::new(
-                                        point(px(rail_left + MINIMAP_PAD_X + used), px(y)),
-                                        size(px(seg_w), px(bar_h)),
-                                    ),
-                                    Hsla::from(rgb(color_rgb)).opacity(0.68),
-                                )
-                                .corner_radii(px(0.8)),
-                            );
-                            used += seg_w + 1.5;
-                        }
-                    }
-                }
 
-                // 2. Paint viewport slider quad in the EXACT same coordinate space as the bars.
-                let is_dragging = drag_state.get().is_some();
-                let thumb_bounds = Bounds::new(
-                    point(px(rail_left + 2.0), px(geom.thumb_top)),
-                    size(px((rail_w - 4.0).max(4.0)), px(geom.thumb_h)),
-                );
-                window.paint_quad(quad(
-                    thumb_bounds,
-                    Corners::all(px(3.0)),
-                    accent_base.opacity(if is_dragging { 0.24 } else { 0.16 }),
-                    Edges::all(px(1.0)),
-                    accent_base.opacity(if is_dragging { 0.75 } else { 0.55 }),
-                    BorderStyle::Solid,
-                ));
-
-                // 3. Register frame-accurate, window-wide mouse & wheel handlers (matching Scrollbar).
-                let current_view = window.current_view();
-                let line_height = window.line_height();
-
-                // Left-click: grab inside slider smoothly without jumping; click outside centers slider.
-                {
-                    let hitbox = hitbox.clone();
-                    let handle = handle_for_paint.clone();
-                    let drag_state = Rc::clone(&drag_state);
-                    window.on_mouse_event(move |ev: &MouseDownEvent, phase, window, cx| {
-                        if phase == DispatchPhase::Bubble
-                            && ev.button == MouseButton::Left
-                            && hitbox.is_hovered(window)
-                        {
-                            let vp_h: f32 = handle.bounds().size.height.into();
-                            let max_off: f32 = handle.max_offset().y.into();
-                            let cur_off: f32 = (-handle.offset().y).into();
-                            let live = MinimapGeometry::compute(
-                                rail_top, rail_h, row_count, vp_h, max_off, cur_off,
-                            );
-                            if live.scrollable && live.travel > 0.5 {
-                                let py: f32 = ev.position.y.into();
-                                if live.contains_thumb_y(py) {
-                                    drag_state.set(Some(py - live.thumb_top));
-                                } else {
-                                    let grab = live.thumb_h * 0.5;
-                                    drag_state.set(Some(grab));
-                                    let ratio = live.ratio_for_pointer_y(py, grab);
-                                    let cur_x = handle.offset().x;
-                                    handle.set_offset(point(cur_x, px(-(ratio * max_off))));
+                            let indent =
+                                (rep.indent_cols as f32 * 0.7).min((max_bar_w * 0.38).min(22.0));
+                            if rep.segs.is_empty() {
+                                let avail = (max_bar_w - indent).max(0.0);
+                                let w = ((rep.cols as f32) * 0.5).clamp(0.0, avail);
+                                if w > 0.5 {
+                                    window.paint_quad(
+                                        fill(
+                                            Bounds::new(
+                                                point(
+                                                    px(rail_left + MINIMAP_PAD_X + indent),
+                                                    px(y),
+                                                ),
+                                                size(px(w), px(bar_h)),
+                                            ),
+                                            muted_bar_bg,
+                                        )
+                                        .corner_radii(px(0.8)),
+                                    );
                                 }
-                                cx.notify(current_view);
-                            }
-                            cx.stop_propagation();
-                        }
-                    });
-                }
-
-                // Active drag: runs during Capture phase across the entire window so dragging
-                // continues smoothly even if the cursor leaves the 76px minimap horizontally.
-                {
-                    let handle = handle_for_paint.clone();
-                    let drag_state = Rc::clone(&drag_state);
-                    window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _window, cx| {
-                        if phase == DispatchPhase::Capture
-                            && let Some(grab) = drag_state.get()
-                        {
-                            if ev.pressed_button == Some(MouseButton::Left) {
-                                let vp_h: f32 = handle.bounds().size.height.into();
-                                let max_off: f32 = handle.max_offset().y.into();
-                                let cur_off: f32 = (-handle.offset().y).into();
-                                let live = MinimapGeometry::compute(
-                                    rail_top, rail_h, row_count, vp_h, max_off, cur_off,
-                                );
-                                if live.scrollable && live.travel > 0.5 {
-                                    let ratio =
-                                        live.ratio_for_pointer_y(ev.position.y.into(), grab);
-                                    let cur_x = handle.offset().x;
-                                    handle.set_offset(point(cur_x, px(-(ratio * max_off))));
-                                    cx.notify(current_view);
-                                }
-                                cx.stop_propagation();
                             } else {
-                                drag_state.set(None);
-                                cx.notify(current_view);
-                            }
-                        }
-                    });
-                }
-
-                // Mouse up anywhere in the window releases minimap drag cleanly.
-                {
-                    let drag_state = Rc::clone(&drag_state);
-                    window.on_mouse_event(move |ev: &MouseUpEvent, phase, _window, cx| {
-                        if phase == DispatchPhase::Capture
-                            && ev.button == MouseButton::Left
-                            && drag_state.take().is_some()
-                        {
-                            cx.notify(current_view);
-                            cx.stop_propagation();
-                        }
-                    });
-                }
-
-                // Wheel scrolling directly over the minimap scrolls the code viewport naturally.
-                {
-                    let hitbox = hitbox.clone();
-                    let handle = handle_for_paint.clone();
-                    window.on_mouse_event(move |ev: &ScrollEvent, phase, window, cx| {
-                        if phase == DispatchPhase::Bubble && hitbox.is_hovered(window) {
-                            let max_y: f32 = handle.max_offset().y.into();
-                            if max_y > 0.5 {
-                                let delta_y: f32 = ev.delta.pixel_delta(line_height).y.into();
-                                let cur_offset = handle.offset();
-                                let cur_y: f32 = cur_offset.y.into();
-                                let next_y = (cur_y + delta_y).clamp(-max_y, 0.0);
-                                if (next_y - cur_y).abs() > 0.01 {
-                                    handle.set_offset(point(cur_offset.x, px(next_y)));
-                                    cx.notify(current_view);
+                                for (offset_x, seg_w, color_rgb) in
+                                    compute_minimap_segment_spans(indent, max_bar_w, &rep.segs)
+                                {
+                                    window.paint_quad(
+                                        fill(
+                                            Bounds::new(
+                                                point(
+                                                    px(rail_left + MINIMAP_PAD_X + offset_x),
+                                                    px(y),
+                                                ),
+                                                size(px(seg_w), px(bar_h)),
+                                            ),
+                                            Hsla::from(rgb(color_rgb)).opacity(0.68),
+                                        )
+                                        .corner_radii(px(0.8)),
+                                    );
                                 }
-                                cx.stop_propagation();
                             }
                         }
-                    });
+
+                        // 2. Paint viewport slider quad in the EXACT same coordinate space as the bars.
+                        let is_dragging = drag_state.get().is_some();
+                        let thumb_bounds = Bounds::new(
+                            point(px(rail_left + 2.0), px(geom.thumb_top)),
+                            size(px((rail_w - 4.0).max(4.0)), px(geom.thumb_h)),
+                        );
+                        window.paint_quad(quad(
+                            thumb_bounds,
+                            Corners::all(px(3.0)),
+                            accent_base.opacity(if is_dragging { 0.24 } else { 0.16 }),
+                            Edges::all(px(1.0)),
+                            accent_base.opacity(if is_dragging { 0.75 } else { 0.55 }),
+                            BorderStyle::Solid,
+                        ));
+
+                        // 3. Register frame-accurate, window-wide mouse & wheel handlers (matching Scrollbar).
+                        let current_view = window.current_view();
+                        let line_height = window.line_height();
+
+                        // Left-click: grab inside slider smoothly without jumping; click outside centers slider.
+                        {
+                            let hitbox = hitbox.clone();
+                            let handle = handle_for_paint.clone();
+                            let drag_state = Rc::clone(&drag_state);
+                            window.on_mouse_event(move |ev: &MouseDownEvent, phase, window, cx| {
+                                if phase == DispatchPhase::Bubble
+                                    && ev.button == MouseButton::Left
+                                    && hitbox.is_hovered(window)
+                                {
+                                    let vp_h: f32 = handle.bounds().size.height.into();
+                                    let max_off: f32 = handle.max_offset().y.into();
+                                    let cur_off: f32 = (-handle.offset().y).into();
+                                    let live = MinimapGeometry::compute(
+                                        rail_top, rail_h, row_count, vp_h, max_off, cur_off,
+                                    );
+                                    if live.scrollable && live.travel > 0.5 {
+                                        let py: f32 = ev.position.y.into();
+                                        if live.contains_thumb_y(py) {
+                                            drag_state.set(Some(py - live.thumb_top));
+                                        } else {
+                                            let grab = live.thumb_h * 0.5;
+                                            drag_state.set(Some(grab));
+                                            let ratio = live.ratio_for_pointer_y(py, grab);
+                                            let cur_x = handle.offset().x;
+                                            handle.set_offset(point(cur_x, px(-(ratio * max_off))));
+                                        }
+                                        cx.notify(current_view);
+                                    }
+                                    cx.stop_propagation();
+                                }
+                            });
+                        }
+
+                        // Active drag: runs during Capture phase across the entire window so dragging
+                        // continues smoothly even if the cursor leaves the 76px minimap horizontally.
+                        {
+                            let handle = handle_for_paint.clone();
+                            let drag_state = Rc::clone(&drag_state);
+                            window.on_mouse_event(
+                                move |ev: &MouseMoveEvent, phase, _window, cx| {
+                                    if phase == DispatchPhase::Capture
+                                        && let Some(grab) = drag_state.get()
+                                    {
+                                        if ev.pressed_button == Some(MouseButton::Left) {
+                                            let vp_h: f32 = handle.bounds().size.height.into();
+                                            let max_off: f32 = handle.max_offset().y.into();
+                                            let cur_off: f32 = (-handle.offset().y).into();
+                                            let live = MinimapGeometry::compute(
+                                                rail_top, rail_h, row_count, vp_h, max_off, cur_off,
+                                            );
+                                            if live.scrollable && live.travel > 0.5 {
+                                                let ratio = live.ratio_for_pointer_y(
+                                                    ev.position.y.into(),
+                                                    grab,
+                                                );
+                                                let cur_x = handle.offset().x;
+                                                handle.set_offset(point(
+                                                    cur_x,
+                                                    px(-(ratio * max_off)),
+                                                ));
+                                                cx.notify(current_view);
+                                            }
+                                            cx.stop_propagation();
+                                        } else {
+                                            drag_state.set(None);
+                                            cx.notify(current_view);
+                                        }
+                                    }
+                                },
+                            );
+                        }
+
+                        // Mouse up anywhere in the window releases minimap drag cleanly.
+                        {
+                            let drag_state = Rc::clone(&drag_state);
+                            window.on_mouse_event(move |ev: &MouseUpEvent, phase, _window, cx| {
+                                if phase == DispatchPhase::Capture
+                                    && ev.button == MouseButton::Left
+                                    && drag_state.take().is_some()
+                                {
+                                    cx.notify(current_view);
+                                    cx.stop_propagation();
+                                }
+                            });
+                        }
+
+                        // Wheel scrolling directly over the minimap scrolls the code viewport naturally.
+                        {
+                            let hitbox = hitbox.clone();
+                            let handle = handle_for_paint.clone();
+                            window.on_mouse_event(move |ev: &ScrollEvent, phase, window, cx| {
+                                if phase == DispatchPhase::Bubble && hitbox.is_hovered(window) {
+                                    let max_y: f32 = handle.max_offset().y.into();
+                                    if max_y > 0.5 {
+                                        let delta_y: f32 =
+                                            ev.delta.pixel_delta(line_height).y.into();
+                                        let cur_offset = handle.offset();
+                                        let cur_y: f32 = cur_offset.y.into();
+                                        let next_y = (cur_y + delta_y).clamp(-max_y, 0.0);
+                                        if (next_y - cur_y).abs() > 0.01 {
+                                            handle.set_offset(point(cur_offset.x, px(next_y)));
+                                            cx.notify(current_view);
+                                        }
+                                        cx.stop_propagation();
+                                    }
+                                }
+                            });
+                        }
+                    })
+                {
+                    let view_id = window.current_view();
+                    crate::crash_guard::report_paint_error(*err);
+                    cx.notify(view_id);
                 }
             },
         )
@@ -745,7 +793,64 @@ pub fn render_text_view(props: TextViewProps<'_>, cx: &App) -> AnyElement {
 
 #[cfg(test)]
 mod tests {
-    use super::{MINIMAP_PAD_Y, MinimapGeometry};
+    use super::{MINIMAP_MIN_SEG_W, MINIMAP_PAD_Y, MinimapGeometry, compute_minimap_segment_spans};
+
+    #[test]
+    fn minimap_segment_spans_never_panic_on_publish_baseline_dead_zone_lines() {
+        // Verbatim crash vectors reproduced from `publish-baseline.json`:
+        // - L244 (`d6d403b`): indent=4.2, max_bar_w=58.0 -> remaining=2.1000023 in [2.0, 3.0)
+        // - L350 (`19a70e2`): indent=2.8, max_bar_w=64.0 -> remaining=2.2000046 in [2.0, 2.5)
+        let line_244_segs = [
+            (6u16, 0x183691),
+            (1, 0x323232),
+            (62, 0x183691),
+            (1, 0x323232),
+        ];
+        let line_350_segs = [
+            (24u16, 0x183691),
+            (1, 0x323232),
+            (56, 0x183691),
+            (4, 0x0086B3),
+        ];
+
+        for &(indent, max_bar_w, segs) in &[
+            (4.2_f32, 58.0_f32, &line_244_segs[..]),
+            (2.8_f32, 64.0_f32, &line_350_segs[..]),
+        ] {
+            let spans = compute_minimap_segment_spans(indent, max_bar_w, segs);
+            assert!(!spans.is_empty());
+            for (offset_x, width, _) in spans {
+                assert!(offset_x >= indent - 1e-4);
+                assert!(width >= MINIMAP_MIN_SEG_W - 1e-4);
+                assert!(offset_x + width <= max_bar_w + 1e-4);
+            }
+        }
+    }
+
+    #[test]
+    fn minimap_segment_spans_sweep_remaining_dead_zone_and_non_finite_inputs() {
+        let segs = [
+            (1u16, 0x111111),
+            (5, 0x222222),
+            (17, 0x333333),
+            (80, 0x444444),
+        ];
+        // Sweep every 0.05px across [0.0, 120.0], guaranteeing coverage of remaining in [2.0, 2.5)
+        for step in 0..=2400 {
+            let max_bar_w = step as f32 * 0.05;
+            for &indent in &[0.0_f32, 2.1, 8.4, 22.0] {
+                let spans = compute_minimap_segment_spans(indent, max_bar_w, &segs);
+                for (offset_x, width, _) in spans {
+                    assert!(offset_x >= indent - 1e-4);
+                    assert!(width >= MINIMAP_MIN_SEG_W - 1e-4);
+                    assert!(offset_x + width <= max_bar_w + 1e-4);
+                }
+            }
+        }
+        assert!(compute_minimap_segment_spans(f32::NAN, 64.0, &segs).is_empty());
+        assert!(compute_minimap_segment_spans(0.0, f32::NAN, &segs).is_empty());
+        assert!(compute_minimap_segment_spans(0.0, -5.0, &segs).is_empty());
+    }
 
     #[test]
     fn minimap_geometry_aligns_thumb_with_top_middle_and_bottom_for_long_file() {

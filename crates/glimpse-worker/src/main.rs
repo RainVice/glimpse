@@ -1,19 +1,74 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
 use std::{
-    io::{BufReader, BufWriter},
-    sync::mpsc::{self, RecvTimeoutError},
+    backtrace::Backtrace,
+    io::{BufReader, BufWriter, Write as _},
+    path::Path,
+    sync::{
+        Arc, Mutex,
+        mpsc::{self, RecvTimeoutError},
+    },
     time::Duration,
 };
 
-use glimpse_core::{CancelToken, FileProbe};
+use glimpse_core::{CancelToken, ErrorSource, FileProbe, PreviewErrorInfo};
 use glimpse_decoders::core_registry;
 use glimpse_highlight::enrich_document_highlights;
-use glimpse_ipc::{WorkerRequest, WorkerResponse, read_worker_request, write_worker_response};
-use glimpse_plugin::{PluginHost, PluginRegistry};
+use glimpse_ipc::{
+    WORKER_PLUGIN_ENTER_MARKER, WORKER_PLUGIN_EXIT_MARKER, WorkerRequest, WorkerResponse,
+    read_worker_request, write_worker_response,
+};
+use glimpse_plugin::{PluginHost, PluginRegistry, extract_plugin_error};
 use tracing::info;
 
 const DEFAULT_IDLE_SECS: u64 = 15;
+
+static ACTIVE_PLUGIN: Mutex<Option<ErrorSource>> = Mutex::new(None);
+
+fn install_worker_panic_hook() {
+    std::panic::set_hook(Box::new(|panic_info| {
+        let payload = if let Some(s) = panic_info.payload().downcast_ref::<&str>() {
+            (*s).to_string()
+        } else if let Some(s) = panic_info.payload().downcast_ref::<String>() {
+            s.clone()
+        } else {
+            "unknown panic payload".to_string()
+        };
+        let location = panic_info
+            .location()
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+            .unwrap_or_else(|| "unknown location".to_string());
+        let active = ACTIVE_PLUGIN.lock().ok().and_then(|g| g.clone());
+        let bt = Backtrace::force_capture();
+
+        let mut stderr = std::io::stderr().lock();
+        let _ = writeln!(stderr, "glimpse-worker panic at {location}: {payload}");
+        if let Some(ErrorSource::Plugin {
+            id, name, version, ..
+        }) = active
+        {
+            let _ = writeln!(stderr, "active plugin: {name} ({id} v{version})");
+        }
+        let _ = writeln!(stderr, "backtrace:\n{bt}");
+        let _ = stderr.flush();
+    }));
+}
+
+fn error_response_from_anyhow(err: anyhow::Error, path: &Path) -> WorkerResponse {
+    if let Some(plugin_info) = extract_plugin_error(&err) {
+        return WorkerResponse::Error {
+            message: plugin_info.summary.clone(),
+            detail: Some(Box::new(plugin_info.clone())),
+        };
+    }
+    let summary = err.to_string();
+    let info = PreviewErrorInfo::core("glimpse-worker", summary.clone(), format!("{err:#}"))
+        .with_path(path);
+    WorkerResponse::Error {
+        message: summary,
+        detail: Some(Box::new(info)),
+    }
+}
 
 fn parse_idle_secs() -> u64 {
     let mut args = std::env::args().skip(1);
@@ -29,6 +84,8 @@ fn parse_idle_secs() -> u64 {
 }
 
 fn main() {
+    install_worker_panic_hook();
+
     // Always write logs to stderr; stdout carries binary-framed WorkerResponse packets exclusively.
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
@@ -43,7 +100,26 @@ fn main() {
 
     let registry = core_registry();
     let mut plugins = PluginRegistry::load_default();
-    let host = PluginHost::new();
+    let host = PluginHost::new().with_lifecycle_hook(Arc::new(|manifest, entering| {
+        if entering {
+            let source = ErrorSource::from_manifest(manifest);
+            if let Ok(mut guard) = ACTIVE_PLUGIN.lock() {
+                *guard = Some(source.clone());
+            }
+            if let Ok(json) = serde_json::to_string(&source) {
+                let mut stderr = std::io::stderr().lock();
+                let _ = writeln!(stderr, "{WORKER_PLUGIN_ENTER_MARKER}{json}");
+                let _ = stderr.flush();
+            }
+        } else {
+            if let Ok(mut guard) = ACTIVE_PLUGIN.lock() {
+                *guard = None;
+            }
+            let mut stderr = std::io::stderr().lock();
+            let _ = writeln!(stderr, "{WORKER_PLUGIN_EXIT_MARKER}");
+            let _ = stderr.flush();
+        }
+    }));
 
     let (tx, rx) = mpsc::channel::<WorkerRequest>();
     let _ = std::thread::Builder::new()
@@ -80,9 +156,7 @@ fn main() {
                     Ok((_, doc)) => WorkerResponse::Document {
                         document: Box::new(doc),
                     },
-                    Err(err) => WorkerResponse::Error {
-                        message: err.to_string(),
-                    },
+                    Err(err) => error_response_from_anyhow(err, &path),
                 };
                 if write_worker_response(&mut writer, resp).is_err() {
                     break;
@@ -93,20 +167,29 @@ fn main() {
                     Ok(probe) => {
                         let cancel = CancelToken::new();
                         match plugins.try_run_format_action(&host, &probe, &action_id, &cancel) {
-                            Some(mut doc) => {
+                            Ok(Some(mut doc)) => {
                                 enrich_document_highlights(&mut doc, &probe, &cancel);
                                 WorkerResponse::Document {
                                     document: Box::new(doc),
                                 }
                             }
-                            None => WorkerResponse::Error {
-                                message: format!("no plugin handled action '{action_id}'"),
-                            },
+                            Ok(None) => {
+                                let msg = format!("no plugin handled action '{action_id}'");
+                                let info = PreviewErrorInfo::core(
+                                    "glimpse-worker",
+                                    msg.clone(),
+                                    msg.clone(),
+                                )
+                                .with_probe(&probe);
+                                WorkerResponse::Error {
+                                    message: msg,
+                                    detail: Some(Box::new(info)),
+                                }
+                            }
+                            Err(err) => error_response_from_anyhow(err, &path),
                         }
                     }
-                    Err(err) => WorkerResponse::Error {
-                        message: err.to_string(),
-                    },
+                    Err(err) => error_response_from_anyhow(err.into(), &path),
                 };
                 if write_worker_response(&mut writer, resp).is_err() {
                     break;
@@ -124,9 +207,7 @@ fn main() {
                     &cancel,
                 ) {
                     Ok(temp_path) => WorkerResponse::ExtractedFile { temp_path },
-                    Err(err) => WorkerResponse::Error {
-                        message: err.to_string(),
-                    },
+                    Err(err) => error_response_from_anyhow(err, &archive_path),
                 };
                 if write_worker_response(&mut writer, resp).is_err() {
                     break;

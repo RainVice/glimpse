@@ -3,7 +3,7 @@ use std::{
     path::PathBuf,
 };
 
-use glimpse_core::PreviewDocument;
+use glimpse_core::{PreviewDocument, PreviewErrorInfo};
 use serde::{Deserialize, Serialize};
 
 use crate::{IpcError, read_frame, write_frame};
@@ -12,6 +12,12 @@ const WORKER_FRAME_MAGIC: [u8; 4] = *b"GW01";
 const MAX_WORKER_JSON_BYTES: usize = 32 * 1024 * 1024;
 const MAX_WORKER_TOTAL_BLOB_BYTES: usize = 256 * 1024 * 1024;
 const MAX_WORKER_BLOB_COUNT: usize = 1024;
+
+/// Stderr marker emitted by `glimpse-worker` right before invoking a plugin so `glimpse-viewer`
+/// can accurately attribute even native DLL segfaults/aborts to the offending plugin.
+pub const WORKER_PLUGIN_ENTER_MARKER: &str = "[glimpse-plugin:enter] ";
+/// Stderr marker emitted by `glimpse-worker` upon clean return from a plugin invocation.
+pub const WORKER_PLUGIN_EXIT_MARKER: &str = "[glimpse-plugin:exit]";
 
 /// Requests sent from `glimpse-viewer` to its disposable `glimpse-worker` subprocess.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -42,10 +48,18 @@ const fn default_max_redirects() -> u8 {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum WorkerResponse {
-    Document { document: Box<PreviewDocument> },
-    ExtractedFile { temp_path: PathBuf },
+    Document {
+        document: Box<PreviewDocument>,
+    },
+    ExtractedFile {
+        temp_path: PathBuf,
+    },
     Ok,
-    Error { message: String },
+    Error {
+        message: String,
+        #[serde(default)]
+        detail: Option<Box<PreviewErrorInfo>>,
+    },
 }
 
 pub fn write_worker_request<W: Write>(writer: &mut W, req: &WorkerRequest) -> Result<(), IpcError> {
@@ -256,6 +270,31 @@ mod tests {
                 other => panic!("expected image body, got {other:?}"),
             },
             other => panic!("expected document response, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn round_trips_structured_worker_error_detail() {
+        let info = PreviewErrorInfo::core("glimpse-worker", "decode failed", "stack trace");
+        let mut wire = Vec::new();
+        write_worker_response(
+            &mut wire,
+            WorkerResponse::Error {
+                message: info.summary.clone(),
+                detail: Some(Box::new(info.clone())),
+            },
+        )
+        .unwrap();
+
+        let decoded = read_worker_response(&mut Cursor::new(wire)).unwrap();
+        match decoded {
+            WorkerResponse::Error { message, detail } => {
+                assert_eq!(message, "decode failed");
+                let detail = detail.expect("structured detail must survive IPC");
+                assert_eq!(detail.summary, info.summary);
+                assert_eq!(detail.source, info.source);
+            }
+            other => panic!("expected error response, got {other:?}"),
         }
     }
 }

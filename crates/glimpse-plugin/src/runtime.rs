@@ -10,7 +10,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
-use glimpse_core::{CancelToken, PluginRuntime, configure_no_window};
+use glimpse_core::{CancelToken, PluginManifest, PluginRuntime, configure_no_window};
 use glimpse_plugin_sdk::{
     GLIMPSE_NATIVE_ABI_VERSION, PluginRequest, PluginResponse, decode_native_response,
 };
@@ -18,6 +18,11 @@ use libloading::{Library, Symbol};
 use wasmi::{Config, Engine, Linker, Module, Store};
 
 use crate::InstalledPlugin;
+
+/// Callback invoked right before entering (`true`) and upon cleanly leaving (`false`)
+/// a plugin runtime invocation. When a thread panics inside a plugin, the exit notification
+/// is intentionally skipped so crash diagnostics retain exact plugin attribution.
+pub type PluginLifecycleHook = Arc<dyn Fn(&PluginManifest, bool) + Send + Sync>;
 
 /// Maximum wall-clock runtime allowed for a single subprocess plugin invocation.
 const DEFAULT_PLUGIN_TIMEOUT: Duration = Duration::from_secs(5);
@@ -62,6 +67,31 @@ impl Drop for NativeBufferGuard {
     }
 }
 
+/// RAII guard bracketing a single plugin invocation for active-plugin crash attribution.
+struct PluginInvocationGuard<'a> {
+    hook: Option<&'a PluginLifecycleHook>,
+    manifest: &'a PluginManifest,
+}
+
+impl<'a> PluginInvocationGuard<'a> {
+    fn enter(hook: Option<&'a PluginLifecycleHook>, manifest: &'a PluginManifest) -> Self {
+        if let Some(cb) = hook {
+            cb(manifest, true);
+        }
+        Self { hook, manifest }
+    }
+}
+
+impl Drop for PluginInvocationGuard<'_> {
+    fn drop(&mut self) {
+        if !std::thread::panicking()
+            && let Some(cb) = self.hook
+        {
+            cb(self.manifest, false);
+        }
+    }
+}
+
 /// Cached compiled WASM module + engine so repeated invocations skip disk read and bytecode parsing.
 struct LoadedWasmModule {
     engine: Engine,
@@ -78,12 +108,22 @@ impl std::fmt::Debug for LoadedWasmModule {
 /// - Native dynamic libraries (`.dll` / `.dylib`, C-ABI v1, lazy-loaded & cached)
 /// - Sandboxed WebAssembly (`wasmi`, compiled module cached)
 /// - Out-of-process JSON-RPC subprocesses
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct PluginHost {
     timeout: Duration,
     wasm_fuel: u64,
     native_cache: Arc<Mutex<HashMap<PathBuf, Arc<LoadedNativeLibrary>>>>,
     wasm_cache: Arc<Mutex<HashMap<PathBuf, Arc<LoadedWasmModule>>>>,
+    lifecycle_hook: Option<PluginLifecycleHook>,
+}
+
+impl std::fmt::Debug for PluginHost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PluginHost")
+            .field("timeout", &self.timeout)
+            .field("wasm_fuel", &self.wasm_fuel)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for PluginHost {
@@ -93,6 +133,7 @@ impl Default for PluginHost {
             wasm_fuel: DEFAULT_WASM_FUEL,
             native_cache: Arc::new(Mutex::new(HashMap::new())),
             wasm_cache: Arc::new(Mutex::new(HashMap::new())),
+            lifecycle_hook: None,
         }
     }
 }
@@ -100,6 +141,11 @@ impl Default for PluginHost {
 impl PluginHost {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn with_lifecycle_hook(mut self, hook: PluginLifecycleHook) -> Self {
+        self.lifecycle_hook = Some(hook);
+        self
     }
 
     pub fn invoke(
@@ -111,6 +157,8 @@ impl PluginHost {
         if cancel.is_cancelled() {
             bail!("plugin invocation cancelled");
         }
+        let _active_guard =
+            PluginInvocationGuard::enter(self.lifecycle_hook.as_ref(), &plugin.manifest);
         match plugin.manifest.runtime {
             PluginRuntime::Native => self.run_native(plugin, request, cancel),
             PluginRuntime::Subprocess => self.run_subprocess(plugin, request, cancel),
