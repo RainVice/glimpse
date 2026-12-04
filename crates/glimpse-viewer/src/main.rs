@@ -218,6 +218,15 @@ fn main() {
 
     application().with_assets(GlimpseAssets).run(move |cx| {
         init(cx);
+        let startup_cfg = glimpse_core::AppConfig::load();
+        let initial_mode = match startup_cfg.theme {
+            glimpse_core::ThemePreference::System => {
+                gpui_kit::component::theme::ThemeMode::from(cx.window_appearance())
+            }
+            glimpse_core::ThemePreference::Light => gpui_kit::component::theme::ThemeMode::Light,
+            glimpse_core::ThemePreference::Dark => gpui_kit::component::theme::ThemeMode::Dark,
+        };
+        Theme::change(initial_mode, None, cx);
         Theme::set_scrollbar_mode(ScrollbarMode::Always, cx);
         bind_shortcuts(cx);
 

@@ -665,6 +665,7 @@ mod tests {
         let req = PluginRequest::InvokeCapability {
             capability: "demo.cap".into(),
             payload: serde_json::json!({}),
+            context: glimpse_core::RenderContext::default(),
         };
         let resp = host
             .execute_wasm_bytes(&wasm, &req, &CancelToken::new())
@@ -733,6 +734,7 @@ name = "inspector.extract"
         let req = PluginRequest::InvokeCapability {
             capability: "inspector.extract".into(),
             payload: serde_json::json!({}),
+            context: glimpse_core::RenderContext::default(),
         };
 
         let cancelled = CancelToken::new();

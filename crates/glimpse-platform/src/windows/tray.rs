@@ -36,6 +36,9 @@ const MENU_LANG_ZH_CN: usize = 1011;
 const MENU_LANG_ZH_TW: usize = 1012;
 const MENU_LANG_JA: usize = 1013;
 const MENU_LANG_EN: usize = 1014;
+const MENU_THEME_SYSTEM: usize = 1020;
+const MENU_THEME_LIGHT: usize = 1021;
+const MENU_THEME_DARK: usize = 1022;
 
 type TrayCallback = Box<dyn Fn(TrayCommand) + Send + 'static>;
 static TRAY_HANDLER: OnceLock<Mutex<TrayCallback>> = OnceLock::new();
@@ -147,6 +150,13 @@ unsafe extern "system" fn tray_wnd_proc(
             let cmd = match id {
                 MENU_AUTOSTART => Some(TrayCommand::ToggleAutoStart),
                 MENU_OPEN_PLUGINS => Some(TrayCommand::OpenPluginsFolder),
+                MENU_THEME_SYSTEM => {
+                    Some(TrayCommand::SetTheme(glimpse_core::ThemePreference::System))
+                }
+                MENU_THEME_LIGHT => {
+                    Some(TrayCommand::SetTheme(glimpse_core::ThemePreference::Light))
+                }
+                MENU_THEME_DARK => Some(TrayCommand::SetTheme(glimpse_core::ThemePreference::Dark)),
                 MENU_LANG_SYSTEM => Some(TrayCommand::SetLanguage(None)),
                 MENU_LANG_ZH_CN => Some(TrayCommand::SetLanguage(Some("zh-CN"))),
                 MENU_LANG_ZH_TW => Some(TrayCommand::SetLanguage(Some("zh-TW"))),
@@ -192,6 +202,10 @@ unsafe fn show_tray_menu(hwnd: HWND) {
     let w_header = to_wide(s.tray_header);
     let w_autostart = to_wide(s.tray_autostart);
     let w_plugins = to_wide(s.tray_plugins);
+    let w_theme = to_wide(s.tray_theme);
+    let w_theme_sys = to_wide(s.tray_theme_system);
+    let w_theme_light = to_wide(s.tray_theme_light);
+    let w_theme_dark = to_wide(s.tray_theme_dark);
     let w_language = to_wide(s.tray_language);
     let w_lang_sys = to_wide(s.tray_lang_system);
     let w_lang_zh_cn = to_wide("简体中文");
@@ -199,6 +213,15 @@ unsafe fn show_tray_menu(hwnd: HWND) {
     let w_lang_ja = to_wide("日本語");
     let w_lang_en = to_wide("English");
     let w_quit = to_wide(s.tray_quit);
+
+    let active_theme = cfg.theme;
+    let check_theme = |target: glimpse_core::ThemePreference| {
+        if active_theme == target {
+            MF_CHECKED
+        } else {
+            MF_UNCHECKED
+        }
+    };
 
     let active_tag = cfg.language.as_deref();
     let check_for = |target: Option<&str>| {
@@ -229,6 +252,34 @@ unsafe fn show_tray_menu(hwnd: HWND) {
             MENU_OPEN_PLUGINS,
             PCWSTR(w_plugins.as_ptr()),
         );
+
+        if let Ok(theme_menu) = CreatePopupMenu() {
+            let _ = AppendMenuW(
+                theme_menu,
+                MF_STRING | check_theme(glimpse_core::ThemePreference::System),
+                MENU_THEME_SYSTEM,
+                PCWSTR(w_theme_sys.as_ptr()),
+            );
+            let _ = AppendMenuW(theme_menu, MF_SEPARATOR, 0, PCWSTR::null());
+            let _ = AppendMenuW(
+                theme_menu,
+                MF_STRING | check_theme(glimpse_core::ThemePreference::Light),
+                MENU_THEME_LIGHT,
+                PCWSTR(w_theme_light.as_ptr()),
+            );
+            let _ = AppendMenuW(
+                theme_menu,
+                MF_STRING | check_theme(glimpse_core::ThemePreference::Dark),
+                MENU_THEME_DARK,
+                PCWSTR(w_theme_dark.as_ptr()),
+            );
+            let _ = AppendMenuW(
+                menu,
+                MF_POPUP,
+                theme_menu.0 as usize,
+                PCWSTR(w_theme.as_ptr()),
+            );
+        }
 
         if let Ok(lang_menu) = CreatePopupMenu() {
             let _ = AppendMenuW(

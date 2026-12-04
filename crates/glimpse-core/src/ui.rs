@@ -94,6 +94,7 @@ pub enum SurfaceStyle {
     None,
     Secondary,
     Card,
+    Code,
     AccentSoft,
     WarningSoft,
     DangerSoft,
@@ -674,6 +675,8 @@ pub enum UiNode {
     },
     Scroll {
         id: String,
+        #[serde(default)]
+        horizontal: bool,
         child: Box<UiNode>,
     },
     Split {
@@ -706,6 +709,21 @@ pub enum UiNode {
         indent_level: u8,
         prefix: Option<String>,
         checked: Option<bool>,
+        /// Render spans in the host's monospace code font family (for syntax-highlighted code blocks).
+        #[serde(default)]
+        monospace: bool,
+        /// Optional vertical spacing above this block in logical pixels.
+        #[serde(default)]
+        margin_top: f32,
+        /// Optional vertical spacing below this block in logical pixels.
+        #[serde(default)]
+        margin_bottom: f32,
+        /// Optional relative line-height multiplier (e.g. `1.68` for prose, `1.55` for code).
+        #[serde(default)]
+        line_height: Option<f32>,
+        /// Draw a subtle hairline bottom divider beneath section headings.
+        #[serde(default)]
+        bottom_divider: bool,
     },
     VirtualText {
         id: String,
@@ -724,6 +742,18 @@ pub enum UiNode {
         items: Vec<ListItem>,
         fixed_item_height: Option<f32>,
         empty_message: Option<String>,
+        /// Optional max width (logical px) for centered editorial reading columns (e.g. `Some(780.0)`).
+        #[serde(default)]
+        max_content_width: Option<f32>,
+        /// Optional horizontal page padding inside the scrollable viewport.
+        #[serde(default)]
+        padding_x: Option<f32>,
+        /// Optional vertical page padding inside the scrollable viewport.
+        #[serde(default)]
+        padding_y: Option<f32>,
+        /// Optional vertical gap between consecutive items.
+        #[serde(default)]
+        item_gap: Option<f32>,
     },
     DataGrid {
         id: String,

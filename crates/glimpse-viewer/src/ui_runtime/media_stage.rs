@@ -269,9 +269,9 @@ pub enum PreparedMediaSurface<'a> {
 }
 
 /// GPU checkerboard canvas painted behind transparent images/SVGs.
-pub fn checkerboard_canvas() -> AnyElement {
-    let light = Hsla::from(rgb(0xF5F6F8));
-    let dark = Hsla::from(rgb(0xD4D8DF));
+pub fn checkerboard_canvas(is_dark: bool) -> AnyElement {
+    let light = Hsla::from(rgb(if is_dark { 0x1E2025 } else { 0xF5F6F8 }));
+    let dark = Hsla::from(rgb(if is_dark { 0x282B32 } else { 0xD4D8DF }));
     canvas(
         |_, _, _| {},
         move |bounds, _, window, _| {
@@ -419,7 +419,13 @@ pub fn render_interactive_media_stage(
         });
 
     if checkerboard {
-        root = root.child(div().absolute().inset_0().child(checkerboard_canvas()));
+        let is_dark = cx.theme().background.l < 0.5;
+        root = root.child(
+            div()
+                .absolute()
+                .inset_0()
+                .child(checkerboard_canvas(is_dark)),
+        );
     }
 
     root = root

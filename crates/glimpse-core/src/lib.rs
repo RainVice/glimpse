@@ -15,10 +15,10 @@ pub use cancel::{CancelToken, RequestId, RequestIdGenerator};
 pub use capabilities::{
     ChromeContributeRequest, ChromeContributeResponse, ContributorActionRequest,
     ContributorActionResponse, DetectLanguageRequest, DetectLanguageResponse, HighlightRequest,
-    HighlightResponse, InspectorExtractRequest, InspectorExtractResponse, VirtualTextContext,
-    VirtualTextSnapshot, cap,
+    HighlightResponse, InspectorExtractRequest, InspectorExtractResponse, RenderContext,
+    VirtualTextContext, VirtualTextSnapshot, cap,
 };
-pub use config::AppConfig;
+pub use config::{AppConfig, ThemePreference};
 pub use decoder::{Decoder, DecoderRegistry, priority};
 pub use error_report::{
     CORE_REPO_URL, ErrorSource, IssueTarget, PreviewErrorInfo, normalize_http_url, percent_encode,

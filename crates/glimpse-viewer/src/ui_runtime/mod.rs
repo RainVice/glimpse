@@ -33,8 +33,10 @@ use crate::{
             MediaStageCallbacks, PreparedMediaSurface, render_inline_media,
             render_interactive_media_stage,
         },
-        rich_text::{OpenUrlFn, apply_text_size, render_rich_text, render_vector_canvas},
-        virtual_list::render_virtual_list,
+        rich_text::{
+            OpenUrlFn, RichTextStyleOpts, apply_text_size, render_rich_text, render_vector_canvas,
+        },
+        virtual_list::{VirtualListLayoutOpts, render_virtual_list},
         virtual_text::{ViewportSliceKey, VirtualTextProps, render_virtual_text},
     },
 };
@@ -80,12 +82,13 @@ pub const fn map_icon(token: IconToken) -> LucideIcon {
 
 /// Maps a semantic [`UiTone`] to an adaptive Light/Dark GPUI color.
 pub fn map_tone(tone: UiTone, cx: &App) -> Hsla {
+    let is_dark = cx.theme().background.l < 0.5;
     match tone {
         UiTone::Default => cx.theme().foreground,
         UiTone::Muted => cx.theme().muted_foreground,
         UiTone::Accent => active_accent_colors(cx).1,
-        UiTone::Warning => Hsla::from(rgb(0xD97706)),
-        UiTone::Danger => Hsla::from(rgb(0xDC2626)),
+        UiTone::Warning => Hsla::from(rgb(if is_dark { 0xFBBF24 } else { 0xD97706 })),
+        UiTone::Danger => Hsla::from(rgb(if is_dark { 0xF87171 } else { 0xDC2626 })),
     }
 }
 
@@ -248,7 +251,7 @@ pub type MediaMouseDownFn =
     Rc<dyn Fn(String, Point<Pixels>, usize, &mut Window, &mut App) + 'static>;
 pub type MediaMouseMoveFn = Rc<dyn Fn(String, Point<Pixels>, &mut Window, &mut App) + 'static>;
 pub type MediaMouseUpFn = Rc<dyn Fn(String, &mut Window, &mut App) + 'static>;
-pub type RenderEmbeddedFn = Rc<dyn Fn(&str, &EmbeddedTarget, Option<&str>, &App) -> AnyElement>;
+pub type RenderEmbeddedFn<'a> = &'a dyn Fn(&str, &EmbeddedTarget, Option<&str>, &App) -> AnyElement;
 
 pub struct UiRenderCallbacks {
     pub on_dispatch: DispatchFn,
@@ -259,7 +262,6 @@ pub struct UiRenderCallbacks {
     pub on_media_down: MediaMouseDownFn,
     pub on_media_move: MediaMouseMoveFn,
     pub on_media_up: MediaMouseUpFn,
-    pub render_embedded: RenderEmbeddedFn,
 }
 
 pub struct UiRenderEnv<'a> {
@@ -276,6 +278,8 @@ pub struct UiRenderEnv<'a> {
     pub webview_error: Option<&'a str>,
     pub webview_visible: bool,
     pub callbacks: &'a UiRenderCallbacks,
+    /// Borrow-safe embedded slot renderer (`None` inside an already embedded slot).
+    pub render_embedded: Option<RenderEmbeddedFn<'a>>,
     /// Collects unhighlighted visible `VirtualText` slices (`(node_id, capability, slice_key)`)
     /// during render so `GlimpseViewer` can dispatch one batched async capability call.
     pub pending_hl_slices: std::cell::RefCell<Vec<(String, String, ViewportSliceKey)>>,
@@ -303,6 +307,7 @@ impl<'a> UiRenderEnv<'a> {
 
 /// Recursively renders ANY format-blind declarative [`UiNode`] directly into native GPUI elements.
 pub fn render_ui_node(node: &UiNode, env: &UiRenderEnv<'_>, cx: &App) -> AnyElement {
+    let is_dark = cx.theme().background.l < 0.5;
     let fg = cx.theme().foreground;
     let muted = cx.theme().muted_foreground;
     let border = cx.theme().border.opacity(0.55);
@@ -348,9 +353,16 @@ pub fn render_ui_node(node: &UiNode, env: &UiRenderEnv<'_>, cx: &App) -> AnyElem
                 SurfaceStyle::None => el,
                 SurfaceStyle::Secondary => el.bg(cx.theme().secondary.opacity(0.45)),
                 SurfaceStyle::Card => el.bg(cx.theme().secondary.opacity(0.32)),
+                SurfaceStyle::Code => {
+                    el.bg(Hsla::from(rgb(if is_dark { 0x16181D } else { 0xF6F8FA })))
+                }
                 SurfaceStyle::AccentSoft => el.bg(active_accent_colors(cx).2),
-                SurfaceStyle::WarningSoft => el.bg(Hsla::from(rgb(0xD97706)).opacity(0.14)),
-                SurfaceStyle::DangerSoft => el.bg(Hsla::from(rgb(0xDC2626)).opacity(0.14)),
+                SurfaceStyle::WarningSoft => {
+                    el.bg(Hsla::from(rgb(if is_dark { 0xFBBF24 } else { 0xD97706 })).opacity(0.14))
+                }
+                SurfaceStyle::DangerSoft => {
+                    el.bg(Hsla::from(rgb(if is_dark { 0xF87171 } else { 0xDC2626 })).opacity(0.14))
+                }
             };
             if *has_border {
                 el = el.border_1().border_color(border);
@@ -370,36 +382,58 @@ pub fn render_ui_node(node: &UiNode, env: &UiRenderEnv<'_>, cx: &App) -> AnyElem
             el.into_any_element()
         }
 
-        UiNode::Scroll { id, child } => {
+        UiNode::Scroll {
+            id,
+            horizontal,
+            child,
+        } => {
             let handle = env
                 .surface
                 .scroll_handles
                 .get(id)
                 .cloned()
                 .unwrap_or_else(ScrollHandle::new);
-            let viewport = div()
-                .id(ElementId::Name(format!("scroll-{id}").into()))
-                .flex()
-                .flex_col()
-                .flex_1()
-                .size_full()
-                .min_w(px(0.0))
-                .min_h(px(0.0))
-                .overflow_y_scroll()
-                .track_scroll(&handle)
-                .child(render_ui_node(child, env, cx));
+            if *horizontal {
+                let viewport = div()
+                    .id(ElementId::Name(format!("hscroll-{id}").into()))
+                    .w_full()
+                    .min_w(px(0.0))
+                    .overflow_x_scroll()
+                    .track_scroll(&handle)
+                    .child(render_ui_node(child, env, cx));
+                div()
+                    .relative()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .overflow_hidden()
+                    .child(viewport)
+                    .child(Scrollbar::horizontal(&handle))
+                    .into_any_element()
+            } else {
+                let viewport = div()
+                    .id(ElementId::Name(format!("scroll-{id}").into()))
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .size_full()
+                    .min_w(px(0.0))
+                    .min_h(px(0.0))
+                    .overflow_y_scroll()
+                    .track_scroll(&handle)
+                    .child(render_ui_node(child, env, cx));
 
-            div()
-                .relative()
-                .flex()
-                .flex_1()
-                .size_full()
-                .min_w(px(0.0))
-                .min_h(px(0.0))
-                .overflow_hidden()
-                .child(viewport)
-                .child(Scrollbar::vertical(&handle))
-                .into_any_element()
+                div()
+                    .relative()
+                    .flex()
+                    .flex_1()
+                    .size_full()
+                    .min_w(px(0.0))
+                    .min_h(px(0.0))
+                    .overflow_hidden()
+                    .child(viewport)
+                    .child(Scrollbar::vertical(&handle))
+                    .into_any_element()
+            }
         }
 
         UiNode::Split {
@@ -559,16 +593,28 @@ pub fn render_ui_node(node: &UiNode, env: &UiRenderEnv<'_>, cx: &App) -> AnyElem
             indent_level,
             prefix,
             checked,
+            monospace,
+            margin_top,
+            margin_bottom,
+            line_height,
+            bottom_divider,
         } => {
             let order = env.next_doc_order();
             let handle = env.next_selection_handle();
             render_rich_text(
                 spans,
                 *size,
-                *quote_bar,
-                *indent_level,
+                RichTextStyleOpts {
+                    quote_bar: *quote_bar,
+                    indent_level: *indent_level,
+                    checked: *checked,
+                    monospace: *monospace,
+                    margin_top: (*margin_top > 0.0).then_some(*margin_top),
+                    margin_bottom: (*margin_bottom > 0.0).then_some(*margin_bottom),
+                    line_height: *line_height,
+                    bottom_divider: *bottom_divider,
+                },
                 prefix.as_deref(),
-                *checked,
                 env.search,
                 false,
                 handle,
@@ -649,6 +695,10 @@ pub fn render_ui_node(node: &UiNode, env: &UiRenderEnv<'_>, cx: &App) -> AnyElem
             items,
             fixed_item_height,
             empty_message,
+            max_content_width,
+            padding_x,
+            padding_y,
+            item_gap,
         } => {
             let handle = env
                 .surface
@@ -661,6 +711,12 @@ pub fn render_ui_node(node: &UiNode, env: &UiRenderEnv<'_>, cx: &App) -> AnyElem
                 id,
                 items,
                 *fixed_item_height,
+                VirtualListLayoutOpts {
+                    max_content_width: *max_content_width,
+                    padding_x: *padding_x,
+                    padding_y: *padding_y,
+                    item_gap: *item_gap,
+                },
                 empty_message.as_deref(),
                 &handle,
                 env.search,
@@ -852,8 +908,12 @@ pub fn render_ui_node(node: &UiNode, env: &UiRenderEnv<'_>, cx: &App) -> AnyElem
             let bg = match tone {
                 UiTone::Default | UiTone::Muted => cx.theme().secondary.opacity(0.65),
                 UiTone::Accent => active_accent_colors(cx).2,
-                UiTone::Warning => Hsla::from(rgb(0xD97706)).opacity(0.16),
-                UiTone::Danger => Hsla::from(rgb(0xDC2626)).opacity(0.16),
+                UiTone::Warning => {
+                    Hsla::from(rgb(if is_dark { 0xFBBF24 } else { 0xD97706 })).opacity(0.16)
+                }
+                UiTone::Danger => {
+                    Hsla::from(rgb(if is_dark { 0xF87171 } else { 0xDC2626 })).opacity(0.16)
+                }
             };
             div()
                 .px_2()
@@ -884,7 +944,13 @@ pub fn render_ui_node(node: &UiNode, env: &UiRenderEnv<'_>, cx: &App) -> AnyElem
             slot_id,
             target,
             title_override,
-        } => (env.callbacks.render_embedded)(slot_id, target, title_override.as_deref(), cx),
+        } => {
+            if let Some(render_emb) = env.render_embedded {
+                render_emb(slot_id, target, title_override.as_deref(), cx)
+            } else {
+                div().into_any_element()
+            }
+        }
 
         UiNode::WebFrame {
             id,
@@ -926,7 +992,7 @@ pub fn render_ui_node(node: &UiNode, env: &UiRenderEnv<'_>, cx: &App) -> AnyElem
                 .min_h(px(0.0))
                 .overflow_hidden()
                 .bg(if *checkerboard_bg {
-                    Hsla::from(rgb(0xF5F6F8))
+                    Hsla::from(rgb(if is_dark { 0x1E2025 } else { 0xF5F6F8 }))
                 } else {
                     cx.theme().background
                 });
@@ -936,7 +1002,7 @@ pub fn render_ui_node(node: &UiNode, env: &UiRenderEnv<'_>, cx: &App) -> AnyElem
                     div()
                         .absolute()
                         .inset_0()
-                        .child(media_stage::checkerboard_canvas()),
+                        .child(media_stage::checkerboard_canvas(is_dark)),
                 );
             }
 

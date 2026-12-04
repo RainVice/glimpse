@@ -27,6 +27,8 @@ pub enum HookKey {
 pub enum TrayCommand {
     ToggleAutoStart,
     OpenPluginsFolder,
+    /// Updates UI color scheme preference (Follow System / Light / Dark).
+    SetTheme(glimpse_core::ThemePreference),
     /// `None` = follow OS display language; `Some("zh-CN" | "zh-TW" | "ja" | "en")` = explicit override.
     SetLanguage(Option<&'static str>),
     Quit,
@@ -101,6 +103,9 @@ pub trait PlatformBridge: Send + Sync {
 
     /// Toggles always-on-top z-order without stealing focus.
     fn set_overlay_topmost(&self, _raw_handle: isize, _topmost: bool) {}
+
+    /// Synchronizes OS window chrome/DWM dark mode (e.g. Windows 11 Mica/border dark tint).
+    fn set_overlay_dark_mode(&self, _raw_handle: isize, _dark: bool) {}
 }
 
 #[cfg(target_os = "windows")]

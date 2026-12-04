@@ -6,7 +6,7 @@ use std::{
     path::PathBuf,
 };
 
-use glimpse_core::RequestId;
+use glimpse_core::{RequestId, ThemePreference};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use thiserror::Error;
 
@@ -56,6 +56,9 @@ pub enum DaemonCommand {
     OpenDefault,
     SetLocale {
         tag: Option<String>,
+    },
+    SetTheme {
+        mode: ThemePreference,
     },
     /// Updates whether the user is currently inside an OS file manager (Explorer/Desktop)
     /// so the hidden warm viewer stays ready in Explorer and auto-exits after leaving.

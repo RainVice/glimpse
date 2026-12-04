@@ -143,6 +143,7 @@ fn main() {
             Ok(WorkerRequest::Open {
                 path,
                 max_redirects,
+                context,
             }) => {
                 let cancel = CancelToken::new();
                 let resp = match plugins.open_with_fallback(
@@ -150,6 +151,7 @@ fn main() {
                     &registry,
                     &path,
                     max_redirects,
+                    &context,
                     &cancel,
                 ) {
                     Ok((_, view)) => WorkerResponse::View {
@@ -167,6 +169,7 @@ fn main() {
                 session_state,
                 event_id,
                 payload,
+                context,
             }) => {
                 let cancel = CancelToken::new();
                 let resp = match plugins.dispatch(
@@ -176,6 +179,7 @@ fn main() {
                     session_state,
                     &event_id,
                     payload,
+                    &context,
                     &cancel,
                 ) {
                     Ok(DispatchOutcome::View(view)) => WorkerResponse::View { view },
@@ -196,6 +200,7 @@ fn main() {
                 capability,
                 plugin_id,
                 payload,
+                context,
             }) => {
                 let cancel = CancelToken::new();
                 let resp = match serde_json::from_str::<serde_json::Value>(&payload) {
@@ -204,6 +209,7 @@ fn main() {
                         &capability,
                         plugin_id.as_deref(),
                         val,
+                        &context,
                         &cancel,
                     ) {
                         Ok(Some(out_val)) => WorkerResponse::Capability {

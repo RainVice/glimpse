@@ -13,7 +13,8 @@ use std::{
 };
 
 use glimpse_core::{
-    EmbeddedTarget, Locale, PluginView, PreviewCache, PreviewErrorInfo, StyledSpan, WebFrameSource,
+    EmbeddedTarget, Locale, PluginView, PreviewCache, PreviewErrorInfo, StyledSpan,
+    ThemePreference, WebFrameSource,
 };
 use gpui_kit::{base::TextSelectionHandle, component::input::InputState, *};
 
@@ -257,6 +258,8 @@ pub struct GlimpseViewer {
     pub focus_handle: FocusHandle,
     pub raw_hwnd: isize,
     pub locale: Locale,
+    pub theme_pref: ThemePreference,
+    pub dark_mode: bool,
     pub worker: Arc<WorkerClient>,
     pub preloader_worker: Arc<WorkerClient>,
     pub cache: Arc<PreviewCache>,

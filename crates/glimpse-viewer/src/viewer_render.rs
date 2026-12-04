@@ -72,14 +72,15 @@ impl GlimpseViewer {
             ("Glimpse".to_string(), None, None)
         };
 
-        let mut left_group = div()
+        // 1. Left interactive controls (Sidebar toggle, Back from embedded, Topmost, Pin)
+        // Strictly isolated from dragging and double-click fullscreen.
+        let mut left_controls = div()
             .flex()
             .flex_row()
             .items_center()
-            .gap_2()
-            .flex_1()
-            .min_w(px(0.0))
-            .overflow_hidden();
+            .gap_1()
+            .flex_shrink_0()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
 
         // Standard Left Sidebar toggle appears automatically whenever the active plugin provides one.
         if let Some(view) = active_view
@@ -89,7 +90,7 @@ impl GlimpseViewer {
                 .active_surface()
                 .sidebar_open
                 .unwrap_or(sb.default_open);
-            left_group = left_group.child(
+            left_controls = left_controls.child(
                 Button::new("hdr-toggle-sidebar")
                     .with_variant(active_toggle_variant(is_open))
                     .compact()
@@ -104,7 +105,7 @@ impl GlimpseViewer {
         }
 
         if is_embedded {
-            left_group = left_group.child(
+            left_controls = left_controls.child(
                 Button::new("hdr-close-embedded")
                     .with_variant(ButtonVariant::Ghost)
                     .compact()
@@ -117,15 +118,85 @@ impl GlimpseViewer {
             );
         }
 
+        left_controls = left_controls
+            .child(
+                Button::new("hdr-topmost")
+                    .with_variant(active_toggle_variant(self.prefs.topmost))
+                    .compact()
+                    .icon(LucideIcon::ArrowUpToLine)
+                    .tooltip(if self.prefs.topmost {
+                        s.tip_topmost_on
+                    } else {
+                        s.tip_topmost_off
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.prefs.topmost = !this.prefs.topmost;
+                        native_platform().set_overlay_topmost(this.raw_hwnd, this.prefs.topmost);
+                        cx.notify();
+                    })),
+            )
+            .child(
+                Button::new("hdr-pin")
+                    .with_variant(active_toggle_variant(self.prefs.pinned))
+                    .compact()
+                    .icon(if self.prefs.pinned {
+                        LucideIcon::Pin
+                    } else {
+                        LucideIcon::PinOff
+                    })
+                    .tooltip(if self.prefs.pinned {
+                        s.tip_pin_on
+                    } else {
+                        s.tip_pin_off
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.prefs.pinned = !this.prefs.pinned;
+                        cx.notify();
+                    })),
+            )
+            .child(
+                div()
+                    .w(px(1.0))
+                    .h(px(16.0))
+                    .mx_1()
+                    .bg(border)
+                    .flex_shrink_0(),
+            );
+
+        // 2. Non-interactive center title + spacer strip — the ONLY window drag / double-click region.
+        let mut drag_strip = div()
+            .id("hdr-drag-strip")
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .flex_1()
+            .h_full()
+            .min_w(px(28.0))
+            .px_1()
+            .overflow_hidden()
+            .window_control_area(WindowControlArea::Drag);
+
+        #[cfg(not(target_os = "windows"))]
+        {
+            drag_strip = drag_strip.on_mouse_down(MouseButton::Left, |ev, window, _| {
+                if ev.click_count == 2 {
+                    window.toggle_fullscreen();
+                } else {
+                    window.start_window_move();
+                }
+            });
+        }
+
         if let Some(tok) = title_icon {
-            left_group = left_group.child(
+            drag_strip = drag_strip.child(
                 Icon::new(map_icon(tok))
                     .size(px(15.0))
                     .text_color(active_accent_colors(cx).1),
             );
         }
 
-        left_group = left_group.child(
+        drag_strip = drag_strip.child(
             div()
                 .text_sm()
                 .font_weight(FontWeight::SEMIBOLD)
@@ -136,7 +207,7 @@ impl GlimpseViewer {
         );
 
         if let Some(sub) = subtitle_text {
-            left_group = left_group.child(
+            drag_strip = drag_strip.child(
                 div()
                     .text_xs()
                     .text_color(muted)
@@ -146,13 +217,14 @@ impl GlimpseViewer {
             );
         }
 
-        // Plugin & contributor standardized Header Slot
+        // 3. Plugin & contributor standardized Header Slot (clicks isolated from window drag)
         let mut plugin_zone = div()
             .flex()
             .flex_row()
             .items_center()
             .gap_1()
-            .flex_shrink_0();
+            .flex_shrink_0()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
 
         if let Some(view) = active_view {
             for item in &view.header_items {
@@ -160,13 +232,14 @@ impl GlimpseViewer {
             }
         }
 
-        // Fixed host right-side controls
+        // 4. Fixed host right-side action & window controls (clicks isolated from window drag)
         let mut right_group = div()
             .flex()
             .flex_row()
             .items_center()
             .gap_1()
-            .flex_shrink_0();
+            .flex_shrink_0()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
 
         if self.paths.len() > 1 {
             right_group = right_group
@@ -230,41 +303,6 @@ impl GlimpseViewer {
                     })),
             )
             .child(
-                Button::new("hdr-topmost")
-                    .with_variant(active_toggle_variant(self.prefs.topmost))
-                    .compact()
-                    .icon(LucideIcon::ArrowUpToLine)
-                    .tooltip(if self.prefs.topmost {
-                        s.tip_topmost_on
-                    } else {
-                        s.tip_topmost_off
-                    })
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.prefs.topmost = !this.prefs.topmost;
-                        native_platform().set_overlay_topmost(this.raw_hwnd, this.prefs.topmost);
-                        cx.notify();
-                    })),
-            )
-            .child(
-                Button::new("hdr-pin")
-                    .with_variant(active_toggle_variant(self.prefs.pinned))
-                    .compact()
-                    .icon(if self.prefs.pinned {
-                        LucideIcon::Pin
-                    } else {
-                        LucideIcon::PinOff
-                    })
-                    .tooltip(if self.prefs.pinned {
-                        s.tip_pin_on
-                    } else {
-                        s.tip_pin_off
-                    })
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.prefs.pinned = !this.prefs.pinned;
-                        cx.notify();
-                    })),
-            )
-            .child(
                 Button::new("hdr-open-default")
                     .with_variant(ButtonVariant::Ghost)
                     .compact()
@@ -312,24 +350,22 @@ impl GlimpseViewer {
         let mut header = island_card(cx)
             .flex_row()
             .items_center()
-            .justify_between()
-            .gap_2()
-            .px_3()
+            .gap_1()
+            .px_2()
             .h(px(44.0))
             .flex_shrink_0()
-            .on_mouse_down(MouseButton::Left, |ev, window, _| {
-                if ev.click_count == 2 {
-                    window.toggle_fullscreen();
-                } else {
-                    window.start_window_move();
-                }
-            })
-            .child(left_group);
+            .child(left_controls)
+            .child(drag_strip);
 
         if active_view.is_some_and(|v| !v.header_items.is_empty()) {
-            header = header
-                .child(plugin_zone)
-                .child(div().w(px(1.0)).h(px(18.0)).bg(border).flex_shrink_0());
+            header = header.child(plugin_zone).child(
+                div()
+                    .w(px(1.0))
+                    .h(px(18.0))
+                    .mx_1()
+                    .bg(border)
+                    .flex_shrink_0(),
+            );
         }
 
         header.child(right_group).into_any_element()
@@ -771,10 +807,11 @@ impl GlimpseViewer {
             }
 
             if self.search.matcher.error().is_some() {
+                let err_color = Hsla::from(rgb(if self.dark_mode { 0xF87171 } else { 0xDC2626 }));
                 push_sep(&mut left_els);
                 left_els.push(
                     div()
-                        .text_color(Hsla::from(rgb(0xDC2626)))
+                        .text_color(err_color)
                         .child(s.search_invalid_regex)
                         .into_any_element(),
                 );
@@ -940,12 +977,14 @@ impl GlimpseViewer {
     }
 
     /// Standardized Right Inspector Sidebar (`I` key): fixed Host Basic Info + sorted plugin sections.
+    /// Every field, badge, section, and the entire panel can be copied in one click.
     fn render_inspector(&self, cx: &mut Context<Self>) -> AnyElement {
         let s = self.locale.strings();
         let fg = cx.theme().foreground;
         let muted = cx.theme().muted_foreground;
         let border = cx.theme().border.opacity(0.45);
         let hover_bg = cx.theme().secondary.opacity(0.6);
+        let link_fg = Hsla::from(rgb(if self.dark_mode { 0x60A5FA } else { 0x2563EB }));
 
         let mut sections: Vec<InspectorSection> = Vec::new();
 
@@ -987,45 +1026,137 @@ impl GlimpseViewer {
         }
         sections.sort_by_key(|sec| sec.priority);
 
-        let mut content = div().flex().flex_col().gap_3().p_3().w_full();
-
-        for sec in sections {
-            if sec.fields.is_empty() {
-                continue;
+        let format_section_text = |sec: &InspectorSection| -> String {
+            let mut lines = Vec::new();
+            for field in &sec.fields {
+                match field {
+                    InspectorField::KeyValue { label, value }
+                    | InspectorField::Copyable { label, value } => {
+                        let k = s.translate_property_label(label);
+                        lines.push(format!("{k}: {value}"));
+                    }
+                    InspectorField::BadgeList { label, badges } => {
+                        let k = s.translate_property_label(label);
+                        let joined = badges
+                            .iter()
+                            .map(|(t, _)| t.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        lines.push(format!("{k}: {joined}"));
+                    }
+                    InspectorField::Link { label, text, url } => {
+                        let k = s.translate_property_label(label);
+                        if text == url {
+                            lines.push(format!("{k}: {url}"));
+                        } else {
+                            lines.push(format!("{k}: {text} ({url})"));
+                        }
+                    }
+                }
             }
-            let mut sec_box = div().flex().flex_col().gap_2().child(
+            lines.join("\n")
+        };
+
+        let all_copy_text: String = sections
+            .iter()
+            .filter(|sec| !sec.fields.is_empty())
+            .map(|sec| format!("[{}]\n{}", sec.title, format_section_text(sec)))
+            .collect::<Vec<_>>()
+            .join("\n\n");
+
+        let panel_header = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .px_3()
+            .py(px(6.0))
+            .flex_shrink_0()
+            .border_b_1()
+            .border_color(border)
+            .child(
                 div()
                     .text_xs()
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(muted)
-                    .child(sec.title),
+                    .child(s.inspector_title),
+            )
+            .child(
+                Button::new("insp-copy-all")
+                    .with_variant(ButtonVariant::Ghost)
+                    .compact()
+                    .icon(IconName::Copy)
+                    .label(s.inspector_copy_all)
+                    .disabled(all_copy_text.is_empty())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if !all_copy_text.is_empty() {
+                            cx.write_to_clipboard(ClipboardItem::new_string(all_copy_text.clone()));
+                            let st = this.locale.strings();
+                            this.status_notice = Some(format!(
+                                "{} {}",
+                                st.toast_copied_prefix, st.inspector_copy_all
+                            ));
+                            cx.notify();
+                        }
+                    })),
+            );
+
+        let mut content = div().flex().flex_col().gap_3().p_3().w_full();
+
+        for (s_idx, sec) in sections.into_iter().enumerate() {
+            if sec.fields.is_empty() {
+                continue;
+            }
+            let sec_copy_text = format_section_text(&sec);
+            let sec_title_for_toast = sec.title.clone();
+            let mut sec_box = div().flex().flex_col().gap_1().child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .mb(px(2.0))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(muted)
+                            .child(sec.title),
+                    )
+                    .child(
+                        Button::new(ElementId::Name(
+                            format!("insp-copy-sec-{}-{s_idx}", sec.id).into(),
+                        ))
+                        .with_variant(ButtonVariant::Ghost)
+                        .compact()
+                        .icon(IconName::Copy)
+                        .tooltip(s.inspector_copy_section)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(sec_copy_text.clone()));
+                            let st = this.locale.strings();
+                            this.status_notice =
+                                Some(format!("{} {sec_title_for_toast}", st.toast_copied_prefix));
+                            cx.notify();
+                        })),
+                    ),
             );
 
             for (f_idx, field) in sec.fields.into_iter().enumerate() {
                 match field {
                     InspectorField::KeyValue { label, value } => {
                         let tr_label = s.translate_property_label(&label).to_string();
-                        sec_box = sec_box.child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(1.0))
-                                .child(div().text_xs().text_color(muted).child(tr_label))
-                                .child(div().text_xs().text_color(fg).child(value)),
-                        );
-                    }
-                    InspectorField::Copyable { label, value } => {
-                        let tr_label = s.translate_property_label(&label).to_string();
+                        let toast_label = tr_label.clone();
                         let val_copy = value.clone();
                         sec_box = sec_box.child(
                             div()
                                 .id(ElementId::Name(
-                                    format!("insp-copy-{}-{f_idx}", sec.id).into(),
+                                    format!("insp-kv-{}-{s_idx}-{f_idx}", sec.id).into(),
                                 ))
                                 .flex()
                                 .flex_col()
                                 .gap(px(1.0))
-                                .p_1()
+                                .px(px(6.0))
+                                .py(px(4.0))
                                 .rounded_md()
                                 .cursor_pointer()
                                 .hover(move |st| st.bg(hover_bg))
@@ -1033,8 +1164,10 @@ impl GlimpseViewer {
                                     cx.write_to_clipboard(ClipboardItem::new_string(
                                         val_copy.clone(),
                                     ));
-                                    this.status_notice =
-                                        Some(this.locale.strings().toast_text_copied.into());
+                                    this.status_notice = Some(format!(
+                                        "{} {toast_label}",
+                                        this.locale.strings().toast_copied_prefix
+                                    ));
                                     cx.notify();
                                 }))
                                 .child(
@@ -1046,8 +1179,51 @@ impl GlimpseViewer {
                                         .child(div().text_xs().text_color(muted).child(tr_label))
                                         .child(
                                             Icon::new(IconName::Copy)
-                                                .size(px(11.0))
-                                                .text_color(muted),
+                                                .size(px(10.0))
+                                                .text_color(muted.opacity(0.65)),
+                                        ),
+                                )
+                                .child(div().text_xs().text_color(fg).child(value)),
+                        );
+                    }
+                    InspectorField::Copyable { label, value } => {
+                        let tr_label = s.translate_property_label(&label).to_string();
+                        let toast_label = tr_label.clone();
+                        let val_copy = value.clone();
+                        sec_box = sec_box.child(
+                            div()
+                                .id(ElementId::Name(
+                                    format!("insp-copy-{}-{s_idx}-{f_idx}", sec.id).into(),
+                                ))
+                                .flex()
+                                .flex_col()
+                                .gap(px(1.0))
+                                .px(px(6.0))
+                                .py(px(4.0))
+                                .rounded_md()
+                                .cursor_pointer()
+                                .hover(move |st| st.bg(hover_bg))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        val_copy.clone(),
+                                    ));
+                                    this.status_notice = Some(format!(
+                                        "{} {toast_label}",
+                                        this.locale.strings().toast_copied_prefix
+                                    ));
+                                    cx.notify();
+                                }))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(div().text_xs().text_color(muted).child(tr_label))
+                                        .child(
+                                            Icon::new(IconName::Copy)
+                                                .size(px(10.0))
+                                                .text_color(muted.opacity(0.8)),
                                         ),
                                 )
                                 .child(
@@ -1061,17 +1237,40 @@ impl GlimpseViewer {
                     }
                     InspectorField::BadgeList { label, badges } => {
                         let tr_label = s.translate_property_label(&label).to_string();
+                        let toast_label = tr_label.clone();
+                        let all_badges_text = badges
+                            .iter()
+                            .map(|(t, _)| t.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ");
                         let mut badge_row = div().flex().flex_row().flex_wrap().gap_1();
-                        for (txt, tone) in badges {
+                        for (b_idx, (txt, tone)) in badges.into_iter().enumerate() {
                             let col = map_tone(tone, cx);
+                            let copy_txt = txt.clone();
                             badge_row = badge_row.child(
                                 div()
+                                    .id(ElementId::Name(
+                                        format!("insp-badge-{}-{s_idx}-{f_idx}-{b_idx}", sec.id)
+                                            .into(),
+                                    ))
                                     .px_2()
                                     .py(px(1.0))
                                     .rounded_full()
                                     .bg(col.opacity(0.14))
                                     .text_xs()
                                     .text_color(col)
+                                    .cursor_pointer()
+                                    .hover(move |st| st.bg(col.opacity(0.24)))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            copy_txt.clone(),
+                                        ));
+                                        this.status_notice = Some(format!(
+                                            "{} {copy_txt}",
+                                            this.locale.strings().toast_copied_prefix
+                                        ));
+                                        cx.notify();
+                                    }))
                                     .child(txt),
                             );
                         }
@@ -1080,25 +1279,91 @@ impl GlimpseViewer {
                                 .flex()
                                 .flex_col()
                                 .gap_1()
-                                .child(div().text_xs().text_color(muted).child(tr_label))
+                                .px(px(6.0))
+                                .py(px(4.0))
+                                .child(
+                                    div()
+                                        .id(ElementId::Name(
+                                            format!("insp-badges-hdr-{}-{s_idx}-{f_idx}", sec.id)
+                                                .into(),
+                                        ))
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_between()
+                                        .rounded_sm()
+                                        .cursor_pointer()
+                                        .hover(move |st| st.bg(hover_bg))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                all_badges_text.clone(),
+                                            ));
+                                            this.status_notice = Some(format!(
+                                                "{} {toast_label}",
+                                                this.locale.strings().toast_copied_prefix
+                                            ));
+                                            cx.notify();
+                                        }))
+                                        .child(div().text_xs().text_color(muted).child(tr_label))
+                                        .child(
+                                            Icon::new(IconName::Copy)
+                                                .size(px(10.0))
+                                                .text_color(muted.opacity(0.65)),
+                                        ),
+                                )
                                 .child(badge_row),
                         );
                     }
                     InspectorField::Link { label, text, url } => {
                         let tr_label = s.translate_property_label(&label).to_string();
+                        let toast_label = tr_label.clone();
+                        let url_copy = url.clone();
                         sec_box = sec_box.child(
                             div()
                                 .flex()
                                 .flex_col()
                                 .gap(px(1.0))
-                                .child(div().text_xs().text_color(muted).child(tr_label))
+                                .px(px(6.0))
+                                .py(px(4.0))
+                                .rounded_md()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(div().text_xs().text_color(muted).child(tr_label))
+                                        .child(
+                                            Button::new(ElementId::Name(
+                                                format!(
+                                                    "insp-link-copy-{}-{s_idx}-{f_idx}",
+                                                    sec.id
+                                                )
+                                                .into(),
+                                            ))
+                                            .with_variant(ButtonVariant::Ghost)
+                                            .compact()
+                                            .icon(IconName::Copy)
+                                            .tooltip(s.inspector_copy_url)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                                    url_copy.clone(),
+                                                ));
+                                                this.status_notice = Some(format!(
+                                                    "{} {toast_label}",
+                                                    this.locale.strings().toast_copied_prefix
+                                                ));
+                                                cx.notify();
+                                            })),
+                                        ),
+                                )
                                 .child(
                                     div()
                                         .id(ElementId::Name(
-                                            format!("insp-link-{}-{f_idx}", sec.id).into(),
+                                            format!("insp-link-{}-{s_idx}-{f_idx}", sec.id).into(),
                                         ))
                                         .text_xs()
-                                        .text_color(Hsla::from(rgb(0x2563EB)))
+                                        .text_color(link_fg)
                                         .cursor_pointer()
                                         .on_click(cx.listener(move |_, _, _, _| {
                                             open_url_or_path(&url);
@@ -1116,23 +1381,33 @@ impl GlimpseViewer {
         }
 
         div()
-            .relative()
             .flex()
             .flex_col()
             .flex_1()
             .size_full()
             .min_h(px(0.0))
             .overflow_hidden()
+            .child(panel_header)
             .child(
                 div()
-                    .id("inspector-scroll")
+                    .relative()
+                    .flex()
+                    .flex_col()
                     .flex_1()
                     .size_full()
-                    .overflow_y_scroll()
-                    .track_scroll(&self.inspector_scroll_handle)
-                    .child(content),
+                    .min_h(px(0.0))
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .id("inspector-scroll")
+                            .flex_1()
+                            .size_full()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.inspector_scroll_handle)
+                            .child(content),
+                    )
+                    .child(Scrollbar::vertical(&self.inspector_scroll_handle)),
             )
-            .child(Scrollbar::vertical(&self.inspector_scroll_handle))
             .into_any_element()
     }
 
@@ -1281,14 +1556,12 @@ impl GlimpseViewer {
     ) -> UiRenderCallbacks {
         let entity = cx.entity().clone();
         let e_disp = entity.clone();
-        let e_url = entity.clone();
         let e_cell = entity.clone();
         let e_res = entity.clone();
         let e_mw = entity.clone();
         let e_md = entity.clone();
         let e_mm = entity.clone();
-        let e_mu = entity.clone();
-        let e_emb = entity;
+        let e_mu = entity;
 
         UiRenderCallbacks {
             on_dispatch: Rc::new(move |target, window, cx| {
@@ -1296,9 +1569,7 @@ impl GlimpseViewer {
                     this.dispatch_event(target, is_embedded, window, cx);
                 });
             }),
-            on_open_url: Rc::new(move |url, _window, cx| {
-                let _ = e_url;
-                let _ = cx;
+            on_open_url: Rc::new(|url, _window, _cx| {
                 open_url_or_path(&url);
             }),
             on_select_cell: Rc::new(move |grid_id, r, c, _window, cx| {
@@ -1398,9 +1669,6 @@ impl GlimpseViewer {
                     }
                 });
             }),
-            render_embedded: Rc::new(move |slot_id, target, title_override, cx| {
-                render_embedded_slot_view(&e_emb, slot_id, target, title_override, cx)
-            }),
         }
     }
 
@@ -1410,8 +1678,32 @@ impl GlimpseViewer {
         view: &PluginView,
         is_embedded: bool,
         cx: &mut Context<Self>,
-    ) -> (AnyElement, Vec<(String, String, (usize, usize, usize))>) {
+    ) -> (
+        AnyElement,
+        Vec<(String, String, (usize, usize, usize))>,
+        Vec<(String, String, (usize, usize, usize))>,
+    ) {
         let callbacks = self.build_render_callbacks(is_embedded, cx);
+        let embedded_callbacks = (!is_embedded).then(|| self.build_render_callbacks(true, cx));
+        let embedded_pending_hl: RefCell<Vec<(String, String, (usize, usize, usize))>> =
+            RefCell::new(Vec::new());
+        let render_emb =
+            |slot_id: &str, target: &EmbeddedTarget, title_override: Option<&str>, app: &App| {
+                if let Some(emb_cbs) = embedded_callbacks.as_ref() {
+                    render_embedded_slot_view(
+                        self,
+                        emb_cbs,
+                        &embedded_pending_hl,
+                        slot_id,
+                        target,
+                        title_override,
+                        app,
+                    )
+                } else {
+                    div().into_any_element()
+                }
+            };
+
         let surface = self.surface_for(is_embedded);
         let env = UiRenderEnv {
             surface,
@@ -1427,6 +1719,7 @@ impl GlimpseViewer {
             webview_error: self.webview.last_error(),
             webview_visible: self.webview.is_visible(),
             callbacks: &callbacks,
+            render_embedded: (!is_embedded).then_some(&render_emb),
             pending_hl_slices: RefCell::new(Vec::new()),
             doc_order_counter: Cell::new(0),
             selection_cursor: Cell::new(0),
@@ -1434,7 +1727,7 @@ impl GlimpseViewer {
 
         let body_el = render_ui_node(&view.body, &env, cx);
         let pending_hl = env.pending_hl_slices.into_inner();
-        (body_el, pending_hl)
+        (body_el, pending_hl, embedded_pending_hl.into_inner())
     }
 
     fn render_main_workspace(&mut self, cx: &mut Context<Self>) -> AnyElement {
@@ -1519,6 +1812,7 @@ impl GlimpseViewer {
                     webview_error: self.webview.last_error(),
                     webview_visible: self.webview.is_visible(),
                     callbacks: &callbacks,
+                    render_embedded: None,
                     pending_hl_slices: RefCell::new(Vec::new()),
                     doc_order_counter: Cell::new(10_000),
                     selection_cursor: Cell::new(0),
@@ -1557,9 +1851,13 @@ impl GlimpseViewer {
         }
 
         // 2. Center preview island (Body + standardized StatusBar)
-        let (body_el, pending_hl) = self.render_plugin_view_body(&primary_view, false, cx);
+        let (body_el, pending_hl, emb_pending_hl) =
+            self.render_plugin_view_body(&primary_view, false, cx);
         if !pending_hl.is_empty() {
             self.request_viewport_highlights(false, pending_hl);
+        }
+        if !emb_pending_hl.is_empty() {
+            self.request_viewport_highlights(true, emb_pending_hl);
         }
 
         let mut center_col = div()
@@ -1758,14 +2056,16 @@ impl GlimpseViewer {
     }
 }
 
+#[allow(clippy::type_complexity)]
 fn render_embedded_slot_view(
-    viewer_entity: &Entity<GlimpseViewer>,
+    viewer: &GlimpseViewer,
+    callbacks: &UiRenderCallbacks,
+    pending_hl_out: &RefCell<Vec<(String, String, (usize, usize, usize))>>,
     slot_id: &str,
     _target: &EmbeddedTarget,
     title_override: Option<&str>,
     cx: &App,
 ) -> AnyElement {
-    let viewer = viewer_entity.read(cx);
     let s = viewer.locale.strings();
     let muted = cx.theme().muted_foreground;
 
@@ -1797,6 +2097,7 @@ fn render_embedded_slot_view(
     }
 
     if let Some(err) = &emb.error {
+        let err_color = Hsla::from(rgb(if viewer.dark_mode { 0xF87171 } else { 0xDC2626 }));
         return div()
             .flex()
             .flex_1()
@@ -1805,109 +2106,13 @@ fn render_embedded_slot_view(
             .justify_center()
             .p_4()
             .text_xs()
-            .text_color(Hsla::from(rgb(0xDC2626)))
+            .text_color(err_color)
             .child(err.summary.clone())
             .into_any_element();
     }
 
     let Some(child_view) = emb.view.as_ref() else {
         return div().into_any_element();
-    };
-
-    let e_disp = viewer_entity.clone();
-    let e_cell = viewer_entity.clone();
-    let e_res = viewer_entity.clone();
-    let e_mw = viewer_entity.clone();
-    let e_md = viewer_entity.clone();
-    let e_mm = viewer_entity.clone();
-    let e_mu = viewer_entity.clone();
-
-    let callbacks = UiRenderCallbacks {
-        on_dispatch: Rc::new(move |target, window, cx| {
-            e_disp.update(cx, |this, cx| {
-                this.dispatch_event(target, true, window, cx);
-            });
-        }),
-        on_open_url: Rc::new(|url, _, _| {
-            open_url_or_path(&url);
-        }),
-        on_select_cell: Rc::new(move |grid_id, r, c, _, cx| {
-            e_cell.update(cx, |this, cx| {
-                if let Some(emb) = &mut this.embedded {
-                    emb.surface.grid_selections.insert(grid_id, (r, c));
-                }
-                cx.notify();
-            });
-        }),
-        on_start_resize: Rc::new(
-            move |pane_id, start_w, min_w, max_w, side, start_x, _, cx| {
-                e_res.update(cx, |this, cx| {
-                    this.active_resize = Some(ActivePaneResize {
-                        pane_id,
-                        start_x,
-                        start_width: start_w,
-                        min_width: min_w,
-                        max_width: max_w,
-                        side,
-                    });
-                    cx.notify();
-                });
-            },
-        ),
-        on_media_wheel: Rc::new(move |media_id, dir, pos, _, cx| {
-            e_mw.update(cx, |this, cx| {
-                let (w, h) = this.media_dims_for(true, &media_id);
-                if let Some(emb) = &mut this.embedded {
-                    emb.surface
-                        .media_stages
-                        .entry(media_id)
-                        .or_default()
-                        .zoom_at(w, h, dir, Some(pos));
-                }
-                cx.notify();
-            });
-        }),
-        on_media_down: Rc::new(move |media_id, pos, clicks, _, cx| {
-            e_md.update(cx, |this, cx| {
-                if let Some(emb) = &mut this.embedded {
-                    let st = emb.surface.media_stages.entry(media_id).or_default();
-                    if clicks >= 2 {
-                        st.reset();
-                    } else {
-                        st.begin_drag(pos);
-                    }
-                }
-                cx.notify();
-            });
-        }),
-        on_media_move: Rc::new(move |media_id, pos, _, cx| {
-            e_mm.update(cx, |this, cx| {
-                if let Some(emb) = &mut this.embedded
-                    && emb
-                        .surface
-                        .media_stages
-                        .get_mut(&media_id)
-                        .is_some_and(|st| st.update_drag(pos))
-                {
-                    cx.notify();
-                }
-            });
-        }),
-        on_media_up: Rc::new(move |media_id, _, cx| {
-            e_mu.update(cx, |this, cx| {
-                if let Some(emb) = &mut this.embedded
-                    && emb
-                        .surface
-                        .media_stages
-                        .get_mut(&media_id)
-                        .is_some_and(|st| st.end_drag())
-                {
-                    cx.notify();
-                }
-            });
-        }),
-        // Prevent recursive nesting inside an already embedded preview slot.
-        render_embedded: Rc::new(|_, _, _, _| div().into_any_element()),
     };
 
     let env = UiRenderEnv {
@@ -1923,13 +2128,19 @@ fn render_embedded_slot_view(
         webview_supported: NativeWebViewHost::is_supported(),
         webview_error: viewer.webview.last_error(),
         webview_visible: viewer.webview.is_visible(),
-        callbacks: &callbacks,
+        callbacks,
+        render_embedded: None,
         pending_hl_slices: RefCell::new(Vec::new()),
         doc_order_counter: Cell::new(50_000),
         selection_cursor: Cell::new(0),
     };
 
-    render_ui_node(&child_view.body, &env, cx)
+    let el = render_ui_node(&child_view.body, &env, cx);
+    let hl = env.pending_hl_slices.into_inner();
+    if !hl.is_empty() {
+        pending_hl_out.borrow_mut().extend(hl);
+    }
+    el
 }
 
 impl Render for GlimpseViewer {

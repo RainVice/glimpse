@@ -7,17 +7,28 @@ use super::{SearchMatcher, active_accent_colors};
 
 const LIST_OVERSCAN: usize = 12;
 
+/// Optional editorial/document layout options for [`render_virtual_list`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VirtualListLayoutOpts {
+    pub max_content_width: Option<f32>,
+    pub padding_x: Option<f32>,
+    pub padding_y: Option<f32>,
+    pub item_gap: Option<f32>,
+}
+
 /// Renders a generic `UiNode::VirtualList` natively in GPUI.
 ///
 /// - When `fixed_item_height` is `Some(row_h)`, performs O(1) virtual windowing with exact
 ///   top/bottom spacers so 10,000+ item lists (archives, logs, directories) render at 120fps.
-/// - When `fixed_item_height` is `None`, renders a scrollable list compatible with
-///   `ScrollHandle::scroll_to_top_of_item(index)` (ideal for variable-height PDF pages or docs).
+/// - When `fixed_item_height` is `None`, renders each item as a direct child of the tracked
+///   scroll viewport so `ScrollHandle::scroll_to_top_of_item(index)` jumps accurately to any block
+///   (Markdown headings, PDF pages, etc.) while honoring optional centered `max_content_width`.
 #[allow(clippy::too_many_arguments)]
 pub fn render_virtual_list<FRender, FDispatch>(
     id: &str,
     items: &[ListItem],
     fixed_item_height: Option<f32>,
+    layout: VirtualListLayoutOpts,
     empty_message: Option<&str>,
     scroll_handle: &ScrollHandle,
     search: &SearchMatcher,
@@ -51,9 +62,16 @@ where
     }
 
     let on_dispatch = Rc::new(on_dispatch);
-    let mut rows = div().flex().flex_col().w_full().py_1().px_1();
+    let pad_x = layout.padding_x.unwrap_or(4.0);
+    let pad_y = layout.padding_y.unwrap_or(4.0);
+    let gap = layout.item_gap.unwrap_or(0.0);
 
-    if let Some(row_h) = fixed_item_height.filter(|h| h.is_finite() && *h >= 16.0) {
+    let viewport = if let Some(row_h) = fixed_item_height.filter(|h| h.is_finite() && *h >= 16.0) {
+        let mut rows = div().flex().flex_col().w_full().py(px(pad_y)).px(px(pad_x));
+        if gap > 0.0 {
+            rows = rows.gap(px(gap));
+        }
+
         let cur_y: f32 = (-scroll_handle.offset().y).into();
         let vp_h: f32 = scroll_handle.bounds().size.height.into();
         let vp_h = if vp_h.is_finite() && vp_h > 32.0 {
@@ -82,6 +100,7 @@ where
                 idx,
                 item,
                 Some(row_h),
+                false,
                 search,
                 active_match_idx,
                 hover_bg,
@@ -96,13 +115,43 @@ where
         if bottom_spacer > 0.5 {
             rows = rows.child(div().w_full().h(px(bottom_spacer)).flex_shrink_0());
         }
+
+        div()
+            .id(ElementId::Name(format!("vlist-{id}").into()))
+            .flex()
+            .flex_col()
+            .flex_1()
+            .size_full()
+            .min_w(px(0.0))
+            .min_h(px(0.0))
+            .overflow_y_scroll()
+            .track_scroll(scroll_handle)
+            .child(rows)
     } else {
+        let flush_doc = layout.max_content_width.is_some();
+        let mut vp = div()
+            .id(ElementId::Name(format!("vlist-{id}").into()))
+            .flex()
+            .flex_col()
+            .flex_1()
+            .size_full()
+            .min_w(px(0.0))
+            .min_h(px(0.0))
+            .px(px(pad_x))
+            .py(px(pad_y))
+            .overflow_y_scroll()
+            .track_scroll(scroll_handle);
+        if gap > 0.0 {
+            vp = vp.gap(px(gap));
+        }
+
         for (idx, item) in items.iter().enumerate() {
-            rows = rows.child(render_single_list_row(
+            let row_el = render_single_list_row(
                 id,
                 idx,
                 item,
                 None,
+                flush_doc,
                 search,
                 active_match_idx,
                 hover_bg,
@@ -111,21 +160,23 @@ where
                 active_match_bg,
                 &render_item_content,
                 &on_dispatch,
-            ));
+            );
+            if let Some(mw) = layout.max_content_width {
+                vp = vp.child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_row()
+                        .justify_center()
+                        .flex_shrink_0()
+                        .child(div().w_full().max_w(px(mw)).min_w(px(0.0)).child(row_el)),
+                );
+            } else {
+                vp = vp.child(row_el);
+            }
         }
-    }
-
-    let viewport = div()
-        .id(ElementId::Name(format!("vlist-{id}").into()))
-        .flex()
-        .flex_col()
-        .flex_1()
-        .size_full()
-        .min_w(px(0.0))
-        .min_h(px(0.0))
-        .overflow_y_scroll()
-        .track_scroll(scroll_handle)
-        .child(rows);
+        vp
+    };
 
     div()
         .relative()
@@ -146,6 +197,7 @@ fn render_single_list_row<FRender, FDispatch>(
     idx: usize,
     item: &ListItem,
     fixed_h: Option<f32>,
+    flush_doc: bool,
     search: &SearchMatcher,
     active_match_idx: Option<usize>,
     hover_bg: Hsla,
@@ -173,15 +225,20 @@ where
         .w_full()
         .min_w(px(0.0))
         .flex_shrink_0()
-        .rounded_md()
-        .pl(px(8.0 + indent_px))
-        .pr_2();
+        .rounded_md();
 
-    row = if let Some(h) = fixed_h {
-        row.h(px(h))
+    if flush_doc && item.on_click.is_none() {
+        if indent_px > 0.0 {
+            row = row.pl(px(indent_px));
+        }
     } else {
-        row.py_1()
-    };
+        row = row.pl(px(8.0 + indent_px)).pr_2();
+        row = if let Some(h) = fixed_h {
+            row.h(px(h))
+        } else {
+            row.py_1()
+        };
+    }
 
     if item.selected {
         row = row.bg(accent_bg);

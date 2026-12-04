@@ -1,6 +1,9 @@
 use windows::Win32::{
     Foundation::{COLORREF, HWND},
-    Graphics::Dwm::{DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute},
+    Graphics::Dwm::{
+        DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+        DwmSetWindowAttribute,
+    },
     UI::WindowsAndMessaging::{
         GWL_EXSTYLE, GetWindowLongPtrW, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, LWA_ALPHA, SW_HIDE,
         SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
@@ -197,6 +200,23 @@ pub(super) fn set_overlay_topmost(raw_handle: isize, topmost: bool) {
             0,
             0,
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+    }
+}
+
+pub(super) fn set_overlay_dark_mode(raw_handle: isize, dark: bool) {
+    if raw_handle == 0 {
+        return;
+    }
+    let hwnd = HWND(raw_handle as *mut core::ffi::c_void);
+    let enabled: i32 = i32::from(dark);
+    // SAFETY: Standard Windows 10/11 DWM attribute toggle for immersive dark window frame / Mica.
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            (&raw const enabled).cast(),
+            std::mem::size_of_val(&enabled) as u32,
         );
     }
 }

@@ -3,7 +3,7 @@ use std::{
     path::PathBuf,
 };
 
-use glimpse_core::{HostEffect, PluginView, PreviewErrorInfo};
+use glimpse_core::{HostEffect, PluginView, PreviewErrorInfo, RenderContext};
 use serde::{Deserialize, Serialize};
 
 use crate::{IpcError, read_frame, write_frame};
@@ -29,6 +29,8 @@ pub enum WorkerRequest {
     Open {
         path: PathBuf,
         max_redirects: u8,
+        #[serde(default)]
+        context: RenderContext,
     },
     /// Dispatch an interactive UI event to a specific plugin.
     Dispatch {
@@ -37,6 +39,8 @@ pub enum WorkerRequest {
         session_state: Option<String>,
         event_id: String,
         payload: Option<String>,
+        #[serde(default)]
+        context: RenderContext,
     },
     /// Call any shared capability on the worker Capability Bus (e.g. `"text.highlight"` for visible
     /// viewport slices, or `"text.transform"` on a contributed action).
@@ -46,6 +50,8 @@ pub enum WorkerRequest {
         plugin_id: Option<String>,
         /// Compact JSON payload passed to `InvokeCapability`.
         payload: String,
+        #[serde(default)]
+        context: RenderContext,
     },
     ReloadPlugins,
     Shutdown,
@@ -201,6 +207,10 @@ mod tests {
         let req = WorkerRequest::Open {
             path: PathBuf::from("/tmp/sample.rs"),
             max_redirects: 3,
+            context: RenderContext {
+                locale: "zh-CN".into(),
+                dark_mode: true,
+            },
         };
         let mut buf = Vec::new();
         write_worker_request(&mut buf, &req).unwrap();

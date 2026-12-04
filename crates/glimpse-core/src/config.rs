@@ -2,12 +2,25 @@ use std::{fs, path::PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+/// Persisted UI color theme preference (`system` follows the host OS Light/Dark mode).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemePreference {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppConfig {
     /// Optional UI language override (`"zh-CN"`, `"zh-TW"`, `"ja"`, `"en"`).
     /// `None` follows the host OS display language automatically.
     #[serde(default)]
     pub language: Option<String>,
+    /// Color theme preference (`system`, `light`, or `dark`).
+    #[serde(default)]
+    pub theme: ThemePreference,
     /// Seconds to keep the hidden viewer process alive after the user leaves the
     /// OS file manager (Explorer/Desktop) before exiting (`0` = keep resident in
     /// low-power 0%-CPU standby for instant Spacebar previews).
@@ -30,6 +43,7 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             language: None,
+            theme: ThemePreference::System,
             idle_exit_secs: default_idle_exit_secs(),
             preloader_capacity: default_preloader_capacity(),
         }

@@ -9,7 +9,7 @@ use std::{
 
 use anyhow::Result;
 #[cfg(feature = "runtime")]
-use glimpse_core::{CancelToken, DecoderRegistry, PluginView, cap};
+use glimpse_core::{CancelToken, DecoderRegistry, PluginView, RenderContext, cap};
 use glimpse_core::{CapabilityDecl, FileProbe, PluginManifest, PreviewErrorInfo};
 #[cfg(feature = "runtime")]
 use tracing::{debug, warn};
@@ -210,13 +210,14 @@ impl PluginRegistry {
     }
 
     /// Builds a [`CapabilityBusCallbacks`] wiring cross-plugin capability calls back into this
-    /// registry with cycle detection and depth guarding.
+    /// registry with cycle detection and depth guarding, forwarding the active [`RenderContext`].
     #[cfg(feature = "runtime")]
     fn invoke_plugin_with_bus(
         &self,
         host: &PluginHost,
         plugin: &InstalledPlugin,
         request: &glimpse_plugin_sdk::PluginRequest,
+        ctx: &RenderContext,
         cancel: &CancelToken,
     ) -> Result<glimpse_plugin_sdk::PluginResponse> {
         let call_cb = |cap_name: &str, req_bytes: &[u8]| -> Result<Option<Vec<u8>>, String> {
@@ -226,7 +227,7 @@ impl PluginRegistry {
                 serde_json::from_slice(req_bytes)
                     .map_err(|e| format!("invalid capability JSON payload for `{cap_name}`: {e}"))?
             };
-            match self.call_capability(host, cap_name, None, payload, cancel) {
+            match self.call_capability(host, cap_name, None, payload, ctx, cancel) {
                 Ok(Some(val)) => serde_json::to_vec(&val)
                     .map(Some)
                     .map_err(|e| e.to_string()),
@@ -251,6 +252,7 @@ impl PluginRegistry {
         capability: &str,
         explicit_plugin_id: Option<&str>,
         payload: serde_json::Value,
+        ctx: &RenderContext,
         cancel: &CancelToken,
     ) -> Result<Option<serde_json::Value>> {
         if cancel.is_cancelled() {
@@ -276,6 +278,7 @@ impl PluginRegistry {
         let req = glimpse_plugin_sdk::PluginRequest::InvokeCapability {
             capability: capability.to_string(),
             payload,
+            context: ctx.clone(),
         };
 
         let mut last_error: Option<anyhow::Error> = None;
@@ -301,7 +304,7 @@ impl PluginRegistry {
             stack_check?;
             let _pop_guard = CapabilityStackGuard;
 
-            match self.invoke_plugin_with_bus(host, plugin, &req, cancel) {
+            match self.invoke_plugin_with_bus(host, plugin, &req, ctx, cancel) {
                 Ok(glimpse_plugin_sdk::PluginResponse::Capability { payload }) => {
                     return Ok(Some(payload));
                 }
@@ -347,6 +350,7 @@ impl PluginRegistry {
         host: &PluginHost,
         probe: &FileProbe,
         min_priority: i32,
+        ctx: &RenderContext,
         cancel: &CancelToken,
     ) -> Result<Option<PluginView>> {
         let req = glimpse_plugin_sdk::PluginRequest::Open {
@@ -354,6 +358,7 @@ impl PluginRegistry {
             extension: probe.extension.clone(),
             mime: probe.mime.clone(),
             is_dir: probe.is_dir,
+            context: ctx.clone(),
         };
 
         let mut last_plugin_error: Option<anyhow::Error> = None;
@@ -362,7 +367,7 @@ impl PluginRegistry {
             if decl.priority <= min_priority {
                 continue;
             }
-            match self.invoke_plugin_with_bus(host, plugin, &req, cancel) {
+            match self.invoke_plugin_with_bus(host, plugin, &req, ctx, cancel) {
                 Ok(glimpse_plugin_sdk::PluginResponse::View { view }) => {
                     return Ok(Some(*view));
                 }
@@ -426,6 +431,7 @@ impl PluginRegistry {
         session_state: Option<String>,
         event_id: &str,
         payload: Option<String>,
+        ctx: &RenderContext,
         cancel: &CancelToken,
     ) -> Result<DispatchOutcome> {
         let Some(plugin) = self.find_by_id(plugin_id) else {
@@ -436,11 +442,12 @@ impl PluginRegistry {
             session_state,
             event_id: event_id.to_string(),
             payload,
+            context: ctx.clone(),
         };
-        match self.invoke_plugin_with_bus(host, plugin, &req, cancel) {
+        match self.invoke_plugin_with_bus(host, plugin, &req, ctx, cancel) {
             Ok(glimpse_plugin_sdk::PluginResponse::View { mut view }) => {
                 if let Ok(probe) = FileProbe::from_path(path) {
-                    self.aggregate_chrome_and_inspectors(host, &probe, &mut view, cancel);
+                    self.aggregate_chrome_and_inspectors(host, &probe, &mut view, ctx, cancel);
                 }
                 Ok(DispatchOutcome::View(view))
             }
@@ -486,6 +493,7 @@ impl PluginRegistry {
         core: &DecoderRegistry,
         path: &Path,
         max_redirects: u8,
+        ctx: &RenderContext,
         cancel: &CancelToken,
     ) -> Result<(FileProbe, PluginView)> {
         let mut current: PathBuf = path.to_path_buf();
@@ -494,7 +502,7 @@ impl PluginRegistry {
             let core_match = core.match_decoder(&probe);
             let core_priority = core_match.as_ref().map_or(i32::MIN, |d| d.priority());
 
-            let mut view = match self.try_open(host, &probe, core_priority, cancel)? {
+            let mut view = match self.try_open(host, &probe, core_priority, ctx, cancel)? {
                 Some(v) => v,
                 None => match core_match {
                     Some(d) => d.decode(&probe, cancel)?,
@@ -507,7 +515,7 @@ impl PluginRegistry {
                 continue;
             }
 
-            self.aggregate_chrome_and_inspectors(host, &probe, &mut view, cancel);
+            self.aggregate_chrome_and_inspectors(host, &probe, &mut view, ctx, cancel);
             return Ok((probe, view));
         }
 
@@ -524,6 +532,7 @@ impl PluginRegistry {
         host: &PluginHost,
         probe: &FileProbe,
         view: &mut PluginView,
+        ctx: &RenderContext,
         cancel: &CancelToken,
     ) {
         // 1. Inspector plugins (`inspector.extract`)
@@ -542,6 +551,7 @@ impl PluginRegistry {
                     cap::INSPECTOR_EXTRACT,
                     Some(&plugin.manifest.id),
                     req_payload.clone(),
+                    ctx,
                     cancel,
                 ) && let Ok(resp) =
                     serde_json::from_value::<glimpse_core::InspectorExtractResponse>(val)
@@ -603,6 +613,7 @@ impl PluginRegistry {
                     cap::CHROME_CONTRIBUTE,
                     Some(&plugin.manifest.id),
                     req_payload.clone(),
+                    ctx,
                     cancel,
                 ) && let Ok(resp) =
                     serde_json::from_value::<glimpse_core::ChromeContributeResponse>(val)
@@ -711,7 +722,14 @@ extensions = ["brk"]
         let core = DecoderRegistry::new();
 
         let err = reg
-            .open_with_fallback(&host, &core, &target, 2, &CancelToken::new())
+            .open_with_fallback(
+                &host,
+                &core,
+                &target,
+                2,
+                &RenderContext::default(),
+                &CancelToken::new(),
+            )
             .expect_err("broken plugin failure must surface with attribution");
         let info = extract_plugin_error(&err).expect("must preserve PluginInvocationError");
         assert!(matches!(

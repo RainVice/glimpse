@@ -25,9 +25,10 @@ pub fn build_inline_spans(
     let mut highlights: Vec<(Range<usize>, HighlightStyle)> = Vec::new();
     let mut links: Vec<(Range<usize>, String)> = Vec::new();
 
-    let code_bg = cx.theme().secondary;
-    let code_fg = cx.theme().foreground;
-    let link_fg = Hsla::from(rgb(0x2563EB));
+    let is_dark = cx.theme().background.l < 0.5;
+    let code_bg = Hsla::from(rgb(if is_dark { 0x272B35 } else { 0xEEF1F5 }));
+    let code_fg = Hsla::from(rgb(if is_dark { 0xE5E7EB } else { 0x1F2937 }));
+    let link_fg = Hsla::from(rgb(if is_dark { 0x60A5FA } else { 0x2563EB }));
     let strike_fg = cx.theme().muted_foreground;
 
     for span in spans {
@@ -97,7 +98,7 @@ pub fn build_inline_spans(
                         color: Some(link_fg),
                         underline: Some(UnderlineStyle {
                             thickness: px(1.0),
-                            color: Some(link_fg),
+                            color: Some(link_fg.opacity(0.65)),
                             wavy: false,
                         }),
                         ..Default::default()
@@ -134,27 +135,38 @@ pub fn build_inline_spans(
 
 pub fn apply_text_size(el: Div, size: TextSize) -> Div {
     match size {
-        TextSize::Xs => el.text_xs(),
-        TextSize::Sm => el.text_sm(),
-        TextSize::Md => el.text_base(),
-        TextSize::Lg => el.text_lg(),
-        TextSize::Xl => el.text_xl(),
-        TextSize::H1 => el.text_2xl().font_weight(FontWeight::BOLD),
-        TextSize::H2 => el.text_xl().font_weight(FontWeight::SEMIBOLD),
-        TextSize::H3 => el.text_lg().font_weight(FontWeight::SEMIBOLD),
+        TextSize::Xs => el.text_size(px(12.5)),
+        TextSize::Sm => el.text_size(px(13.5)),
+        TextSize::Md => el.text_size(px(15.0)),
+        TextSize::Lg => el.text_size(px(16.0)).font_weight(FontWeight::SEMIBOLD),
+        TextSize::Xl => el.text_size(px(18.0)).font_weight(FontWeight::SEMIBOLD),
+        TextSize::H1 => el.text_size(px(26.0)).font_weight(FontWeight::BOLD),
+        TextSize::H2 => el.text_size(px(20.0)).font_weight(FontWeight::SEMIBOLD),
+        TextSize::H3 => el.text_size(px(16.5)).font_weight(FontWeight::SEMIBOLD),
     }
 }
 
+/// Optional editorial typography & spacing parameters for [`render_rich_text`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RichTextStyleOpts {
+    pub quote_bar: bool,
+    pub indent_level: u8,
+    pub checked: Option<bool>,
+    pub monospace: bool,
+    pub margin_top: Option<f32>,
+    pub margin_bottom: Option<f32>,
+    pub line_height: Option<f32>,
+    pub bottom_divider: bool,
+}
+
 /// Renders a generic `UiNode::RichText` block natively in GPUI with full drag selection,
-/// clickable links, optional quote bar, list indentation/prefixes, and task checkboxes.
+/// clickable links, optional flush editorial quote rule, monospace code support, and checkboxes.
 #[allow(clippy::too_many_arguments)]
 pub fn render_rich_text(
     spans: &[InlineSpan],
     size: TextSize,
-    quote_bar: bool,
-    indent_level: u8,
+    opts: RichTextStyleOpts,
     prefix: Option<&str>,
-    checked: Option<bool>,
     search: &SearchMatcher,
     is_active_match: bool,
     selection_handle: Option<TextSelectionHandle>,
@@ -191,33 +203,38 @@ pub fn render_rich_text(
             .into_any_element()
     };
 
+    let is_dark = cx.theme().background.l < 0.5;
     let fg = cx.theme().foreground;
     let muted = cx.theme().muted_foreground;
     let border = cx.theme().border;
-    let accent = cx.theme().primary;
+    let (_, accent_fg, _) = super::active_accent_colors(cx);
 
     let mut content_row = div().flex().flex_row().items_start().gap_2().min_w(px(0.0));
 
-    if let Some(is_checked) = checked {
+    if let Some(is_checked) = opts.checked {
         let box_bg = if is_checked {
-            accent
+            accent_fg
         } else {
             cx.theme().secondary
         };
         content_row = content_row.child(
             div()
-                .mt(px(3.0))
+                .mt(px(5.0))
                 .size(px(14.0))
-                .rounded(px(3.0))
+                .rounded(px(3.5))
                 .flex()
                 .items_center()
                 .justify_center()
                 .flex_shrink_0()
                 .bg(box_bg)
                 .border_1()
-                .border_color(if is_checked { accent } else { border })
-                .text_xs()
-                .text_color(gpui_kit::white())
+                .border_color(if is_checked { accent_fg } else { border })
+                .text_size(px(10.5))
+                .text_color(if is_dark {
+                    Hsla::from(rgb(0x0F172A))
+                } else {
+                    gpui_kit::white()
+                })
                 .child(if is_checked { "✓" } else { "" }),
         );
     } else if let Some(pfx) = prefix {
@@ -230,32 +247,65 @@ pub fn render_rich_text(
         );
     }
 
-    content_row = content_row.child(div().flex_1().min_w(px(0.0)).child(text_el));
+    let mut text_wrap = div().flex_1().min_w(px(0.0)).child(text_el);
+    if opts.monospace {
+        text_wrap = text_wrap.whitespace_nowrap();
+    }
+    content_row = content_row.child(text_wrap);
+
+    let default_lh = match size {
+        TextSize::H1 | TextSize::H2 | TextSize::H3 => 1.32,
+        TextSize::Lg | TextSize::Xl => 1.4,
+        TextSize::Md => 1.68,
+        TextSize::Sm => 1.56,
+        TextSize::Xs => 1.5,
+    };
+    let eff_lh = opts.line_height.unwrap_or(default_lh);
 
     let mut outer = apply_text_size(
         div()
             .w_full()
             .min_w(px(0.0))
-            .text_color(if quote_bar { muted } else { fg }),
+            .line_height(relative(eff_lh))
+            .text_color(if opts.quote_bar { muted } else { fg }),
         size,
     );
 
-    if matches!(size, TextSize::H1 | TextSize::H2) {
-        outer = outer.pb_1().border_b_1().border_color(border.opacity(0.45));
-    }
-
-    if indent_level > 0 {
-        outer = outer.pl(px(f32::from(indent_level.min(8)) * 18.0));
-    }
-
-    if quote_bar {
+    if opts.monospace {
         outer = outer
-            .pl_3()
-            .py_1()
-            .border_l_2()
-            .border_color(accent.opacity(0.65))
-            .bg(cx.theme().secondary.opacity(0.32))
-            .rounded_r_md();
+            .font_family(cx.theme().mono_font_family.clone())
+            .text_size(px(13.0));
+    }
+    if let Some(mt) = opts.margin_top {
+        outer = outer.mt(px(mt));
+    }
+    if let Some(mb) = opts.margin_bottom {
+        outer = outer.mb(px(mb));
+    }
+
+    if opts.bottom_divider || matches!(size, TextSize::H1 | TextSize::H2) {
+        outer = outer
+            .pb(px(6.0))
+            .border_b_1()
+            .border_color(border.opacity(0.45));
+    }
+
+    if opts.indent_level > 0 {
+        outer = outer.pl(px(f32::from(opts.indent_level.min(8)) * 20.0));
+    }
+
+    // Editorial flush left rule for blockquotes (clean vertical rule, never a rounded card).
+    if opts.quote_bar {
+        let rule_color = if is_dark {
+            border.opacity(0.95)
+        } else {
+            Hsla::from(rgb(0xCBD5E1))
+        };
+        outer = outer
+            .pl(px(14.0))
+            .py(px(3.0))
+            .border_l(px(3.0))
+            .border_color(rule_color);
     }
 
     outer.child(content_row).into_any_element()

@@ -34,12 +34,13 @@ pub fn render_error_panel(props: ErrorPanelProps<'_>, cx: &App) -> AnyElement {
         on_retry,
     } = props;
 
+    let is_dark = cx.theme().background.l < 0.5;
     let fg = cx.theme().foreground;
     let muted = cx.theme().muted_foreground;
     let border = cx.theme().border;
-    let danger = Hsla::from(rgb(0xDC2626));
-    let danger_soft = danger.opacity(0.11);
-    let warn_amber = Hsla::from(rgb(0xD97706));
+    let danger = Hsla::from(rgb(if is_dark { 0xF87171 } else { 0xDC2626 }));
+    let danger_soft = danger.opacity(0.14);
+    let warn_amber = Hsla::from(rgb(if is_dark { 0xFBBF24 } else { 0xD97706 }));
 
     let (source_badge, badge_color, guidance, issue_btn_label) = match info.issue_target() {
         IssueTarget::CoreRepo { .. } => {

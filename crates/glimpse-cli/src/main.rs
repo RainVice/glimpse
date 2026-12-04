@@ -101,7 +101,14 @@ fn main() -> Result<()> {
 
         for path in &cli.paths {
             let cancel = CancelToken::new();
-            let (probe, view) = plugins.open_with_fallback(&host, &registry, path, 3, &cancel)?;
+            let (probe, view) = plugins.open_with_fallback(
+                &host,
+                &registry,
+                path,
+                3,
+                &glimpse_core::RenderContext::default(),
+                &cancel,
+            )?;
 
             if cli.json {
                 println!("{}", serde_json::to_string_pretty(&view)?);

@@ -21,6 +21,41 @@ pub mod cap {
     pub const INSPECTOR_EXTRACT: &str = "inspector.extract";
 }
 
+/// Universal host rendering context propagated to all plugins (`Open`, `Dispatch`, `InvokeCapability`)
+/// so every official and third-party plugin can localize UI copy and adapt colors to Light/Dark themes
+/// without any plugin strings or format logic inside the host.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RenderContext {
+    /// Active BCP-47 locale tag (e.g. `"zh-CN"`, `"zh-TW"`, `"ja"`, `"en"`).
+    #[serde(default = "default_locale_tag")]
+    pub locale: String,
+    /// `true` when the active host UI theme is Dark Mode.
+    #[serde(default)]
+    pub dark_mode: bool,
+}
+
+fn default_locale_tag() -> String {
+    "en".to_string()
+}
+
+impl Default for RenderContext {
+    fn default() -> Self {
+        Self {
+            locale: default_locale_tag(),
+            dark_mode: false,
+        }
+    }
+}
+
+impl RenderContext {
+    pub fn new(locale: impl Into<String>, dark_mode: bool) -> Self {
+        Self {
+            locale: locale.into(),
+            dark_mode,
+        }
+    }
+}
+
 // ── `text.highlight` ────────────────────────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -35,6 +70,9 @@ pub struct HighlightRequest {
     /// Maximum number of lines to tokenize (`None` = default cap inside provider).
     #[serde(default)]
     pub max_lines: Option<usize>,
+    /// `true` when syntax tokens will be rendered on a Dark Mode surface.
+    #[serde(default)]
+    pub dark_mode: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -438,6 +438,17 @@ fn main() -> Result<()> {
                 }
                 p.trim_working_set();
             }
+            TrayCommand::SetTheme(mode) => {
+                let mut cfg = AppConfig::load();
+                cfg.theme = mode;
+                if let Err(err) = cfg.save() {
+                    warn!(error = %err, "failed to persist theme config");
+                } else {
+                    info!(theme = ?cfg.theme, "updated Glimpse appearance preference");
+                }
+                let _ = tray_supervisor.send_if_running(&DaemonCommand::SetTheme { mode });
+                p.trim_working_set();
+            }
             TrayCommand::SetLanguage(lang_tag) => {
                 let mut cfg = AppConfig::load();
                 cfg.language = lang_tag.map(str::to_string);

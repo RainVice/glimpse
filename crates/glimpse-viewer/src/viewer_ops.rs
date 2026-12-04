@@ -11,7 +11,8 @@ use std::{
 use glimpse_core::{
     CancelToken, ContributorActionRequest, ContributorActionResponse, EmbeddedTarget, EventTarget,
     FileProbe, HighlightRequest, HighlightResponse, HostEffect, ImageFormatKind, MediaSource,
-    PluginView, PreviewErrorInfo, UiNode, VirtualTextSnapshot, build_hex_fallback_view,
+    PluginView, PreviewErrorInfo, RenderContext, UiNode, VirtualTextSnapshot,
+    build_hex_fallback_view,
 };
 use glimpse_platform::{PlatformBridge, native_platform};
 use gpui_kit::{
@@ -40,6 +41,14 @@ const MAX_SVG_RASTER_DIM: u32 = 4096;
 const VIEWPORT_HL_LEFT_CONTEXT_BYTES: usize = 512;
 
 impl GlimpseViewer {
+    /// Builds the universal locale + appearance context forwarded to plugins and capabilities.
+    pub fn render_context(&self) -> RenderContext {
+        RenderContext {
+            locale: self.locale.to_config_tag().to_string(),
+            dark_mode: self.dark_mode,
+        }
+    }
+
     pub fn current_path(&self) -> Option<&PathBuf> {
         self.paths.get(self.current_index)
     }
@@ -188,12 +197,15 @@ impl GlimpseViewer {
         let worker = Arc::clone(&self.worker);
         let cache = Arc::clone(&self.cache);
         let target_path = path.clone();
+        let render_ctx = self.render_context();
 
         cx.spawn_in(window, async move |weak_self, cx| {
             let path_for_bg = target_path.clone();
             let result = cx
                 .background_executor()
-                .spawn(async move { open_via_worker_cached(&path_for_bg, &worker, &cache, 3) })
+                .spawn(async move {
+                    open_via_worker_cached(&path_for_bg, &worker, &cache, 3, &render_ctx)
+                })
                 .await;
 
             let _ = weak_self.update_in(cx, |this, window, cx| {
@@ -220,6 +232,89 @@ impl GlimpseViewer {
                         this.error_scroll_handle.set_offset(point(px(0.0), px(0.0)));
                         cx.notify();
                     }
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Re-fetches active primary and/or embedded [`PluginView`]s in place after a live locale or
+    /// dark/light theme change, preserving scroll position and any open embedded preview file.
+    pub fn reload_active_views_for_context(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let render_ctx = self.render_context();
+
+        // If an embedded preview is currently open (e.g. a file inside a folder or archive),
+        // refresh the embedded view in place without deleting its backing temp file.
+        if let Some(emb) = &mut self.embedded {
+            emb.decode_generation = emb.decode_generation.wrapping_add(1);
+            let emb_gen = emb.decode_generation;
+            let slot_id = emb.slot_id.clone();
+            let open_path = emb.target_path().clone();
+            let worker = Arc::clone(&self.worker);
+            let cache = Arc::clone(&self.cache);
+            let emb_ctx = render_ctx.clone();
+            cx.spawn_in(window, async move |weak_self, cx| {
+                let p_bg = open_path.clone();
+                let result = cx
+                    .background_executor()
+                    .spawn(
+                        async move { open_via_worker_cached(&p_bg, &worker, &cache, 3, &emb_ctx) },
+                    )
+                    .await;
+                let _ = weak_self.update_in(cx, |this, window, cx| {
+                    let matches_slot = this
+                        .embedded
+                        .as_ref()
+                        .is_some_and(|e| e.slot_id == slot_id && e.decode_generation == emb_gen);
+                    if !matches_slot {
+                        return;
+                    }
+                    if let Ok(child_view) = result {
+                        if let Some(emb) = &mut this.embedded {
+                            Self::release_surface_images_for(&mut emb.surface, window, cx);
+                            emb.surface = ViewSurfaceState::default();
+                            emb.loading = false;
+                            emb.error = None;
+                            emb.view = Some(child_view.clone());
+                        }
+                        this.prepare_view_surfaces(
+                            &child_view,
+                            true,
+                            open_path.parent(),
+                            window,
+                            cx,
+                        );
+                        this.refresh_search_matches();
+                        this.maintenance_wake.notify();
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+            return;
+        }
+
+        let Some(target_path) = self.current_path().cloned() else {
+            return;
+        };
+        self.decode_generation = self.decode_generation.wrapping_add(1);
+        let generation = self.decode_generation;
+        let worker = Arc::clone(&self.worker);
+        let cache = Arc::clone(&self.cache);
+        cx.spawn_in(window, async move |weak_self, cx| {
+            let p_bg = target_path.clone();
+            let result = cx
+                .background_executor()
+                .spawn(
+                    async move { open_via_worker_cached(&p_bg, &worker, &cache, 3, &render_ctx) },
+                )
+                .await;
+            let _ = weak_self.update_in(cx, |this, window, cx| {
+                if this.decode_generation != generation {
+                    return;
+                }
+                if let Ok(view) = result {
+                    this.apply_primary_view(view, &target_path, window, cx);
                 }
             });
         })
@@ -318,11 +413,14 @@ impl GlimpseViewer {
 
         let worker = Arc::clone(&self.worker);
         let cache = Arc::clone(&self.cache);
+        let render_ctx = self.render_context();
         cx.spawn_in(window, async move |weak_self, cx| {
             let p_bg = open_path.clone();
             let result = cx
                 .background_executor()
-                .spawn(async move { open_via_worker_cached(&p_bg, &worker, &cache, 3) })
+                .spawn(
+                    async move { open_via_worker_cached(&p_bg, &worker, &cache, 3, &render_ctx) },
+                )
                 .await;
 
             let _ = weak_self.update_in(cx, |this, window, cx| {
@@ -696,6 +794,9 @@ impl GlimpseViewer {
             return;
         };
 
+        let dark_mode = self.dark_mode;
+        let base_render_ctx = self.render_context();
+
         let mut grouped: std::collections::HashMap<(String, String), Vec<ViewportSliceKey>> =
             std::collections::HashMap::new();
         let surf = if is_embedded {
@@ -760,6 +861,7 @@ impl GlimpseViewer {
             let generation = self.decode_generation;
             let lang = lang_hint.map(str::to_string);
             let fname = file_name.to_string();
+            let render_ctx = base_render_ctx.clone();
 
             std::thread::spawn(move || {
                 let mut results = Vec::with_capacity(jobs.len());
@@ -788,10 +890,11 @@ impl GlimpseViewer {
                         file_name: fname.clone(),
                         left_context: None,
                         max_lines: Some(whole_line_keys.len() + 4),
+                        dark_mode,
                     };
                     if let Ok(req_json) = serde_json::to_string(&req)
                         && let Ok(Some(resp_json)) =
-                            worker.call_capability(&cap_name, None, &req_json)
+                            worker.call_capability(&cap_name, None, &req_json, &render_ctx)
                         && let Ok(resp) = serde_json::from_str::<HighlightResponse>(&resp_json)
                     {
                         for (idx, key) in whole_line_keys.into_iter().enumerate() {
@@ -812,10 +915,11 @@ impl GlimpseViewer {
                         file_name: fname.clone(),
                         left_context: left_ctx,
                         max_lines: Some(4),
+                        dark_mode,
                     };
                     if let Ok(req_json) = serde_json::to_string(&req)
                         && let Ok(Some(resp_json)) =
-                            worker.call_capability(&cap_name, None, &req_json)
+                            worker.call_capability(&cap_name, None, &req_json, &render_ctx)
                         && let Ok(resp) = serde_json::from_str::<HighlightResponse>(&resp_json)
                     {
                         let styles = resp
@@ -1090,6 +1194,7 @@ impl GlimpseViewer {
 
         let worker = Arc::clone(&self.worker);
         let gen_id = self.decode_generation;
+        let render_ctx = self.render_context();
 
         cx.spawn_in(window, async move |weak_self, cx| {
             let p_bg = path.clone();
@@ -1102,6 +1207,7 @@ impl GlimpseViewer {
                         session_state.as_deref(),
                         &event_id,
                         payload.as_deref(),
+                        &render_ctx,
                     )
                 })
                 .await;
@@ -1271,6 +1377,7 @@ impl GlimpseViewer {
         let gen_id = self.decode_generation;
         let pid_bg = plugin_id.clone();
         let cap_bg = capability.clone();
+        let render_ctx = self.render_context();
 
         cx.spawn_in(window, async move |weak_self, cx| {
             let result = cx
@@ -1278,7 +1385,7 @@ impl GlimpseViewer {
                 .spawn(async move {
                     let req_json = serde_json::to_string(&req)?;
                     let resp_json = worker
-                        .call_capability(&cap_bg, Some(&pid_bg), &req_json)?
+                        .call_capability(&cap_bg, Some(&pid_bg), &req_json, &render_ctx)?
                         .ok_or_else(|| {
                             anyhow::anyhow!("capability provider `{pid_bg}` unavailable")
                         })?;
@@ -1472,6 +1579,7 @@ impl GlimpseViewer {
         let worker = Arc::clone(&self.preloader_worker);
         let cache = Arc::clone(&self.cache);
         let gen_ref = Arc::clone(&self.preload_generation);
+        let render_ctx = self.render_context();
 
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(90));
@@ -1479,7 +1587,7 @@ impl GlimpseViewer {
                 if gen_ref.load(Ordering::Relaxed) != gen_id {
                     break;
                 }
-                let _ = open_via_worker_cached(&p, &worker, &cache, 2);
+                let _ = open_via_worker_cached(&p, &worker, &cache, 2, &render_ctx);
             }
         });
     }
@@ -1557,7 +1665,7 @@ fn collect_node_surfaces(
                 );
             }
         }
-        UiNode::Scroll { id, child } => {
+        UiNode::Scroll { id, child, .. } => {
             surface.scroll_handles.entry(id.clone()).or_default();
             collect_node_surfaces(
                 child,

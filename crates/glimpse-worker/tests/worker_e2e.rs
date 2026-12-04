@@ -5,7 +5,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use glimpse_core::UiNode;
+use glimpse_core::{RenderContext, UiNode};
 use glimpse_ipc::{WorkerRequest, WorkerResponse, read_worker_response, write_worker_request};
 
 #[test]
@@ -31,6 +31,7 @@ fn worker_decodes_reloads_and_exits_cleanly_on_shutdown() {
         &WorkerRequest::Open {
             path: sample.clone(),
             max_redirects: 2,
+            context: RenderContext::default(),
         },
     )
     .unwrap();
@@ -109,6 +110,7 @@ fn worker_returns_structured_error_detail_for_missing_file() {
         &WorkerRequest::Open {
             path: missing.clone(),
             max_redirects: 2,
+            context: RenderContext::default(),
         },
     )
     .unwrap();

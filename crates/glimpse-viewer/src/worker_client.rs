@@ -8,7 +8,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
-use glimpse_core::{ErrorSource, HostEffect, PluginView, PreviewErrorInfo};
+use glimpse_core::{ErrorSource, HostEffect, PluginView, PreviewErrorInfo, RenderContext};
 use glimpse_ipc::{
     IpcError, WORKER_PLUGIN_ENTER_MARKER, WORKER_PLUGIN_EXIT_MARKER, WorkerRequest, WorkerResponse,
     read_worker_response, write_worker_request,
@@ -157,10 +157,16 @@ impl WorkerClient {
         }
     }
 
-    pub fn open(&self, path: &Path, max_redirects: u8) -> Result<PluginView> {
+    pub fn open(
+        &self,
+        path: &Path,
+        max_redirects: u8,
+        context: &RenderContext,
+    ) -> Result<PluginView> {
         let req = WorkerRequest::Open {
             path: path.to_path_buf(),
             max_redirects,
+            context: context.clone(),
         };
         match self.request(&req, Some(path))? {
             WorkerResponse::View { view } => Ok(*view),
@@ -171,6 +177,7 @@ impl WorkerClient {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn dispatch(
         &self,
         plugin_id: &str,
@@ -178,6 +185,7 @@ impl WorkerClient {
         session_state: Option<&str>,
         event_id: &str,
         payload: Option<&str>,
+        context: &RenderContext,
     ) -> Result<WorkerDispatchResult> {
         let req = WorkerRequest::Dispatch {
             plugin_id: plugin_id.to_string(),
@@ -185,6 +193,7 @@ impl WorkerClient {
             session_state: session_state.map(str::to_string),
             event_id: event_id.to_string(),
             payload: payload.map(str::to_string),
+            context: context.clone(),
         };
         match self.request(&req, Some(path))? {
             WorkerResponse::View { view } => Ok(WorkerDispatchResult::View(view)),
@@ -207,11 +216,13 @@ impl WorkerClient {
         capability: &str,
         plugin_id: Option<&str>,
         payload_json: &str,
+        context: &RenderContext,
     ) -> Result<Option<String>> {
         let req = WorkerRequest::CallCapability {
             capability: capability.to_string(),
             plugin_id: plugin_id.map(str::to_string),
             payload: payload_json.to_string(),
+            context: context.clone(),
         };
         match self.request(&req, None)? {
             WorkerResponse::Capability { payload } => Ok(payload),

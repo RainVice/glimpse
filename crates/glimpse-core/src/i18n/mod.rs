@@ -231,8 +231,16 @@ pub struct Strings {
     pub toast_plugin_failed: &'static str,
     pub toast_action_failed: &'static str,
     pub toast_language_switched: &'static str,
+    pub toast_theme_switched: &'static str,
+    pub toast_copied_prefix: &'static str,
     pub toast_error_log_copied: &'static str,
     pub toast_open_issue_failed: &'static str,
+
+    // Inspector copy actions
+    pub inspector_copy_all: &'static str,
+    pub inspector_copy_section: &'static str,
+    pub inspector_copy_field: &'static str,
+    pub inspector_copy_url: &'static str,
 
     // Error diagnostic panel & issue routing
     pub error_recovered_title: &'static str,
@@ -277,6 +285,8 @@ pub struct Strings {
     pub prop_folders: &'static str,
     pub prop_files: &'static str,
     pub prop_path: &'static str,
+    pub prop_name: &'static str,
+    pub prop_modified: &'static str,
 
     // System tray strings
     pub tray_header: &'static str,
@@ -285,6 +295,10 @@ pub struct Strings {
     pub tray_ready_body: &'static str,
     pub tray_autostart: &'static str,
     pub tray_plugins: &'static str,
+    pub tray_theme: &'static str,
+    pub tray_theme_system: &'static str,
+    pub tray_theme_light: &'static str,
+    pub tray_theme_dark: &'static str,
     pub tray_language: &'static str,
     pub tray_lang_system: &'static str,
     pub tray_quit: &'static str,
@@ -322,6 +336,8 @@ impl Strings {
             "Folders" => self.prop_folders,
             "Files" => self.prop_files,
             "Path" => self.prop_path,
+            "Name" => self.prop_name,
+            "Modified" => self.prop_modified,
             other => other,
         }
     }

@@ -1,5 +1,7 @@
 /// Opaque RGB surface color matching the GPUI checkerboard light tile (`#F5F6F8`).
 pub const CHECKERBOARD_BG_RGBA: (u8, u8, u8, u8) = (0xF5, 0xF6, 0xF8, 255);
+/// Opaque RGB surface color matching the GPUI checkerboard dark tile (`#1E2025`).
+pub const CHECKERBOARD_BG_DARK_RGBA: (u8, u8, u8, u8) = (0x1E, 0x20, 0x25, 255);
 
 /// Converts a GPUI [`gpui_kit::Hsla`] theme surface color into an opaque `(r, g, b, 255)` tuple
 /// for WebView2/WKWebView `with_background_color` and a matching CSS `#rrggbb` hex string.

@@ -13,12 +13,13 @@ pub use glimpse_core::{
     DetectLanguageRequest, DetectLanguageResponse, Direction, EmbeddedTarget, EventTarget,
     FileProbe, FontAsset, GridCell, GridColumn, GridRow, HeaderItem, HighlightRequest,
     HighlightResponse, HostEffect, IconToken, ImageFormatKind, InlineSpan, InspectorExtractRequest,
-    InspectorExtractResponse, InspectorField, InspectorSection, Justify, ListItem, MediaSource,
-    PluginManifest, PluginPermission, PluginRuntime, PluginView, SegmentOption, SidebarSlot,
-    StatusAlign, StatusItem, StyledSpan, SurfaceStyle, TabItem, TableAlignment, TargetMatchKind,
-    TextSize, TextWeight, UiNode, UiTone, VectorShape, VirtualTextContext, VirtualTextSnapshot,
-    WebFrameSource, WidgetKind, cap, format_bytes, format_epoch_utc, parse_svg_dimensions,
-    parse_svg_viewbox, priority, resolve_local_asset_path, spans_plain_text,
+    InspectorExtractResponse, InspectorField, InspectorSection, Justify, ListItem, Locale,
+    MediaSource, PluginManifest, PluginPermission, PluginRuntime, PluginView, RenderContext,
+    SegmentOption, SidebarSlot, StatusAlign, StatusItem, StyledSpan, SurfaceStyle, TabItem,
+    TableAlignment, TargetMatchKind, TextSize, TextWeight, ThemePreference, UiNode, UiTone,
+    VectorShape, VirtualTextContext, VirtualTextSnapshot, WebFrameSource, WidgetKind, cap,
+    format_bytes, format_epoch_utc, parse_svg_dimensions, parse_svg_viewbox, priority,
+    resolve_local_asset_path, spans_plain_text,
 };
 
 /// C-ABI version exported by `runtime = "native"` (`.dll` / `.dylib` / `.so`) plugins.
@@ -40,6 +41,8 @@ pub enum PluginRequest {
         extension: Option<String>,
         mime: Option<String>,
         is_dir: bool,
+        #[serde(default)]
+        context: RenderContext,
     },
     /// Handle a UI interaction event (`Button`, `Segmented`, `Input`, `DataGrid` sort, `ListItem`, etc.).
     Dispatch {
@@ -47,12 +50,32 @@ pub enum PluginRequest {
         session_state: Option<String>,
         event_id: String,
         payload: Option<String>,
+        #[serde(default)]
+        context: RenderContext,
     },
     /// Serve a stateless shared capability called by the host OR another plugin via the Capability Bus.
     InvokeCapability {
         capability: String,
         payload: serde_json::Value,
+        #[serde(default)]
+        context: RenderContext,
     },
+}
+
+impl PluginRequest {
+    /// Returns the host-supplied locale & appearance [`RenderContext`] for this request.
+    pub fn context(&self) -> &RenderContext {
+        match self {
+            Self::Open { context, .. }
+            | Self::Dispatch { context, .. }
+            | Self::InvokeCapability { context, .. } => context,
+        }
+    }
+
+    /// Resolves the active host [`Locale`] from `context.locale` (defaulting to English).
+    pub fn locale(&self) -> Locale {
+        Locale::from_tag(&self.context().locale).unwrap_or(Locale::En)
+    }
 }
 
 /// Universal response payload returned by any Glimpse v2 plugin.

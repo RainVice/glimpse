@@ -9,7 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use glimpse_core::{AppConfig, Locale, PreviewCache, WebFrameSource};
+use glimpse_core::{AppConfig, Locale, PreviewCache, ThemePreference, WebFrameSource};
 use glimpse_ipc::DaemonCommand;
 use glimpse_platform::{PlatformBridge, native_platform};
 use gpui_kit::{
@@ -17,6 +17,7 @@ use gpui_kit::{
     component::{
         ActiveTheme,
         input::{InputEvent, InputState},
+        theme::{Theme, ThemeMode},
     },
     *,
 };
@@ -31,9 +32,20 @@ use crate::{
         PRIMARY_WORKER_IDLE_SECS, SearchState, ViewSurfaceState, ViewerPreferences,
     },
     ui_runtime::{SearchMatcher, SearchOptions},
-    webview::{CHECKERBOARD_BG_RGBA, NativeWebViewHost, WebViewTarget, hsla_to_bg_rgba_and_hex},
+    webview::{
+        CHECKERBOARD_BG_DARK_RGBA, CHECKERBOARD_BG_RGBA, NativeWebViewHost, WebViewTarget,
+        hsla_to_bg_rgba_and_hex,
+    },
     worker_client::WorkerClient,
 };
+
+fn resolve_theme_mode(pref: ThemePreference, appearance: WindowAppearance) -> ThemeMode {
+    match pref {
+        ThemePreference::System => ThemeMode::from(appearance),
+        ThemePreference::Light => ThemeMode::Light,
+        ThemePreference::Dark => ThemeMode::Dark,
+    }
+}
 
 impl GlimpseViewer {
     pub fn new(
@@ -48,6 +60,11 @@ impl GlimpseViewer {
         let _ = glimpse_plugin::sync_bundled_plugins_default();
         let config = AppConfig::load();
         let locale = Locale::from_config_or_system(&config);
+        let theme_pref = config.theme;
+        let resolved_mode = resolve_theme_mode(theme_pref, window.appearance());
+        Theme::change(resolved_mode, Some(window), cx);
+        let dark_mode = resolved_mode.is_dark();
+
         let s = locale.strings();
         let worker = Arc::new(WorkerClient::new(PRIMARY_WORKER_IDLE_SECS));
         let preloader_worker = Arc::new(WorkerClient::new(PRELOADER_WORKER_IDLE_SECS));
@@ -77,6 +94,7 @@ impl GlimpseViewer {
                 prefs.topmost,
                 initial_rect,
             );
+            native_platform().set_overlay_dark_mode(raw_hwnd, dark_mode);
             window.bounds_changed(cx);
         }
         #[cfg(not(target_os = "windows"))]
@@ -91,6 +109,7 @@ impl GlimpseViewer {
             } else {
                 native_platform().configure_floating_overlay(raw_hwnd, prefs.topmost);
             }
+            native_platform().set_overlay_dark_mode(raw_hwnd, dark_mode);
         }
 
         let search_input =
@@ -130,6 +149,15 @@ impl GlimpseViewer {
             },
         );
 
+        let appearance_sub = cx.observe_window_appearance(window, |this, window, cx| {
+            if this.theme_pref == ThemePreference::System {
+                let mode = resolve_theme_mode(ThemePreference::System, window.appearance());
+                if this.dark_mode != mode.is_dark() {
+                    this.apply_theme_mode(mode, window, cx, true);
+                }
+            }
+        });
+
         let (remote_img_tx, remote_img_rx) = mpsc::channel();
         let (hl_tx, hl_rx) = mpsc::channel();
         let (paths, current_index) = resolve_navigation_list(initial_paths);
@@ -141,6 +169,8 @@ impl GlimpseViewer {
             focus_handle,
             raw_hwnd,
             locale,
+            theme_pref,
+            dark_mode,
             worker,
             preloader_worker,
             cache,
@@ -194,7 +224,7 @@ impl GlimpseViewer {
             status_notice: None,
             error_info: None,
             error_scroll_handle: ScrollHandle::new(),
-            _subscriptions: vec![search_sub, goto_line_sub],
+            _subscriptions: vec![search_sub, goto_line_sub, appearance_sub],
         };
 
         if !hidden_mode {
@@ -368,7 +398,11 @@ impl GlimpseViewer {
 
         let (theme_bg_rgba, _) = hsla_to_bg_rgba_and_hex(cx.theme().background);
         let bg_rgba = if frame.checkerboard_bg {
-            CHECKERBOARD_BG_RGBA
+            if self.dark_mode {
+                CHECKERBOARD_BG_DARK_RGBA
+            } else {
+                CHECKERBOARD_BG_RGBA
+            }
         } else {
             theme_bg_rgba
         };
@@ -383,6 +417,33 @@ impl GlimpseViewer {
         };
 
         self.webview.sync(window, Some(&target), bounds, bg_rgba);
+    }
+
+    pub fn apply_theme_mode(
+        &mut self,
+        mode: ThemeMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        reload_views: bool,
+    ) {
+        self.dark_mode = mode.is_dark();
+        Theme::change(mode, Some(window), cx);
+        native_platform().set_overlay_dark_mode(self.raw_hwnd, self.dark_mode);
+        self.cache.clear();
+        for vt in self.surface.virtual_texts.values_mut() {
+            vt.viewport_hl_cache.clear();
+            vt.viewport_hl_inflight.clear();
+        }
+        if let Some(emb) = &mut self.embedded {
+            for vt in emb.surface.virtual_texts.values_mut() {
+                vt.viewport_hl_cache.clear();
+                vt.viewport_hl_inflight.clear();
+            }
+        }
+        if reload_views && self.visible {
+            self.reload_active_views_for_context(window, cx);
+        }
+        cx.notify();
     }
 
     pub fn handle_daemon_command(
@@ -466,11 +527,30 @@ impl GlimpseViewer {
                 self.goto_line.input.update(cx, |input, cx| {
                     input.set_placeholder(s.goto_line_placeholder, window, cx);
                 });
+                self.cache.clear();
                 self.status_notice = Some(format!(
                     "{} {}",
                     s.toast_language_switched,
                     self.locale.native_name()
                 ));
+                if self.visible {
+                    self.reload_active_views_for_context(window, cx);
+                }
+                cx.notify();
+                true
+            }
+            DaemonCommand::SetTheme { mode } => {
+                self.theme_pref = mode;
+                let resolved = resolve_theme_mode(mode, window.appearance());
+                let mode_changed = self.dark_mode != resolved.is_dark();
+                let s = self.locale.strings();
+                let label = match mode {
+                    ThemePreference::System => s.tray_theme_system,
+                    ThemePreference::Light => s.tray_theme_light,
+                    ThemePreference::Dark => s.tray_theme_dark,
+                };
+                self.apply_theme_mode(resolved, window, cx, mode_changed);
+                self.status_notice = Some(format!("{} {}", s.toast_theme_switched, label));
                 cx.notify();
                 true
             }

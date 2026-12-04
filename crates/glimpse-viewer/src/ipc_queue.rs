@@ -169,6 +169,7 @@ pub fn open_via_worker_cached(
     worker: &WorkerClient,
     cache: &PreviewCache,
     max_redirects: u8,
+    context: &glimpse_core::RenderContext,
 ) -> anyhow::Result<Arc<PluginView>> {
     let probe = FileProbe::from_path(path)?;
     let key = CacheKey::from_probe(&probe);
@@ -176,7 +177,7 @@ pub fn open_via_worker_cached(
         return Ok(hit);
     }
 
-    let view = Arc::new(worker.open(path, max_redirects)?);
+    let view = Arc::new(worker.open(path, max_redirects, context)?);
     cache.insert(key, view.clone());
     Ok(view)
 }

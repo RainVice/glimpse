@@ -152,4 +152,8 @@ impl PlatformBridge for WindowsPlatform {
     fn set_overlay_topmost(&self, raw_handle: isize, topmost: bool) {
         overlay::set_overlay_topmost(raw_handle, topmost);
     }
+
+    fn set_overlay_dark_mode(&self, raw_handle: isize, dark: bool) {
+        overlay::set_overlay_dark_mode(raw_handle, dark);
+    }
 }
