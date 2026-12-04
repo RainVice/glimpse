@@ -392,8 +392,11 @@ impl GlimpseViewer {
                 disabled,
                 action,
             } => {
-                // Dynamically hydrate live host toggle states with zero plugin hardcoding!
-                let live_active = *active || self.is_action_live_active(action, is_embedded);
+                // Dynamically hydrate live host toggle states (overriding initial plugin `active`
+                // flag so Fit Width / Fit Page / Word Wrap / Minimap deactivate cleanly when changed).
+                let live_active = self
+                    .is_action_live_active(action, is_embedded)
+                    .unwrap_or(*active);
                 let variant = if *primary {
                     islands_primary_variant(cx)
                 } else {
@@ -594,43 +597,46 @@ impl GlimpseViewer {
         }
     }
 
-    fn is_action_live_active(&self, action: &EventTarget, is_embedded: bool) -> bool {
+    fn is_action_live_active(&self, action: &EventTarget, is_embedded: bool) -> Option<bool> {
         match action {
             EventTarget::Host {
                 effect: HostEffect::ToggleWordWrap,
-            } => self.prefs.word_wrap,
+            } => Some(self.prefs.word_wrap),
             EventTarget::Host {
                 effect: HostEffect::ToggleMinimap,
-            } => self.prefs.show_minimap,
+            } => Some(self.prefs.show_minimap),
             EventTarget::Host {
                 effect: HostEffect::MediaToggleCheckerboard { media_id },
-            } => self
-                .surface_for(is_embedded)
-                .media_checkerboards
-                .get(media_id)
-                .copied()
-                .unwrap_or(false),
+            } => Some(
+                self.surface_for(is_embedded)
+                    .media_checkerboards
+                    .get(media_id)
+                    .copied()
+                    .unwrap_or(false),
+            ),
             EventTarget::Host {
                 effect: HostEffect::PageFlowSetFit { flow_id, mode },
-            } => self
-                .surface_for(is_embedded)
-                .page_flows
-                .get(flow_id)
-                .is_some_and(|st| st.effective_fit() == *mode),
+            } => Some(
+                self.surface_for(is_embedded)
+                    .page_flows
+                    .get(flow_id)
+                    .is_some_and(|st| st.effective_fit() == *mode),
+            ),
             EventTarget::Contributor {
                 plugin_id,
                 action_id,
                 ..
-            } => self
-                .surface_for(is_embedded)
-                .virtual_texts
-                .values()
-                .any(|vt| {
-                    vt.overlay.as_ref().is_some_and(|ov| {
-                        ov.plugin_id == *plugin_id && ov.action_id == *action_id && ov.enabled
-                    })
-                }),
-            _ => false,
+            } => Some(
+                self.surface_for(is_embedded)
+                    .virtual_texts
+                    .values()
+                    .any(|vt| {
+                        vt.overlay.as_ref().is_some_and(|ov| {
+                            ov.plugin_id == *plugin_id && ov.action_id == *action_id && ov.enabled
+                        })
+                    }),
+            ),
+            _ => None,
         }
     }
 
@@ -1644,7 +1650,10 @@ impl GlimpseViewer {
         let e_mm = entity.clone();
         let e_mu = entity.clone();
         let e_pfz = entity.clone();
-        let e_pfs = entity;
+        let e_pfs = entity.clone();
+        let e_pfd = entity.clone();
+        let e_pfm = entity.clone();
+        let e_pfu = entity;
 
         UiRenderCallbacks {
             on_dispatch: Rc::new(move |target, window, cx| {
@@ -1752,15 +1761,30 @@ impl GlimpseViewer {
                     }
                 });
             }),
-            on_page_flow_zoom: Rc::new(move |flow_id, dir, _window, cx| {
+            on_page_flow_zoom: Rc::new(move |flow_id, dir, pos, _window, cx| {
                 e_pfz.update(cx, |this, cx| {
-                    this.adjust_page_flow_zoom(is_embedded, &flow_id, dir, cx);
+                    this.adjust_page_flow_zoom(is_embedded, &flow_id, dir, Some(pos), cx);
                 });
             }),
             on_page_flow_scroll: Rc::new(move |_window, cx| {
                 e_pfs.update(cx, |this, cx| {
                     this.last_scroll_activity = Some(std::time::Instant::now());
                     cx.notify();
+                });
+            }),
+            on_page_flow_down: Rc::new(move |flow_id, pos, clicks, _window, cx| {
+                e_pfd.update(cx, |this, cx| {
+                    this.page_flow_mouse_down(is_embedded, &flow_id, pos, clicks, cx);
+                });
+            }),
+            on_page_flow_move: Rc::new(move |_flow_id, pos, _window, cx| {
+                e_pfm.update(cx, |this, cx| {
+                    this.update_active_page_flow_drag(pos, true, cx);
+                });
+            }),
+            on_page_flow_up: Rc::new(move |_flow_id, _window, cx| {
+                e_pfu.update(cx, |this, cx| {
+                    this.end_all_page_flow_drags(cx);
                 });
             }),
         }
@@ -2520,8 +2544,9 @@ impl Render for GlimpseViewer {
             .on_action(cx.listener(Self::on_zoom_out))
             .on_action(cx.listener(Self::on_zoom_reset))
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+                let left_pressed = ev.pressed_button == Some(MouseButton::Left);
                 if let Some(resize) = &this.active_resize {
-                    if ev.pressed_button == Some(MouseButton::Left) {
+                    if left_pressed {
                         let next_w = resize.compute_width(ev.position.x.into());
                         this.pane_widths.insert(resize.pane_id.clone(), next_w);
                         cx.notify();
@@ -2530,6 +2555,7 @@ impl Render for GlimpseViewer {
                         cx.notify();
                     }
                 }
+                this.update_active_page_flow_drag(ev.position, left_pressed, cx);
             }))
             .on_mouse_up(
                 MouseButton::Left,
@@ -2537,6 +2563,7 @@ impl Render for GlimpseViewer {
                     if this.active_resize.take().is_some() {
                         cx.notify();
                     }
+                    this.end_all_page_flow_drags(cx);
                 }),
             )
             .child(header)

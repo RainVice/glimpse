@@ -36,6 +36,7 @@ icon_assets!(
     ExtraIcons,
     [
         Archive,
+        ArrowLeftRight,
         ArrowUpDown,
         ArrowUpToLine,
         Binary,
@@ -60,6 +61,7 @@ icon_assets!(
         LayoutGrid,
         Link,
         Map,
+        Maximize,
         Maximize2,
         Minimize2,
         Minus,

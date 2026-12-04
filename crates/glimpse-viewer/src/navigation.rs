@@ -80,7 +80,7 @@ impl GlimpseViewer {
         let is_embedded = self.embedded.as_ref().is_some_and(|e| e.view.is_some());
         let first_flow_id = self.active_surface().page_flows.keys().next().cloned();
         if let Some(flow_id) = first_flow_id {
-            self.adjust_page_flow_zoom(is_embedded, &flow_id, direction as isize, cx);
+            self.adjust_page_flow_zoom(is_embedded, &flow_id, direction as isize, None, cx);
             return;
         }
 

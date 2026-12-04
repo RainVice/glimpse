@@ -1156,7 +1156,7 @@ impl GlimpseViewer {
                 }
             }
             HostEffect::PageFlowZoom { flow_id, delta } => {
-                self.adjust_page_flow_zoom(is_embedded, &flow_id, delta as isize, cx);
+                self.adjust_page_flow_zoom(is_embedded, &flow_id, delta as isize, None, cx);
             }
             HostEffect::PageFlowSetFit { flow_id, mode } => {
                 self.set_page_flow_fit(is_embedded, &flow_id, mode, cx);
@@ -1695,13 +1695,15 @@ impl GlimpseViewer {
         }
     }
 
-    /// Adjusts zoom directly inside a `UiNode::PageFlow` viewport (`delta == 0` resets to Auto fit)
-    /// while preserving the current reading page with zero plugin worker re-rendering.
+    /// Adjusts zoom directly inside a `UiNode::PageFlow` viewport (`delta == 0` resets to Auto fit),
+    /// anchoring the exact 2D document point under `cursor_pos` (or viewport center when `None`)
+    /// with zero plugin worker re-rendering.
     pub fn adjust_page_flow_zoom(
         &mut self,
         is_embedded: bool,
         flow_id: &str,
         delta: isize,
+        cursor_pos: Option<Point<Pixels>>,
         cx: &mut Context<Self>,
     ) {
         let surf = if is_embedded {
@@ -1717,43 +1719,248 @@ impl GlimpseViewer {
             return;
         };
 
-        let (vp_w, vp_h, old_scroll_y) = if let Some(h) = &handle {
-            let b = h.bounds().size;
-            (b.width.into(), b.height.into(), (-h.offset().y).into())
+        let (bounds_opt, vp_w, vp_h, old_scroll_x, old_scroll_y) = if let Some(h) = &handle {
+            let b = h.bounds();
+            let bw: f32 = b.size.width.into();
+            let bh: f32 = b.size.height.into();
+            (
+                (bw.is_finite() && bw > 64.0 && bh.is_finite() && bh > 64.0).then_some(b),
+                bw,
+                bh,
+                (-h.offset().x).into(),
+                (-h.offset().y).into(),
+            )
         } else {
-            (flow.last_viewport_w, flow.last_viewport_h, 0.0f32)
+            (None, flow.last_viewport_w, flow.last_viewport_h, 0.0, 0.0)
         };
 
-        let old_total_h = flow.recompute_layout(vp_w, vp_h).max(1.0);
-        let center_ratio =
-            ((old_scroll_y + flow.last_viewport_h * 0.40) / old_total_h).clamp(0.0, 1.0);
+        let (old_cw, old_th) = flow.recompute_layout(vp_w, vp_h);
+        let eff_vp_w = flow.last_viewport_w;
+        let eff_vp_h = flow.last_viewport_h;
+        let old_offsets = flow.layout_offsets.clone();
+        let old_ratio = flow.effective_zoom_ratio();
 
+        let (rel_x, rel_y) = if let (Some(pos), Some(b)) = (cursor_pos, bounds_opt) {
+            let bx: f32 = b.origin.x.into();
+            let by: f32 = b.origin.y.into();
+            let mx: f32 = pos.x.into();
+            let my: f32 = pos.y.into();
+            (
+                (mx - bx).clamp(0.0, eff_vp_w),
+                (my - by).clamp(0.0, eff_vp_h),
+            )
+        } else {
+            (eff_vp_w * 0.5, eff_vp_h * 0.40)
+        };
+
+        flow.drag_origin = None;
         if delta == 0 {
             flow.fit_mode = PageFitMode::Auto;
             flow.zoom = 1.0;
         } else {
-            let cur = flow.effective_zoom_ratio();
-            let factor = if delta > 0 { 1.15f32 } else { 1.0 / 1.15f32 };
-            let next = (cur * factor).clamp(PAGE_FLOW_MIN_ZOOM, PAGE_FLOW_MAX_ZOOM);
+            let factor = if delta > 0 { 1.18f32 } else { 1.0 / 1.18f32 };
+            let next = (old_ratio * factor).clamp(PAGE_FLOW_MIN_ZOOM, PAGE_FLOW_MAX_ZOOM);
             // Snap cleanly near 100% for crisp tactile feel.
-            let snapped = if (next - 1.0).abs() < 0.04 { 1.0 } else { next };
+            let snapped = if (next - 1.0).abs() < 0.035 {
+                1.0
+            } else {
+                next
+            };
             flow.fit_mode = PageFitMode::Manual;
             flow.zoom = snapped;
         }
 
-        let new_total_h = flow.recompute_layout(vp_w, vp_h);
+        let (new_cw, new_th) = flow.recompute_layout(vp_w, vp_h);
+        let new_ratio = flow.effective_zoom_ratio();
         if let Some(h) = &handle {
-            let new_scroll_y = (center_ratio * new_total_h - flow.last_viewport_h * 0.40)
-                .clamp(0.0, (new_total_h - flow.last_viewport_h).max(0.0));
-            let new_scroll_x = if flow.fit_mode != PageFitMode::Manual || flow.zoom <= 1.01 {
-                px(0.0)
-            } else {
-                h.offset().x
-            };
-            h.set_offset(point(new_scroll_x, px(-new_scroll_y)));
+            let (new_sx, new_sy) = PageFlowState::compute_anchored_scroll(
+                old_cw,
+                old_th,
+                &old_offsets,
+                old_ratio,
+                old_scroll_x,
+                old_scroll_y,
+                eff_vp_w,
+                eff_vp_h,
+                rel_x,
+                rel_y,
+                new_cw,
+                new_th,
+                &flow.layout_offsets,
+                new_ratio,
+            );
+            h.set_offset(point(px(-new_sx), px(-new_sy)));
         }
         self.last_scroll_activity = Some(Instant::now());
         cx.notify();
+    }
+
+    /// Handles left-button press inside a `PageFlow` viewport: single click starts 2D drag-pan,
+    /// double click toggles comfortably between fit mode and cursor-anchored 175% magnification.
+    pub fn page_flow_mouse_down(
+        &mut self,
+        is_embedded: bool,
+        flow_id: &str,
+        pos: Point<Pixels>,
+        click_count: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let surf = if is_embedded {
+            self.embedded.as_mut().map(|e| &mut e.surface)
+        } else {
+            Some(&mut self.surface)
+        };
+        let Some(sf) = surf else {
+            return;
+        };
+        let handle = sf.scroll_handles.get(flow_id).cloned();
+        let Some(flow) = sf.page_flows.get_mut(flow_id) else {
+            return;
+        };
+
+        if click_count >= 2 {
+            let is_zoomed_in =
+                flow.effective_fit() == PageFitMode::Manual || flow.effective_zoom_ratio() > 1.15;
+            if is_zoomed_in {
+                self.adjust_page_flow_zoom(is_embedded, flow_id, 0, Some(pos), cx);
+            } else {
+                let (bounds_opt, vp_w, vp_h, old_sx, old_sy) = if let Some(h) = &handle {
+                    let b = h.bounds();
+                    let bw: f32 = b.size.width.into();
+                    let bh: f32 = b.size.height.into();
+                    (
+                        (bw.is_finite() && bw > 64.0 && bh.is_finite() && bh > 64.0).then_some(b),
+                        bw,
+                        bh,
+                        (-h.offset().x).into(),
+                        (-h.offset().y).into(),
+                    )
+                } else {
+                    (None, flow.last_viewport_w, flow.last_viewport_h, 0.0, 0.0)
+                };
+                let (old_cw, old_th) = flow.recompute_layout(vp_w, vp_h);
+                let eff_vp_w = flow.last_viewport_w;
+                let eff_vp_h = flow.last_viewport_h;
+                let old_offsets = flow.layout_offsets.clone();
+                let old_ratio = flow.effective_zoom_ratio();
+                let (rel_x, rel_y) = if let Some(b) = bounds_opt {
+                    let bx: f32 = b.origin.x.into();
+                    let by: f32 = b.origin.y.into();
+                    let mx: f32 = pos.x.into();
+                    let my: f32 = pos.y.into();
+                    (
+                        (mx - bx).clamp(0.0, eff_vp_w),
+                        (my - by).clamp(0.0, eff_vp_h),
+                    )
+                } else {
+                    (eff_vp_w * 0.5, eff_vp_h * 0.40)
+                };
+                flow.drag_origin = None;
+                flow.fit_mode = PageFitMode::Manual;
+                flow.zoom = 1.75;
+                let (new_cw, new_th) = flow.recompute_layout(vp_w, vp_h);
+                let new_ratio = flow.effective_zoom_ratio();
+                if let Some(h) = &handle {
+                    let (new_sx, new_sy) = PageFlowState::compute_anchored_scroll(
+                        old_cw,
+                        old_th,
+                        &old_offsets,
+                        old_ratio,
+                        old_sx,
+                        old_sy,
+                        eff_vp_w,
+                        eff_vp_h,
+                        rel_x,
+                        rel_y,
+                        new_cw,
+                        new_th,
+                        &flow.layout_offsets,
+                        new_ratio,
+                    );
+                    h.set_offset(point(px(-new_sx), px(-new_sy)));
+                }
+                self.last_scroll_activity = Some(Instant::now());
+                cx.notify();
+            }
+            return;
+        }
+
+        if let Some(h) = &handle {
+            let b = h.bounds().size;
+            flow.recompute_layout(b.width.into(), b.height.into());
+            let sx: f32 = (-h.offset().x).into();
+            let sy: f32 = (-h.offset().y).into();
+            flow.begin_drag(pos, sx, sy);
+            cx.notify();
+        }
+    }
+
+    /// Updates any active `PageFlow` drag-pan across primary and embedded surfaces (also auto-cancels
+    /// if the left mouse button was released outside the window).
+    pub fn update_active_page_flow_drag(
+        &mut self,
+        pos: Point<Pixels>,
+        left_pressed: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let mut changed = Self::update_surface_page_flow_drag(&mut self.surface, pos, left_pressed);
+        if let Some(emb) = &mut self.embedded {
+            changed |= Self::update_surface_page_flow_drag(&mut emb.surface, pos, left_pressed);
+        }
+        if changed {
+            if left_pressed {
+                self.last_scroll_activity = Some(Instant::now());
+            }
+            cx.notify();
+        }
+    }
+
+    fn update_surface_page_flow_drag(
+        surface: &mut ViewSurfaceState,
+        pos: Point<Pixels>,
+        left_pressed: bool,
+    ) -> bool {
+        let mut changed = false;
+        let flow_ids: Vec<String> = surface.page_flows.keys().cloned().collect();
+        for flow_id in flow_ids {
+            let Some(flow) = surface.page_flows.get_mut(&flow_id) else {
+                continue;
+            };
+            if flow.drag_origin.is_none() {
+                continue;
+            }
+            if !left_pressed {
+                flow.end_drag();
+                changed = true;
+                continue;
+            }
+            if let Some((sx, sy)) = flow.drag_target_scroll(pos)
+                && let Some(h) = surface.scroll_handles.get(&flow_id)
+            {
+                let cur_x: f32 = (-h.offset().x).into();
+                let cur_y: f32 = (-h.offset().y).into();
+                if (sx - cur_x).abs() > 0.25 || (sy - cur_y).abs() > 0.25 {
+                    h.set_offset(point(px(-sx), px(-sy)));
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
+
+    pub fn end_all_page_flow_drags(&mut self, cx: &mut Context<Self>) {
+        let mut changed = false;
+        for flow in self.surface.page_flows.values_mut() {
+            changed |= flow.end_drag();
+        }
+        if let Some(emb) = &mut self.embedded {
+            for flow in emb.surface.page_flows.values_mut() {
+                changed |= flow.end_drag();
+            }
+        }
+        if changed {
+            cx.notify();
+        }
     }
 
     /// Switches fit mode (`FitWidth` / `FitPage` / `Auto`) on a `UiNode::PageFlow` in place.
@@ -1778,6 +1985,7 @@ impl GlimpseViewer {
         };
 
         let cur_page = flow.active_page;
+        flow.drag_origin = None;
         flow.fit_mode = mode;
         flow.zoom = 1.0;
         flow.pending_jump_page = Some(cur_page);

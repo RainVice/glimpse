@@ -34,7 +34,7 @@ use crate::{
             MediaStageCallbacks, PreparedMediaSurface, render_inline_media,
             render_interactive_media_stage,
         },
-        page_flow::{PageFlowState, render_page_flow},
+        page_flow::{PageFlowCallbacks, PageFlowState, render_page_flow},
         rich_text::{
             OpenUrlFn, RichTextStyleOpts, apply_text_size, render_rich_text, render_vector_canvas,
         },
@@ -282,8 +282,12 @@ pub type MediaMouseDownFn =
     Rc<dyn Fn(String, Point<Pixels>, usize, &mut Window, &mut App) + 'static>;
 pub type MediaMouseMoveFn = Rc<dyn Fn(String, Point<Pixels>, &mut Window, &mut App) + 'static>;
 pub type MediaMouseUpFn = Rc<dyn Fn(String, &mut Window, &mut App) + 'static>;
-pub type PageFlowZoomCb = Rc<dyn Fn(String, isize, &mut Window, &mut App) + 'static>;
+pub type PageFlowZoomCb = Rc<dyn Fn(String, isize, Point<Pixels>, &mut Window, &mut App) + 'static>;
 pub type PageFlowScrollCb = Rc<dyn Fn(&mut Window, &mut App) + 'static>;
+pub type PageFlowMouseDownCb =
+    Rc<dyn Fn(String, Point<Pixels>, usize, &mut Window, &mut App) + 'static>;
+pub type PageFlowMouseMoveCb = Rc<dyn Fn(String, Point<Pixels>, &mut Window, &mut App) + 'static>;
+pub type PageFlowMouseUpCb = Rc<dyn Fn(String, &mut Window, &mut App) + 'static>;
 pub type RenderEmbeddedFn<'a> = &'a dyn Fn(&str, &EmbeddedTarget, Option<&str>, &App) -> AnyElement;
 
 pub struct UiRenderCallbacks {
@@ -297,6 +301,9 @@ pub struct UiRenderCallbacks {
     pub on_media_up: MediaMouseUpFn,
     pub on_page_flow_zoom: PageFlowZoomCb,
     pub on_page_flow_scroll: PageFlowScrollCb,
+    pub on_page_flow_down: PageFlowMouseDownCb,
+    pub on_page_flow_move: PageFlowMouseMoveCb,
+    pub on_page_flow_up: PageFlowMouseUpCb,
 }
 
 pub struct UiRenderEnv<'a> {
@@ -931,8 +938,14 @@ pub fn render_ui_node(node: &UiNode, env: &UiRenderEnv<'_>, cx: &App) -> AnyElem
             };
 
             let fid_z = id.clone();
+            let fid_d = id.clone();
+            let fid_m = id.clone();
+            let fid_u = id.clone();
             let cb_zoom = Rc::clone(&env.callbacks.on_page_flow_zoom);
             let cb_scroll = Rc::clone(&env.callbacks.on_page_flow_scroll);
+            let cb_down = Rc::clone(&env.callbacks.on_page_flow_down);
+            let cb_move = Rc::clone(&env.callbacks.on_page_flow_move);
+            let cb_up = Rc::clone(&env.callbacks.on_page_flow_up);
 
             render_page_flow(
                 id,
@@ -943,8 +956,17 @@ pub fn render_ui_node(node: &UiNode, env: &UiRenderEnv<'_>, cx: &App) -> AnyElem
                 env.search,
                 env.active_match_index,
                 |page| resolve_media_surface(&page.id, &page.source, env).0,
-                Box::new(move |dir, w, cx| cb_zoom(fid_z.clone(), dir, w, cx)),
-                Box::new(move |w, cx| cb_scroll(w, cx)),
+                PageFlowCallbacks {
+                    on_wheel_zoom: Box::new(move |dir, pos, w, cx| {
+                        cb_zoom(fid_z.clone(), dir, pos, w, cx)
+                    }),
+                    on_scroll_activity: Box::new(move |w, cx| cb_scroll(w, cx)),
+                    on_mouse_down: Box::new(move |pos, clicks, w, cx| {
+                        cb_down(fid_d.clone(), pos, clicks, w, cx)
+                    }),
+                    on_mouse_move: Box::new(move |pos, w, cx| cb_move(fid_m.clone(), pos, w, cx)),
+                    on_mouse_up: Box::new(move |w, cx| cb_up(fid_u.clone(), w, cx)),
+                },
                 cx,
             )
         }
