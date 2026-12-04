@@ -122,6 +122,8 @@ impl GlimpseViewer {
                         height: *height,
                         stage: &self.surface.image.stage,
                         show_checkerboard: self.prefs.image_checkerboard,
+                        use_webview_svg: self.surface.image.use_webview_svg,
+                        webview_error: self.webview.last_error(),
                         source_note: source_note.as_deref(),
                         strings: s,
                     },

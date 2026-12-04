@@ -11,27 +11,28 @@ use std::{
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
-        mpsc::Receiver,
+        mpsc::{Receiver, RecvTimeoutError},
     },
     time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result};
 use glimpse_core::{
-    AppConfig, RequestId, RequestIdGenerator, absolutize_path, resolve_sibling_binary,
+    AppConfig, RequestId, RequestIdGenerator, absolutize_path, default_plugins_dir,
+    resolve_sibling_binary,
 };
 use glimpse_ipc::{
     DaemonCommand, IpcError, IpcServer, daemon_endpoint, is_endpoint_alive, read_message,
     send_message, viewer_endpoint,
 };
 use glimpse_platform::{HookKey, PlatformBridge, TrayCommand, native_platform};
-use glimpse_plugin::{PluginRegistry, default_plugins_dir};
 use tracing::{debug, info, warn};
 
 const ARROW_DEBOUNCE: Duration = Duration::from_millis(35);
 const SPACE_DEBOUNCE: Duration = Duration::from_millis(90);
 const FOREGROUND_PREWARM_DEBOUNCE: Duration = Duration::from_millis(120);
 const VIEWER_SPAWN_COOLDOWN: Duration = Duration::from_millis(1500);
+const WORKSET_TRIM_IDLE_DELAY: Duration = Duration::from_secs(3);
 
 struct ViewerSupervisor {
     viewer_ep: String,
@@ -170,11 +171,26 @@ fn spawn_keyboard_worker(
             let platform = native_platform();
             let req_gen = RequestIdGenerator::new();
             let mut last_space: Option<Instant> = None;
+            let mut needs_trim = false;
 
             while !shutdown.load(Ordering::Relaxed) {
-                let Ok(key) = rx.recv() else {
-                    break;
+                let key = if needs_trim {
+                    match rx.recv_timeout(WORKSET_TRIM_IDLE_DELAY) {
+                        Ok(k) => k,
+                        Err(RecvTimeoutError::Timeout) => {
+                            platform.trim_working_set();
+                            needs_trim = false;
+                            continue;
+                        }
+                        Err(RecvTimeoutError::Disconnected) => break,
+                    }
+                } else {
+                    match rx.recv() {
+                        Ok(k) => k,
+                        Err(_) => break,
+                    }
                 };
+                needs_trim = true;
 
                 match key {
                     HookKey::Space => {
@@ -252,10 +268,28 @@ fn spawn_foreground_worker(
     std::thread::Builder::new()
         .name("glimpse-fg-worker".to_string())
         .spawn(move || {
+            let platform = native_platform();
+            let mut needs_trim = false;
+
             while !shutdown.load(Ordering::Relaxed) {
-                let Ok(mut in_file_manager) = rx.recv() else {
-                    break;
+                let mut in_file_manager = if needs_trim {
+                    match rx.recv_timeout(WORKSET_TRIM_IDLE_DELAY) {
+                        Ok(v) => v,
+                        Err(RecvTimeoutError::Timeout) => {
+                            platform.trim_working_set();
+                            needs_trim = false;
+                            continue;
+                        }
+                        Err(RecvTimeoutError::Disconnected) => break,
+                    }
+                } else {
+                    match rx.recv() {
+                        Ok(v) => v,
+                        Err(_) => break,
+                    }
                 };
+                needs_trim = true;
+
                 // Drain queued transitions so we act on the latest foreground context.
                 while let Ok(newer) = rx.try_recv() {
                     in_file_manager = newer;
@@ -343,15 +377,12 @@ fn main() -> Result<()> {
         Err(err) => return Err(err.into()),
     };
 
-    let plugin_count = PluginRegistry::load_default().list().len();
-
     info!(
         platform = platform.platform_name(),
         daemon_endpoint = %daemon_ep,
         viewer_endpoint = %viewer_ep,
         idle_exit_secs = config.idle_exit_secs,
         preloader_capacity = config.preloader_capacity,
-        plugins = plugin_count,
         "Glimpse resident service started"
     );
 
@@ -365,13 +396,23 @@ fn main() -> Result<()> {
         info!("native global keyboard hook active");
     }
 
-    // Event-driven context-aware pre-warm: keep ONLY the ~4 MB daemon resident outside
-    // Explorer/Desktop; pre-warm the hidden viewer when entering Explorer/Desktop and
-    // reclaim 100% of GPU/UI memory after leaving.
+    // Event-driven context-aware pre-warm: keep the ultra-lightweight daemon resident and
+    // pre-warm the hidden 0%-CPU viewer when entering Explorer/Desktop for <40ms popups.
     if let Some(fg_rx) = platform.start_foreground_watcher()? {
         spawn_foreground_worker(fg_rx, supervisor.clone(), shutdown.clone())?;
         info!("context-aware foreground watcher active");
     }
+
+    // Release one-time startup/tray initialization pages back to the OS once settled.
+    let trim_shutdown = shutdown.clone();
+    let _ = std::thread::Builder::new()
+        .name("glimpse-startup-trim".to_string())
+        .spawn(move || {
+            std::thread::sleep(Duration::from_millis(1500));
+            if !trim_shutdown.load(Ordering::Relaxed) {
+                native_platform().trim_working_set();
+            }
+        });
 
     let tray_supervisor = supervisor.clone();
     let tray_shutdown = shutdown.clone();
@@ -385,6 +426,7 @@ fn main() -> Result<()> {
                 } else {
                     info!(enabled = next, "updated autostart setting");
                 }
+                p.trim_working_set();
             }
             TrayCommand::OpenPluginsFolder => {
                 let dir = default_plugins_dir();
@@ -394,6 +436,7 @@ fn main() -> Result<()> {
                 if let Err(err) = p.open_with_default(&dir) {
                     warn!(error = %err, path = %dir.display(), "failed to open plugins dir");
                 }
+                p.trim_working_set();
             }
             TrayCommand::SetLanguage(lang_tag) => {
                 let mut cfg = AppConfig::load();
@@ -405,6 +448,7 @@ fn main() -> Result<()> {
                 }
                 let _ = tray_supervisor
                     .send_if_running(&DaemonCommand::SetLocale { tag: cfg.language });
+                p.trim_working_set();
             }
             TrayCommand::Quit => {
                 info!("tray requested quit");

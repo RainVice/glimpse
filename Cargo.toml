@@ -33,7 +33,7 @@ infer = "0.19"
 clap = { version = "4.5", features = ["derive"] }
 regex = "1"
 two-face = { version = "0.5", default-features = false, features = ["syntect-default-fancy"] }
-gpui-kit = "0.12.0"
+gpui-kit = { version = "0.12.0", default-features = false, features = ["gpui-fast", "component", "assets", "x11", "web-threads"] }
 
 # Microkernel plugin host & packaging
 libloading = "0.8"
@@ -77,11 +77,11 @@ glimpse-platform = { path = "crates/glimpse-platform" }
 # Optimize heavy GPUI layout/text dependencies in dev builds for 120fps debugging
 # while keeping proc-macros unoptimized to preserve fast compile times.
 [profile.dev.package]
-gpui-pre = { opt-level = 3 }
+gpui-fast = { opt-level = 3 }
+gpui-fast-platform = { opt-level = 3 }
 gpui-component = { opt-level = 3 }
 gpui-kit = { opt-level = 3 }
 gpui-kit-assets = { opt-level = 3 }
-gpui-pre-platform = { opt-level = 3 }
 taffy = { opt-level = 3 }
 
 [profile.release]

@@ -48,9 +48,6 @@ impl ImageStageState {
     }
 
     pub fn begin_drag(&mut self, pos: Point<Pixels>) -> bool {
-        if self.zoom_percent.is_none() {
-            return false;
-        }
         self.dragging = true;
         self.drag_origin = (pos.x.into(), pos.y.into());
         self.pan_origin = self.pan;
@@ -182,6 +179,8 @@ pub struct ImageViewProps<'a> {
     pub height: Option<u32>,
     pub stage: &'a ImageStageState,
     pub show_checkerboard: bool,
+    pub use_webview_svg: bool,
+    pub webview_error: Option<&'a str>,
     pub source_note: Option<&'a str>,
     pub strings: &'a Strings,
 }
@@ -286,38 +285,50 @@ where
         .on_mouse_move(callbacks.on_drag_move)
         .on_mouse_up(MouseButton::Left, callbacks.on_drag_end);
 
-    if cfg.stage.zoom_percent.is_some() {
-        stage = if cfg.stage.dragging {
-            stage.cursor_grabbing()
-        } else {
-            stage.cursor_grab()
-        };
-    }
+    stage = if cfg.stage.dragging {
+        stage.cursor_grabbing()
+    } else {
+        stage.cursor_grab()
+    };
 
     if cfg.show_checkerboard {
         stage = stage.child(render_checkerboard_canvas());
     }
 
-    let image_el: AnyElement = match (cfg.stage.zoom_percent, cfg.width, cfg.height) {
-        (Some(pct), Some(w), Some(h)) => {
-            let scale = pct as f32 / 100.0;
-            let scaled_w = (w as f32 * scale).max(cfg.min_scaled_dim);
-            let scaled_h = (h as f32 * scale).max(cfg.min_scaled_dim);
-            div()
-                .relative()
-                .left(px(pan_x))
-                .top(px(pan_y))
-                .flex_shrink_0()
-                .child(
-                    img(cfg.image.clone())
-                        .w(px(scaled_w))
-                        .h(px(scaled_h))
-                        .object_fit(ObjectFit::Contain),
-                )
-                .into_any_element()
-        }
-        _ => div()
+    let image_el: AnyElement = if let Some(pct) = cfg.stage.zoom_percent {
+        let (base_w, base_h) = match (cfg.width, cfg.height) {
+            (Some(w), Some(h)) => (w as f32, h as f32),
+            _ => cfg
+                .stage
+                .bounds
+                .get()
+                .map(|b| {
+                    let sw: f32 = b.size.width.into();
+                    let sh: f32 = b.size.height.into();
+                    ((sw - 16.0).max(200.0), (sh - 16.0).max(200.0))
+                })
+                .unwrap_or((800.0, 600.0)),
+        };
+        let scale = pct as f32 / 100.0;
+        let scaled_w = (base_w * scale).max(cfg.min_scaled_dim);
+        let scaled_h = (base_h * scale).max(cfg.min_scaled_dim);
+        div()
             .relative()
+            .left(px(pan_x))
+            .top(px(pan_y))
+            .flex_shrink_0()
+            .child(
+                img(cfg.image.clone())
+                    .w(px(scaled_w))
+                    .h(px(scaled_h))
+                    .object_fit(ObjectFit::Contain),
+            )
+            .into_any_element()
+    } else {
+        div()
+            .relative()
+            .left(px(pan_x))
+            .top(px(pan_y))
             .flex()
             .flex_1()
             .min_w(px(0.0))
@@ -334,7 +345,7 @@ where
                     .size_full()
                     .object_fit(ObjectFit::Contain),
             )
-            .into_any_element(),
+            .into_any_element()
     };
 
     stage.child(image_el)
@@ -352,32 +363,76 @@ where
     FDragMove: Fn(&MouseMoveEvent, &mut Window, &mut App) + 'static,
     FDragEnd: Fn(&MouseUpEvent, &mut Window, &mut App) + 'static,
 {
-    let Some(image) = props.cached_image else {
-        return div()
+    let stage: AnyElement = if props.use_webview_svg {
+        let on_bounds = callbacks.on_bounds;
+        let bounds_probe = canvas(
+            move |bounds, _window, _cx| {
+                on_bounds(bounds);
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .inset_0();
+
+        let mut placeholder = div()
+            .id("svg-webview-stage")
+            .relative()
             .flex()
             .flex_1()
             .min_w(px(0.0))
             .min_h(px(0.0))
+            .w_full()
             .h_full()
             .items_center()
             .justify_center()
-            .child(Label::new(props.strings.image_prepare_error))
-            .into_any_element();
-    };
+            .overflow_hidden()
+            .child(bounds_probe);
 
-    let stage = render_image_stage(
-        StageRenderConfig {
-            id: "image-interactive-stage",
-            image,
-            width: props.width,
-            height: props.height,
-            stage: props.stage,
-            show_checkerboard: props.show_checkerboard,
-            fit_padding: px(8.0),
-            min_scaled_dim: 24.0,
-        },
-        callbacks,
-    );
+        if props.show_checkerboard {
+            placeholder = placeholder.child(render_checkerboard_canvas());
+        }
+        if let Some(err) = props.webview_error {
+            placeholder = placeholder.child(
+                div()
+                    .px_4()
+                    .py_2()
+                    .rounded_lg()
+                    .bg(cx.theme().secondary.opacity(0.85))
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(format!("WebView SVG: {err}")),
+            );
+        }
+        placeholder.into_any_element()
+    } else {
+        let Some(image) = props.cached_image else {
+            return div()
+                .flex()
+                .flex_1()
+                .min_w(px(0.0))
+                .min_h(px(0.0))
+                .h_full()
+                .items_center()
+                .justify_center()
+                .child(Label::new(props.strings.image_prepare_error))
+                .into_any_element();
+        };
+
+        render_image_stage(
+            StageRenderConfig {
+                id: "image-interactive-stage",
+                image,
+                width: props.width,
+                height: props.height,
+                stage: props.stage,
+                show_checkerboard: props.show_checkerboard,
+                fit_padding: px(8.0),
+                min_scaled_dim: 24.0,
+            },
+            callbacks,
+        )
+        .into_any_element()
+    };
 
     let mut wrapper = div()
         .flex()

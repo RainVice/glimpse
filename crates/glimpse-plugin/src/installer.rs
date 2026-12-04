@@ -9,30 +9,7 @@ use glimpse_core::PluginManifest;
 
 use crate::InstalledPlugin;
 
-/// Returns the default per-user directory storing installed Glimpse plugins:
-/// - Windows: `%LOCALAPPDATA%\Glimpse\plugins`
-/// - macOS: `~/Library/Application Support/Glimpse/plugins`
-pub fn default_plugins_dir() -> PathBuf {
-    #[cfg(target_os = "windows")]
-    {
-        if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
-            return PathBuf::from(local_app_data)
-                .join("Glimpse")
-                .join("plugins");
-        }
-    }
-    #[cfg(target_os = "macos")]
-    {
-        if let Ok(home) = std::env::var("HOME") {
-            return PathBuf::from(home)
-                .join("Library")
-                .join("Application Support")
-                .join("Glimpse")
-                .join("plugins");
-        }
-    }
-    std::env::temp_dir().join("glimpse").join("plugins")
-}
+pub use glimpse_core::default_plugins_dir;
 
 /// Returns candidate directories containing official preinstalled plugins shipped
 /// alongside the Glimpse executable (ordered from lowest to highest precedence):

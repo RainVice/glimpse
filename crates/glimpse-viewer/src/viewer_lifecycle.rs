@@ -21,7 +21,9 @@ use gpui_kit::{
 use tracing::info;
 
 use crate::{
-    ipc_queue::{AsyncIpcQueue, extract_raw_window_handle, resolve_navigation_list},
+    ipc_queue::{
+        AsyncIpcQueue, AsyncWakeSignal, extract_raw_window_handle, resolve_navigation_list,
+    },
     state::{
         ContainerTreeState, DocumentSurfaceState, GlimpseViewer, PANE_ARCHIVE_TREE,
         PANE_FOLDER_TREE, PANE_INSPECTOR, PANE_MD_TOC, PANE_PDF_NAV, PRELOADER_WORKER_IDLE_SECS,
@@ -56,6 +58,7 @@ impl GlimpseViewer {
         let raw_hwnd = extract_raw_window_handle(window);
         let prefs = ViewerPreferences::default();
         let in_file_manager = native_platform().is_foreground_file_manager();
+        let maintenance_wake = AsyncWakeSignal::new();
 
         let scale = window.scale_factor();
         let bx: f32 = initial_bounds.origin.x.into();
@@ -78,6 +81,9 @@ impl GlimpseViewer {
                 prefs.topmost,
                 initial_rect,
             );
+            // Synchronize GPUI's cached viewport_size immediately after Win32 SetWindowPos /
+            // SWP_FRAMECHANGED so Frame 1 lays out to exact client bounds (zero right-edge clipping).
+            window.bounds_changed(cx);
         }
         #[cfg(not(target_os = "windows"))]
         {
@@ -87,6 +93,7 @@ impl GlimpseViewer {
                     prefs.topmost,
                     initial_rect,
                 );
+                window.bounds_changed(cx);
             } else {
                 native_platform().configure_floating_overlay(raw_hwnd, prefs.topmost);
             }
@@ -162,6 +169,7 @@ impl GlimpseViewer {
             },
             idle_exit_secs: config.idle_exit_secs,
             last_scroll_activity: None,
+            maintenance_wake: maintenance_wake.clone(),
             paths,
             current_index,
             document: None,
@@ -206,6 +214,7 @@ impl GlimpseViewer {
                 viewer.pending_reveal_gen = Some(1);
                 native_platform()
                     .show_overlay_prepare_transparent(viewer.raw_hwnd, viewer.prefs.topmost);
+                window.bounds_changed(cx);
                 cx.notify();
             }
         }
@@ -244,13 +253,22 @@ impl GlimpseViewer {
 
         // 2. Adaptive UI maintenance loop:
         //    - 16ms during active scrolling, WebView layout sync, or in-flight remote images
-        //    - 50ms when stationary on minimap/PDF views (snaps back to 16ms on first scroll delta)
+        //    - 50ms when stationary on virtualized text/PDF views (snaps back to 16ms on scroll delta)
         //    - 250ms on static visible views (Image, Font, Audio, Table, Hex, Folder, Archive)
-        //    - 500ms while hidden (idle reclaim check)
+        //    - 500ms while hidden ONLY when awaiting WebView idle reap or optional idle_exit_secs
+        //    - PARKED INDEFINITELY (0 timers, 0% CPU) while hidden in resident standby!
         cx.spawn_in(window, async move |weak_self, cx| {
-            let mut next_interval = Duration::from_millis(if hidden_mode { 500 } else { 50 });
+            let mut next_interval = if hidden_mode && config.idle_exit_secs == 0 {
+                None
+            } else {
+                Some(Duration::from_millis(if hidden_mode { 500 } else { 50 }))
+            };
             loop {
-                cx.background_executor().timer(next_interval).await;
+                if let Some(delay) = next_interval {
+                    cx.background_executor().timer(delay).await;
+                } else {
+                    maintenance_wake.wait().await;
+                }
 
                 let tick = weak_self
                     .update_in(cx, |this, window, cx| {
@@ -261,7 +279,7 @@ impl GlimpseViewer {
                         let keep = this.check_idle_exit(cx);
                         (keep, this.maintenance_interval())
                     })
-                    .unwrap_or((false, Duration::from_millis(500)));
+                    .unwrap_or((false, None));
 
                 if !tick.0 {
                     break;
@@ -275,17 +293,22 @@ impl GlimpseViewer {
     }
 
     /// Computes the optimal UI maintenance timer cadence for the current view state so static
-    /// views avoid wasteful 60Hz wakeups while scrollable minimaps/PDFs stay silky smooth.
-    fn maintenance_interval(&self) -> Duration {
+    /// views avoid wasteful 60Hz wakeups while hidden resident standby sleeps with 0 timers / 0% CPU.
+    fn maintenance_interval(&self) -> Option<Duration> {
         if !self.visible {
-            return Duration::from_millis(500);
+            let needs_hidden_timer = self.webview.has_instance()
+                || (self.serve_mode && self.idle_exit_secs > 0 && !self.prefs.pinned);
+            return needs_hidden_timer.then_some(Duration::from_millis(500));
         }
-        if self.surface.rich.pending_remote_images > 0 || self.webview.is_visible() {
-            return Duration::from_millis(16);
+        if self.surface.rich.pending_remote_images > 0
+            || self.webview.is_visible()
+            || self.surface.image.use_webview_svg
+        {
+            return Some(Duration::from_millis(16));
         }
         let active_doc = self.active_doc();
         let needs_scroll_sync = active_doc.is_some_and(|doc| {
-            (self.prefs.show_minimap && self.active_source_text(doc).is_some())
+            self.active_source_text(doc).is_some()
                 || matches!(doc.body, PreviewBody::Pdf { .. })
                 || (matches!(doc.body, PreviewBody::Html { .. })
                     && self.surface.rich.html_mode == HtmlViewMode::WebView)
@@ -294,9 +317,13 @@ impl GlimpseViewer {
             let recently_scrolled = self
                 .last_scroll_activity
                 .is_some_and(|t| t.elapsed() < Duration::from_millis(450));
-            Duration::from_millis(if recently_scrolled { 16 } else { 50 })
+            Some(Duration::from_millis(if recently_scrolled {
+                16
+            } else {
+                50
+            }))
         } else {
-            Duration::from_millis(250)
+            Some(Duration::from_millis(250))
         }
     }
 
@@ -305,15 +332,38 @@ impl GlimpseViewer {
     }
 
     pub fn sync_native_webview(&mut self, window: &Window) {
-        let should_show = self.visible
-            && self.surface.lightbox.is_none()
-            && self.surface.rich.html_mode == HtmlViewMode::WebView
+        if !self.visible || self.surface.lightbox.is_some() {
+            if self.webview.is_visible() {
+                self.webview.hide();
+            }
+            return;
+        }
+
+        // 1. Complex SVG interactive browser stage (Mermaid / <foreignObject> / CSS variables)
+        if self.surface.image.use_webview_svg
+            && matches!(
+                self.active_doc().map(|d| &d.body),
+                Some(PreviewBody::Image { .. })
+            )
+        {
+            if let (Some(bounds), Some(html)) = (
+                self.surface.image.stage.bounds.get(),
+                self.surface.image.webview_svg_html.as_ref(),
+            ) {
+                let target = WebViewTarget::Html(html.clone());
+                self.webview.sync(window, Some(&target), bounds);
+            }
+            return;
+        }
+
+        // 2. HTML / MHTML / .url WebView mode
+        let should_show_html = self.surface.rich.html_mode == HtmlViewMode::WebView
             && matches!(
                 self.active_doc().map(|d| &d.body),
                 Some(PreviewBody::Html { .. })
             );
 
-        if !should_show {
+        if !should_show_html {
             if self.webview.is_visible() {
                 self.webview.hide();
             }
@@ -435,6 +485,9 @@ impl GlimpseViewer {
                         self.idle_since = None;
                     } else if self.idle_since.is_none() {
                         self.idle_since = Some(Instant::now());
+                        if self.idle_exit_secs > 0 {
+                            self.maintenance_wake.notify();
+                        }
                     }
                 }
                 true
@@ -444,6 +497,7 @@ impl GlimpseViewer {
                 self.preloader_worker.shutdown();
                 self.webview.destroy();
                 self.clear_split_preview();
+                self.maintenance_wake.notify();
                 cx.quit();
                 false
             }
@@ -509,12 +563,14 @@ impl GlimpseViewer {
             .update(cx, |input, cx| input.set_value("", window, cx));
 
         self.load_current(window, cx);
+        self.maintenance_wake.notify();
 
         if was_hidden {
             // Show window at alpha=0 first; `Render::render` arms a single post-present reveal
             // callback so frame 1 of the new document is guaranteed drawn before alpha=255.
             self.pending_reveal_gen = Some(reveal_gen);
             native_platform().show_overlay_prepare_transparent(self.raw_hwnd, self.prefs.topmost);
+            window.bounds_changed(cx);
             #[cfg(target_os = "macos")]
             cx.activate(true);
             cx.notify();
@@ -558,11 +614,15 @@ impl GlimpseViewer {
             // Hide pixels immediately (alpha=0); `Render::render` paints 1 spotless blank frame
             // and arms `hide_overlay` right after present so DWM holds zero stale pixels.
             native_platform().hide_overlay_prepare(self.raw_hwnd);
+            if self.webview.has_instance() || self.idle_exit_secs > 0 {
+                self.maintenance_wake.notify();
+            }
             cx.notify();
         } else {
             self.worker.shutdown();
             self.preloader_worker.shutdown();
             self.webview.destroy();
+            self.maintenance_wake.notify();
             cx.quit();
         }
     }
@@ -597,8 +657,8 @@ impl GlimpseViewer {
         cx.notify();
     }
 
-    /// Synchronizes Code Minimap slider and PDF proportional thumbnail viewport frame
-    /// whenever the user wheel-scrolls or drags a native scrollbar.
+    /// Synchronizes virtualized text window, Code Minimap slider, and PDF proportional thumbnail
+    /// viewport frame whenever the user scrolls, resizes, or drags a native scrollbar.
     pub fn sync_scroll_visuals(&mut self, cx: &mut Context<Self>) {
         if !self.visible {
             return;
@@ -607,17 +667,21 @@ impl GlimpseViewer {
             return;
         };
 
-        if self.prefs.show_minimap && self.active_source_text(&doc).is_some() {
+        if self.active_source_text(&doc).is_some() {
             let cur_y: f32 = (-self.surface.text.scroll_handle.offset().y).into();
             let max_y: f32 = self.surface.text.scroll_handle.max_offset().y.into();
-            let vp_h: f32 = self.surface.text.scroll_handle.bounds().size.height.into();
+            let bounds = self.surface.text.scroll_handle.bounds();
+            let vp_h: f32 = bounds.size.height.into();
+            let vp_w: f32 = bounds.size.width.into();
             if (cur_y - self.surface.text.last_scroll_y).abs() > 0.5
                 || (max_y - self.surface.text.last_max_scroll_y).abs() > 0.5
                 || (vp_h - self.surface.text.last_viewport_h).abs() > 0.5
+                || (vp_w - self.surface.text.last_viewport_w).abs() > 0.5
             {
                 self.surface.text.last_scroll_y = cur_y;
                 self.surface.text.last_max_scroll_y = max_y;
                 self.surface.text.last_viewport_h = vp_h;
+                self.surface.text.last_viewport_w = vp_w;
                 self.last_scroll_activity = Some(Instant::now());
                 cx.notify();
             }

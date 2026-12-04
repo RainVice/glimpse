@@ -15,6 +15,7 @@ use glimpse_core::{DirectoryEntry, Locale, PreviewCache, PreviewDocument};
 use gpui_kit::{base::TextSelectionHandle, component::input::InputState, *};
 
 use crate::{
+    ipc_queue::AsyncWakeSignal,
     islands::ActivePaneResize,
     views::{
         SearchMatcher, SearchOptions, archive_view::CachedArchiveTree, html_view::HtmlViewMode,
@@ -54,6 +55,8 @@ pub struct ImageSurfaceState {
     pub cached_image: Option<Arc<Image>>,
     pub stage: ImageStageState,
     pub rotation_quarters: u8,
+    pub use_webview_svg: bool,
+    pub webview_svg_html: Option<String>,
 }
 
 pub struct PdfSurfaceState {
@@ -93,6 +96,8 @@ pub struct TextSurfaceState {
     pub last_scroll_y: f32,
     pub last_max_scroll_y: f32,
     pub last_viewport_h: f32,
+    pub last_viewport_w: f32,
+    pub selected_all: bool,
     pub minimap_drag_grab_y: Rc<Cell<Option<f32>>>,
     pub prepared: Option<PreparedTextView>,
 }
@@ -104,6 +109,8 @@ impl Default for TextSurfaceState {
             last_scroll_y: 0.0,
             last_max_scroll_y: 0.0,
             last_viewport_h: 0.0,
+            last_viewport_w: 0.0,
+            selected_all: false,
             minimap_drag_grab_y: Rc::new(Cell::new(None)),
             prepared: None,
         }
@@ -278,6 +285,7 @@ pub struct GlimpseViewer {
     pub idle_since: Option<Instant>,
     pub idle_exit_secs: u64,
     pub last_scroll_activity: Option<Instant>,
+    pub maintenance_wake: Arc<AsyncWakeSignal>,
 
     // Navigation & primary document
     pub paths: Vec<PathBuf>,

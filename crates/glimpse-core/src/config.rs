@@ -9,8 +9,8 @@ pub struct AppConfig {
     #[serde(default)]
     pub language: Option<String>,
     /// Seconds to keep the hidden viewer process alive after the user leaves the
-    /// OS file manager (Explorer/Desktop) before exiting to reclaim 100% of GPU and
-    /// allocator memory back to the OS (`0` disables automatic idle exit).
+    /// OS file manager (Explorer/Desktop) before exiting (`0` = keep resident in
+    /// low-power 0%-CPU standby for instant Spacebar previews).
     #[serde(default = "default_idle_exit_secs")]
     pub idle_exit_secs: u64,
     /// Number of adjacent sibling files cached by the background preloader.
@@ -19,7 +19,7 @@ pub struct AppConfig {
 }
 
 const fn default_idle_exit_secs() -> u64 {
-    20
+    0
 }
 
 const fn default_preloader_capacity() -> usize {

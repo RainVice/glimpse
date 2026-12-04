@@ -448,6 +448,12 @@ impl GlimpseViewer {
                         )
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.prefs.image_checkerboard = !this.prefs.image_checkerboard;
+                            if this.surface.image.use_webview_svg {
+                                this.webview.eval_script(&format!(
+                                    "window.__glimpseSvg && window.__glimpseSvg.setCheckerboard({});",
+                                    this.prefs.image_checkerboard
+                                ));
+                            }
                             cx.notify();
                         })),
                     );
@@ -1081,6 +1087,12 @@ impl Render for GlimpseViewer {
             .on_action(cx.listener(Self::on_zoom_in))
             .on_action(cx.listener(Self::on_zoom_out))
             .on_action(cx.listener(Self::on_zoom_reset))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, _| {
+                    this.surface.text.selected_all = false;
+                }),
+            )
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _window, cx| {
                 if let Some(drag) = this.active_resize {
                     let cur_x: f32 = ev.position.x.into();

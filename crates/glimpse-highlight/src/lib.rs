@@ -20,7 +20,7 @@ use two_face::{
     theme::EmbeddedThemeName,
 };
 
-pub const DEFAULT_MAX_HIGHLIGHT_LINES: usize = 400;
+pub const DEFAULT_MAX_HIGHLIGHT_LINES: usize = 2000;
 
 static SYNTAX_SET: OnceLock<SyntaxSet> = OnceLock::new();
 static HIGHLIGHT_THEME: OnceLock<Theme> = OnceLock::new();

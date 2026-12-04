@@ -81,6 +81,45 @@ impl AsyncIpcQueue {
     }
 }
 
+/// Zero-dependency Waker-driven wake signal allowing the UI maintenance task to park
+/// indefinitely with 0 timers and 0.0% CPU while the viewer sits hidden in standby.
+pub struct AsyncWakeSignal {
+    state: Mutex<(bool, Option<Waker>)>,
+}
+
+impl AsyncWakeSignal {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new((false, None)),
+        })
+    }
+
+    pub fn notify(&self) {
+        let waker = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.0 = true;
+            guard.1.take()
+        };
+        if let Some(w) = waker {
+            w.wake();
+        }
+    }
+
+    pub async fn wait(&self) {
+        std::future::poll_fn(|cx| {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.0 {
+                guard.0 = false;
+                Poll::Ready(())
+            } else {
+                guard.1 = Some(cx.waker().clone());
+                Poll::Pending
+            }
+        })
+        .await
+    }
+}
+
 pub fn spawn_viewer_ipc_listener(server: IpcServer) -> Arc<AsyncIpcQueue> {
     let queue = AsyncIpcQueue::new();
     let tx = queue.clone();

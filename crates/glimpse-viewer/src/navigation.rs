@@ -15,7 +15,7 @@ use crate::{
         SearchMatcher,
         image_view::{IMAGE_ZOOM_STEPS, ImageStageState},
         pdf_view::{PDF_CARD_GAP_Y, PDF_VIEWPORT_PAD_Y, PdfNavTab, pdf_page_card_height},
-        text_view::MAX_RENDERED_LINES,
+        text_view::{TEXT_LIST_PAD_Y, TEXT_ROW_HEIGHT_PX},
     },
 };
 
@@ -183,6 +183,13 @@ impl GlimpseViewer {
             .image
             .stage
             .zoom_at(img_w, img_h, direction, cursor_pos);
+        if self.surface.image.use_webview_svg
+            && let Some(pct) = self.surface.image.stage.zoom_percent
+        {
+            self.webview.eval_script(&format!(
+                "window.__glimpseSvg && window.__glimpseSvg.setZoomPercent({pct});"
+            ));
+        }
         cx.notify();
     }
 
@@ -203,6 +210,10 @@ impl GlimpseViewer {
     pub fn reset_zoom(&mut self, cx: &mut Context<Self>) {
         self.surface.image.stage.reset();
         self.surface.pdf.zoom_percent = None;
+        if self.surface.image.use_webview_svg {
+            self.webview
+                .eval_script("window.__glimpseSvg && window.__glimpseSvg.reset();");
+        }
         cx.notify();
     }
 
@@ -314,14 +325,26 @@ impl GlimpseViewer {
     }
 
     pub fn copy_current(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
-        // 1. If the user dragged a text selection, copy the exact selected text first!
+        // 1. If user triggered Ctrl+A on a virtualized source text document, copy the full text
+        //    rather than only the currently mounted virtual viewport lines.
+        if self.surface.text.selected_all
+            && let Some(doc) = self.active_doc().cloned()
+            && let Some((content, _)) = self.active_source_text(&doc)
+        {
+            cx.write_to_clipboard(ClipboardItem::new_string(content.to_string()));
+            self.status_notice = Some(self.locale.strings().toast_text_copied.into());
+            cx.notify();
+            return;
+        }
+
+        // 2. If the user dragged a text selection, copy the exact selected text first!
         if let Some(win) = window
             && self.copy_selected_text(win, cx)
         {
             return;
         }
 
-        // 2. If the image Lightbox is open, copy the lightbox image
+        // 3. If the image Lightbox is open, copy the lightbox image
         if let Some(lb) = &self.surface.lightbox {
             cx.write_to_clipboard(ClipboardItem::new_image(lb.image.as_ref()));
             self.status_notice = Some(self.locale.strings().toast_image_copied.into());
@@ -329,7 +352,7 @@ impl GlimpseViewer {
             return;
         }
 
-        // 3. If the Error Diagnostic Panel is displayed, copy the Markdown diagnostic report
+        // 4. If the Error Diagnostic Panel is displayed, copy the Markdown diagnostic report
         if self.error_info.is_some() {
             self.copy_error_log(cx);
             return;
@@ -430,22 +453,10 @@ impl GlimpseViewer {
         };
 
         let mut positions = Vec::new();
-        if let Some((content, hl_lines)) = self.active_source_text(doc) {
-            if let Some(lines) = hl_lines {
-                for (idx, spans) in lines.iter().take(MAX_RENDERED_LINES).enumerate() {
-                    let mut plain = String::new();
-                    for span in spans {
-                        plain.push_str(&span.text);
-                    }
-                    if self.search.matcher.is_match(&plain) {
-                        positions.push(idx);
-                    }
-                }
-            } else {
-                for (idx, line) in content.lines().take(MAX_RENDERED_LINES).enumerate() {
-                    if self.search.matcher.is_match(line) {
-                        positions.push(idx);
-                    }
+        if let Some((content, _)) = self.active_source_text(doc) {
+            for (idx, line) in content.lines().enumerate() {
+                if self.search.matcher.is_match(line) {
+                    positions.push(idx);
                 }
             }
         } else {
@@ -522,16 +533,23 @@ impl GlimpseViewer {
             return;
         };
 
-        if let Some((content, hl_lines)) = self.active_source_text(doc) {
-            let total_lines = hl_lines
-                .map(|l| l.len().min(MAX_RENDERED_LINES))
-                .unwrap_or_else(|| content.lines().take(MAX_RENDERED_LINES).count());
+        if let Some((content, _)) = self.active_source_text(doc) {
+            let total_lines = self
+                .surface
+                .text
+                .prepared
+                .as_ref()
+                .map(|p| p.lines.len())
+                .unwrap_or_else(|| content.lines().count());
             let max_off: f32 = self.surface.text.scroll_handle.max_offset().y.into();
             if max_off > 1.0 {
                 let vp_h: f32 = self.surface.text.scroll_handle.bounds().size.height.into();
-                let doc_h = vp_h + max_off;
-                let approx_y =
-                    ((target_idx as f32 + 0.5) / total_lines.max(1) as f32).clamp(0.0, 1.0) * doc_h;
+                let approx_y = if !self.prefs.word_wrap {
+                    TEXT_LIST_PAD_Y + (target_idx as f32 + 0.5) * TEXT_ROW_HEIGHT_PX
+                } else {
+                    let doc_h = vp_h + max_off;
+                    ((target_idx as f32 + 0.5) / total_lines.max(1) as f32).clamp(0.0, 1.0) * doc_h
+                };
                 let target_y = (approx_y - vp_h * 0.35).clamp(0.0, max_off);
                 self.surface.text.scroll_handle.set_offset(point(
                     self.surface.text.scroll_handle.offset().x,
@@ -684,6 +702,12 @@ impl GlimpseViewer {
         cx: &mut Context<Self>,
     ) {
         if !self.is_any_text_input_focused(window, cx) {
+            if self
+                .active_doc()
+                .is_some_and(|doc| self.active_source_text(doc).is_some())
+            {
+                self.surface.text.selected_all = true;
+            }
             TextSelection::select_all(window, cx);
             cx.notify();
         }

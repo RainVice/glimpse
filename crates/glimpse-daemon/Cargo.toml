@@ -11,6 +11,5 @@ anyhow.workspace = true
 glimpse-core.workspace = true
 glimpse-ipc.workspace = true
 glimpse-platform.workspace = true
-glimpse-plugin.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true

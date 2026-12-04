@@ -388,9 +388,9 @@ pub fn sniff_image_format_and_dims(bytes: &[u8]) -> Option<(ImageFormat, u32, u3
         let h = i32::from_le_bytes([bytes[22], bytes[23], bytes[24], bytes[25]]).unsigned_abs();
         return Some((ImageFormat::Bmp, w.max(1), h.max(1)));
     }
-    // SVG
-    let head = std::str::from_utf8(&bytes[..bytes.len().min(2048)]).unwrap_or("");
-    if head.trim_start().contains("<svg") {
+    // SVG (UTF-8 chunk-boundary safe and case-insensitive)
+    let head = String::from_utf8_lossy(&bytes[..bytes.len().min(4096)]);
+    if head.to_ascii_lowercase().contains("<svg") {
         let (w, h) = glimpse_core::parse_svg_dimensions(bytes);
         return Some((ImageFormat::Svg, w.unwrap_or(320), h.unwrap_or(80)));
     }

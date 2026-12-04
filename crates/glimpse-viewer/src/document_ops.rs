@@ -5,10 +5,14 @@ use std::{
     sync::{Arc, atomic::Ordering},
 };
 
-use glimpse_core::{CacheKey, FileProbe, MarkdownBlock, PreviewBody, PreviewDocument, StyledSpan};
+use glimpse_core::{
+    CacheKey, FileProbe, ImageFormatKind, MarkdownBlock, PreviewBody, PreviewDocument, StyledSpan,
+    svg_needs_browser_renderer,
+};
 use glimpse_plugin::{default_plugins_dir, install_package};
 use gpui_kit::{
     base::{TextSelection, TextSelectionHandle},
+    component::ActiveTheme,
     *,
 };
 use tracing::warn;
@@ -24,8 +28,9 @@ use crate::{
         image_view::to_gpui_image_format,
         markdown_view::count_markdown_selection_handles,
         pdf_view::PdfNavTab,
-        text_view::{MAX_RENDERED_LINES, PreparedTextView},
+        text_view::{MAX_TEXT_SELECTION_POOL, PreparedTextView},
     },
+    webview::{NativeWebViewHost, build_interactive_svg_html},
 };
 
 impl GlimpseViewer {
@@ -106,12 +111,11 @@ impl GlimpseViewer {
     ) {
         self.surface.selection_handles.clear();
         self.surface.selection_subscriptions.clear();
+        self.surface.text.selected_all = false;
         TextSelection::clear(window, cx);
 
-        let count = if let Some((content, hl_lines)) = self.active_source_text(doc) {
-            hl_lines
-                .map(|l| l.len().min(MAX_RENDERED_LINES))
-                .unwrap_or_else(|| content.lines().take(MAX_RENDERED_LINES).count())
+        let count = if let Some((content, _)) = self.active_source_text(doc) {
+            content.lines().take(MAX_TEXT_SELECTION_POOL).count()
         } else {
             match &doc.body {
                 PreviewBody::Markdown { blocks, .. } | PreviewBody::Html { blocks, .. } => {
@@ -153,6 +157,18 @@ impl GlimpseViewer {
             } => {
                 let img = Image::from_bytes(to_gpui_image_format(*format), encoded_bytes.clone());
                 self.surface.image.cached_image = Some(Arc::new(img));
+                if *format == ImageFormatKind::Svg
+                    && NativeWebViewHost::is_supported()
+                    && svg_needs_browser_renderer(encoded_bytes)
+                {
+                    let is_dark = cx.theme().mode.is_dark();
+                    self.surface.image.use_webview_svg = true;
+                    self.surface.image.webview_svg_html = Some(build_interactive_svg_html(
+                        encoded_bytes,
+                        self.prefs.image_checkerboard,
+                        is_dark,
+                    ));
+                }
             }
             PreviewBody::Pdf {
                 pages, outlines, ..
@@ -639,12 +655,23 @@ impl GlimpseViewer {
         cx.notify();
     }
 
-    /// Rotates the active image clockwise asynchronously off the GPUI UI thread.
+    /// Rotates the active image clockwise (instant JS transform for WebView SVGs; async worker
+    /// decode for raster & GPUI-rendered images).
     pub fn rotate_image_cw(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let next_q = (self.surface.image.rotation_quarters + 1) % 4;
+        if self.surface.image.use_webview_svg {
+            self.surface.image.rotation_quarters = next_q;
+            self.surface.image.stage.reset();
+            self.webview.eval_script(&format!(
+                "window.__glimpseSvg && window.__glimpseSvg.setRotation({});",
+                u32::from(next_q) * 90
+            ));
+            cx.notify();
+            return;
+        }
         let Some(target_path) = self.active_display_path() else {
             return;
         };
-        let next_q = (self.surface.image.rotation_quarters + 1) % 4;
         let action_id = match next_q {
             1 => "rotate_90",
             2 => "rotate_180",

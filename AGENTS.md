@@ -1,0 +1,105 @@
+# Glimpse Engineering Constraints & Agent Guide (`AGENTS.md`)
+
+> This file defines non-negotiable architectural invariants, performance budgets, platform rules, and release workflows for `RainVice/glimpse`. Any contributor or AI coding agent working on this repository **MUST** obey every rule below without exception.
+
+---
+
+## 1. Process Architecture & Resource Budgets
+
+Glimpse uses a strict **3-process microkernel architecture**:
+
+| Process | Binary | Role | Idle Budget |
+| :--- | :--- | :--- | :--- |
+| Resident Daemon | `Glimpse.exe` (`glimpse-daemon`) | Tray icon, global keyboard hook, Explorer/Desktop foreground watcher, IPC router | **0.0% CPU**, **~1.5–3 MB RAM** |
+| Floating Viewer | `bin/glimpse-viewer.exe` (`glimpse-viewer`) | GPUI floating preview overlay (resident warm standby by default: `idle_exit_secs = 0`) | **0.0% CPU**, **~1–2 MB RAM** (when hidden) |
+| Disposable Worker | `bin/glimpse-worker.exe` (`glimpse-worker`) | Loads Format/Inspector plugins + single shared `glimpse-highlight` (`two-face`) instance | Exits after 15s idle (**0 MB**) |
+
+### Hard Rules
+1. **`glimpse-daemon` MUST remain ultra-slim**:
+   - **STRICTLY ZERO** dependency on `gpui-kit`, `glimpse-plugin`, `wasmi`, `zip`, `libloading`, `glimpse-highlight`, or any decoder crate.
+   - Shared lightweight path/config utilities (e.g. `default_plugins_dir()`) belong in `glimpse-core`, never pulled from `glimpse-plugin`.
+   - Call `native_platform().trim_working_set()` after startup settles and once after idle Explorer/tray activity settles (never in a busy polling loop).
+2. **`glimpse-viewer` MUST use `gpui-fast` (NEVER `gpui-pre`)**:
+   - Workspace `Cargo.toml` MUST keep `gpui-kit = { ..., default-features = false, features = ["gpui-fast", "component", "assets", "x11", "web-threads"] }`.
+   - `gpui-pre` runs an unconditional `DwmFlush()` + `RedrawWindow` VSync spin loop even while hidden (~17% CPU). `gpui-fast` parks the VSync thread on a `Condvar` (0.0% idle CPU) and provides accurate initial Win32 placement & safe nested message-pump borrows for WebView2.
+   - While hidden (`!self.visible`) and not awaiting idle exit (`idle_exit_secs == 0`) or WebView reaping, the UI maintenance loop MUST park indefinitely on a Waker (`AsyncWakeSignal`) — **zero periodic timers, zero wakeups, 0% CPU**.
+   - Call `native_platform().trim_working_set()` after hiding completes and after hidden pre-warm settles.
+
+---
+
+## 2. Rendering, Virtual Scrolling & Zero Silent Truncation
+
+1. **NEVER silently drop file content beyond a syntax-highlighting cap**:
+   - `glimpse-highlight::DEFAULT_MAX_HIGHLIGHT_LINES` (currently `2000`) limits only how many lines receive expensive syntax tokenization.
+   - `PreparedTextView::build`, `refresh_search_matches`, and `rebuild_selection_handles` MUST always process **all lines** present in `content`. Lines beyond `highlighted_lines.len()` MUST seamlessly render as plain text.
+   - The only permissible content truncation is the explicit file-size byte cap in the text decoder (which sets `truncated = true` and displays a clear footer notice with total file size).
+2. **TRUE virtual scrolling only — NEVER fake full-DOM line caps**:
+   - Never introduce a hardcoded DOM row cap like `MAX_RENDERED_LINES = 600` over a flat `flex_col`.
+   - Source/text views MUST use windowed virtualization: compute visible `[start_idx..end_idx]` from live `ScrollHandle` offset & viewport dimensions (with small overscan), render top/bottom spacers + visible rows only, and reuse a bounded `TextSelectionHandle` pool (`MAX_TEXT_SELECTION_POOL`).
+   - Virtualization MUST preserve 2D scrollbars, word-wrap toggle, `Ctrl+F` search jumping to any line index, `Ctrl+A`/`Ctrl+C` full-file & drag copy, and frame-exact GPU minimap synchronization.
+3. **Scroll & Minimap Safety**:
+   - NEVER call `f32::clamp(min, max)` without guaranteeing `min.is_finite() && max.is_finite() && min <= max`. Always guard `remaining < MIN_SEG_W` using the exact same constant as the clamp lower bound.
+
+---
+
+## 3. SVG & Image Preview Requirements
+
+1. **UTF-8 Safe SVG Parsing (`glimpse-core::parse_svg_dimensions`)**:
+   - NEVER slice `&bytes[..N]` directly into `std::str::from_utf8` (splitting a multi-byte UTF-8/CJK character causes silent `(None, None)` failures). Always use `from_utf8_lossy` or char-boundary clamping, and parse specifically within the root `<svg ...>` opening tag (`viewBox`, non-percentage `width`/`height`, inline `style`).
+2. **Complex SVG Rendering (`glimpse-core::svg_needs_browser_renderer`)**:
+   - `usvg`/`resvg` drops `<foreignObject>` HTML labels (Mermaid, draw.io, Excalidraw) and turns unresolved `<style>` / CSS variables (`var(--...)`) into solid black rectangles.
+   - Whenever `svg_needs_browser_renderer(bytes)` is `true` and `NativeWebViewHost::is_supported()` is `true`, render the SVG inside the embedded native WebView interactive SVG stage (parsed via `DOMParser('image/svg+xml')`) with:
+     - smooth cursor-anchored wheel zoom (`15%–800%`),
+     - left-drag pan (works even at Fit),
+     - instant 90° clockwise rotation (`window.__glimpseSvg.setRotation`),
+     - transparency checkerboard toggle (`window.__glimpseSvg.setCheckerboard`),
+     - Fit reset (`window.__glimpseSvg.reset`, double-click, or toolbar button).
+3. **Universal Image/SVG Zoom & Pan (`image_view.rs`)**:
+   - Zoom and drag-pan MUST NEVER lock up when `width` or `height` is `None`. Always fall back to stage bounds or `(800, 600)` when computing scaled dimensions.
+
+---
+
+## 4. Windows Floating Overlay & Cold-Start Polish
+
+1. **Zero Transparent Mica Flash**:
+   - On Windows, always create the HWND hidden (`WindowOptions::show = false`), apply `WS_EX_TOOLWINDOW | WS_EX_LAYERED` with `alpha = 0` via `configure_floating_overlay_hidden`, prepare showing at `alpha = 0` via `show_overlay_prepare_transparent`, and restore full opacity via `reveal_overlay_opaque` inside `cx.on_next_frame(...)` only after Frame 1 has presented.
+   - On hide, immediately set `alpha = 0` via `hide_overlay_prepare`, paint 1 spotless blank frame so DWM holds zero stale pixels, then call `hide_overlay` + `trim_working_set()` in `on_next_frame`.
+2. **Cold-Start Layout Bounds Synchronization**:
+   - Whenever `SetWindowPos` / `SWP_FRAMECHANGED` is invoked on the HWND (`configure_floating_overlay_hidden` or before reveal in `show_paths`), ALWAYS call `window.bounds_changed(cx)` immediately afterward so GPUI's `viewport_size` matches the exact Win32 client rect on Frame 1 (prevents right-side header buttons from being clipped until first click).
+3. **No Taskbar Entry / No Focus Steal**:
+   - Preserve `WS_EX_TOOLWINDOW`, `SWP_NOACTIVATE`, and `DWMWCP_ROUND`.
+
+---
+
+## 5. Error Boundary, Diagnostics & Issue Routing
+
+1. **Never Crash on Bad Files or UI Paint Bugs**:
+   - Wrap document rendering and custom `canvas` paint callbacks in `crash_guard::run_error_boundary`.
+   - Maintain the panic hook + crash-marker persistence so even an unrecoverable crash surfaces a structured diagnostic on next preview.
+2. **Structured Error Panel (`error_view.rs`)**:
+   - Display concise summary + collapsible/scrollable full error log.
+   - Provide a **Copy Error Log** button (copies full Markdown report), an **Open as Hex** (`以十六进制查看原文件`) button, and a **Report Issue** button routed automatically by error origin:
+     - Official plugin (`dev.glimpse.*`) → `https://github.com/RainVice/glimpse-plugin/issues/new`
+     - Third-party plugin with `manifest.repository` → `<repository>/issues/new`
+     - Core app / viewer / worker error → `https://github.com/RainVice/glimpse/issues/new`
+
+---
+
+## 6. Verification, Dual-Repo Sync & Release Packaging
+
+1. **Mandatory Pre-Push Checks** (both `glimpse` and `glimpse-plugin`):
+   ```bash
+   cargo test --workspace
+   cargo clippy --workspace --all-targets -- -D warnings
+   ```
+   Keep both 100% green with zero warnings.
+2. **Dual-Repo Sync & Mandatory Plugin Packaging**:
+   - `RainVice/glimpse-plugin` pins `glimpse-core` / `glimpse-plugin-sdk` / `glimpse-plugin` / `glimpse-highlight` to a specific commit `rev` of `RainVice/glimpse`.
+   - `RainVice/glimpse` bundles plugins from `bundled-plugins.json` (`RainVice/glimpse-plugin` @ `main`).
+   - Whenever `glimpse-core` or any plugin changes, ALWAYS execute in exact order:
+     1. Commit & push `RainVice/glimpse` → wait for `CI` green.
+     2. Update pinned `rev` in `glimpse-plugin/Cargo.toml` (if `glimpse-core`/SDK changed), commit & push `RainVice/glimpse-plugin` → wait for `CI` green.
+     3. **ALWAYS trigger `glimpse-plugin`'s `Release Plugins` workflow** (`.github/workflows/release.yml`) so standalone `.glimpseplugin` packages + SHA256 are built and published. **Never skip packaging `glimpse-plugin`.**
+     4. Trigger `glimpse`'s `Release Build` workflow (`.github/workflows/release.yml`) so the Windows installer/portable and macOS DMG ship the freshly updated binaries AND bundled plugins.
+3. **Documentation Integrity**:
+   - Preserve existing unrelated comments and docstrings. Keep changes clean, minimal, and unit-tested.
