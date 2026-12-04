@@ -8,6 +8,7 @@ pub mod i18n;
 pub mod plugin;
 pub mod probe;
 pub mod ui;
+pub mod updates;
 pub mod util;
 
 pub use cache::{CacheKey, PreviewCache};
@@ -36,6 +37,12 @@ pub use ui::{
     PluginView, SegmentOption, SidebarSlot, StatusAlign, StatusItem, StyledSpan, SurfaceStyle,
     TabItem, TableAlignment, TextSize, TextWeight, UiNode, UiTone, VectorShape, WebFrameSource,
     WidgetKind, build_hex_fallback_view, spans_plain_text,
+};
+pub use updates::{
+    AppUpdateManifest, CURRENT_APP_VERSION, DEFAULT_APP_RELEASES_API_URL,
+    DEFAULT_APP_UPDATE_MANIFEST_URL, DEFAULT_PLUGIN_INDEX_URL, PluginManagerTab,
+    PluginRegistryIndex, PluginUpdateInfo, RegistryPluginEntry, ReleaseAsset, compare_semver,
+    current_plugin_target_key, is_prerelease,
 };
 pub use util::{
     absolutize_path, configure_no_window, default_plugins_dir, format_bytes, format_epoch_utc,

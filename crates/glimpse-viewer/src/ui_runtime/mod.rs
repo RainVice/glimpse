@@ -24,7 +24,7 @@ use gpui_kit::{
 use regex::{Regex, RegexBuilder};
 
 use crate::{
-    islands::{ActivePaneResize, ResizeSide, render_internal_split_pane},
+    islands::{ActivePaneResize, IslandPane, ResizeSide, render_island_workspace},
     selectable_text::SelectableText,
     state::ViewSurfaceState,
     ui_runtime::{
@@ -77,6 +77,8 @@ pub const fn map_icon(token: IconToken) -> LucideIcon {
         IconToken::Refresh => LucideIcon::RefreshCw,
         IconToken::Download => LucideIcon::Download,
         IconToken::Check => LucideIcon::Check,
+        IconToken::ArrowUpDown => LucideIcon::ArrowUpDown,
+        IconToken::ChevronsDownUp => LucideIcon::ChevronsDownUp,
     }
 }
 
@@ -359,6 +361,14 @@ pub fn render_ui_node(node: &UiNode, env: &UiRenderEnv<'_>, cx: &App) -> AnyElem
                 SurfaceStyle::Code => {
                     el.bg(Hsla::from(rgb(if is_dark { 0x16181D } else { 0xF6F8FA })))
                 }
+                SurfaceStyle::PanelHeader => el
+                    .w_full()
+                    .h(px(crate::islands::ISLAND_PANEL_HEADER_HEIGHT))
+                    .px_3()
+                    .flex_shrink_0()
+                    .bg(cx.theme().secondary.opacity(0.12))
+                    .border_b_1()
+                    .border_color(cx.theme().border.opacity(0.35)),
                 SurfaceStyle::AccentSoft => el.bg(active_accent_colors(cx).2),
                 SurfaceStyle::WarningSoft => {
                     el.bg(Hsla::from(rgb(if is_dark { 0xFBBF24 } else { 0xD97706 })).opacity(0.14))
@@ -374,7 +384,7 @@ pub fn render_ui_node(node: &UiNode, env: &UiRenderEnv<'_>, cx: &App) -> AnyElem
                 el = el.rounded_lg();
             }
             if *fill {
-                el = el.flex_1().size_full().min_h(px(0.0));
+                el = el.flex_1().w_full().min_h(px(0.0)).overflow_hidden();
             }
             if let Some(mw) = max_width {
                 el = el.w_full().max_w(px(*mw));
@@ -456,13 +466,17 @@ pub fn render_ui_node(node: &UiNode, env: &UiRenderEnv<'_>, cx: &App) -> AnyElem
             let left_el = render_ui_node(left, env, cx);
             let right_el = render_ui_node(right, env, cx);
             let start_resize = Rc::clone(&env.callbacks.on_start_resize);
-            render_internal_split_pane(
-                id.clone(),
-                width,
-                *min_left_width,
-                *max_left_width,
-                left_el,
-                right_el,
+            render_island_workspace(
+                vec![
+                    IslandPane::left_sidebar(
+                        id.clone(),
+                        width,
+                        *min_left_width,
+                        *max_left_width,
+                        left_el,
+                    ),
+                    IslandPane::center(format!("{id}-right"), right_el),
+                ],
                 env.active_resize.map(|r| r.pane_id.as_str()),
                 move |pane_id, w, min_w, max_w, side, sx, window, cx| {
                     start_resize(pane_id, w, min_w, max_w, side, sx, window, cx);
@@ -739,6 +753,7 @@ pub fn render_ui_node(node: &UiNode, env: &UiRenderEnv<'_>, cx: &App) -> AnyElem
             sort_asc,
             striped,
             compact,
+            show_header,
             empty_message,
             on_sort,
         } => {
@@ -759,6 +774,7 @@ pub fn render_ui_node(node: &UiNode, env: &UiRenderEnv<'_>, cx: &App) -> AnyElem
                 *sort_asc,
                 *striped,
                 *compact,
+                *show_header,
                 empty_message.as_deref(),
                 on_sort.as_ref(),
                 selected_cell,

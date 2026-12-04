@@ -110,6 +110,18 @@ Glimpse v2 uses a strict **3-process true microkernel architecture** with **0 fo
      1. Commit & push `RainVice/glimpse` → wait for `CI` green.
      2. Update pinned `rev` in `glimpse-plugin/Cargo.toml`, commit & push `RainVice/glimpse-plugin` → wait for `CI` green.
      3. **ALWAYS trigger `glimpse-plugin`'s `Release Plugins` workflow** (`.github/workflows/release.yml`) so standalone `.glimpseplugin` packages + SHA256 are built and published.
-     4. Trigger `glimpse`'s `Release Build` workflow (`.github/workflows/release.yml`) so the Windows installer/portable and macOS DMG ship the freshly updated binaries AND bundled plugins.
+     4. Trigger `glimpse`'s `Release Build` workflow (`.github/workflows/release.yml`) so the Windows installer (`Glimpse-Setup-x64.exe`), Windows portable (`Glimpse-Portable-x64.zip`), macOS DMG (`Glimpse-macos-arm64.dmg`), `.sha256` files, and `update-manifest.json` are uploaded as **separate** top-level Release assets (never bundled together inside a single archive).
 3. **Documentation Integrity**:
    - Preserve existing unrelated comments and docstrings. Keep changes clean, minimal, and unit-tested.
+
+---
+
+## 7. Permanent JetBrains Islands UI Contract (`DESIGN.md`)
+
+1. **Strict Floating Islands Aesthetic**:
+   - All native GPUI interfaces (preview overlay, split views, sidebars, inspector, and standalone Plugin Manager window) MUST follow [`DESIGN.md`](DESIGN.md): independent `12px`-rounded floating `island_card` surfaces resting on `island_canvas_bg`, separated by `8px` gaps with draggable pill splitters.
+   - **NEVER** replace floating island cards with flat 1px internal divider lines inside one giant card, and **NEVER** nest an `island_card` inside another `island_card`. Top-level `UiNode::Split` and active `EmbeddedPreview` (including embedded `left_sidebar`s such as Markdown TOC / PDF thumbnails) MUST be flattened into sibling top-level `IslandPane` entries.
+   - Every sub-panel header (`DataGrid`, Sidebar TOC, Style A Split Tree `SurfaceStyle::PanelHeader`, Right Inspector) MUST share the unified `34px` height (`ISLAND_PANEL_HEADER_HEIGHT`) and restrained translucent surface.
+2. **Standalone Tool Windows (`--plugins`)**:
+   - Administrative tool UIs such as Plugin Manager & Marketplace MUST run as independent normal desktop windows (`glimpse-viewer --plugins` in its own single-instance process via `manager_endpoint()`), visible in the taskbar, minimizable, non-topmost, unaffected by QuickLook Space/Arrow shortcuts, and exiting cleanly on close to return 100% RAM to the OS.
+

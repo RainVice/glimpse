@@ -220,3 +220,41 @@ pub(super) fn set_overlay_dark_mode(raw_handle: isize, dark: bool) {
         );
     }
 }
+
+pub(super) fn configure_standard_window(raw_handle: isize, dark: bool) {
+    if raw_handle == 0 {
+        return;
+    }
+    let hwnd = HWND(raw_handle as *mut core::ffi::c_void);
+    // SAFETY: Standard top-level desktop window: keeps taskbar visibility, applies Windows 11
+    // rounded corners + DWM dark frame sync, without WS_EX_TOOLWINDOW or topmost forcing.
+    unsafe {
+        let corner = DWMWCP_ROUND;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            (&raw const corner).cast(),
+            std::mem::size_of_val(&corner) as u32,
+        );
+    }
+    set_overlay_dark_mode(raw_handle, dark);
+}
+
+pub(super) fn focus_standard_window(raw_handle: isize) {
+    if raw_handle == 0 {
+        return;
+    }
+    let hwnd = HWND(raw_handle as *mut core::ffi::c_void);
+    // SAFETY: Restores minimized window and brings it to foreground on explicit user action.
+    unsafe {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            IsIconic, SW_RESTORE, SW_SHOW, SetForegroundWindow,
+        };
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        } else {
+            let _ = ShowWindow(hwnd, SW_SHOW);
+        }
+        let _ = SetForegroundWindow(hwnd);
+    }
+}

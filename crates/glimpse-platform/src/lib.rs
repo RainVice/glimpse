@@ -22,9 +22,17 @@ pub enum HookKey {
     Down,
 }
 
-/// Actions triggered from the native OS tray / menu bar icon.
+/// Actions triggered from the native OS tray / menu bar icon or notification clicks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayCommand {
+    /// Download and install the available Glimpse core update immediately.
+    UpdateAppNow,
+    /// Open the standalone Plugin Manager & Marketplace window (`updates_only` focuses the Updates tab).
+    OpenPluginManager {
+        updates_only: bool,
+    },
+    /// Manually trigger a check for both Glimpse core and plugin updates.
+    CheckForUpdates,
     ToggleAutoStart,
     OpenPluginsFolder,
     /// Updates UI color scheme preference (Follow System / Light / Dark).
@@ -32,6 +40,30 @@ pub enum TrayCommand {
     /// `None` = follow OS display language; `Some("zh-CN" | "zh-TW" | "ja" | "en")` = explicit override.
     SetLanguage(Option<&'static str>),
     Quit,
+}
+
+/// Live update status reflected in the system tray icon badge (red dot), tooltip, and context menu.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TrayBadgeState {
+    pub app_update_version: Option<String>,
+    pub plugin_update_count: usize,
+    pub checking: bool,
+    pub downloading_app: bool,
+}
+
+impl TrayBadgeState {
+    pub fn has_updates(&self) -> bool {
+        self.app_update_version.is_some() || self.plugin_update_count > 0
+    }
+}
+
+/// Action executed when the user clicks an OS update notification toast.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TrayNotificationAction {
+    #[default]
+    None,
+    UpdateApp,
+    OpenPluginUpdates,
 }
 
 /// Result of querying the active OS file manager for the user's current selection.
@@ -71,10 +103,29 @@ pub trait PlatformBridge: Send + Sync {
     fn set_autostart(&self, enabled: bool) -> Result<()>;
     fn start_keyboard_hook(&self) -> Result<Option<Receiver<HookKey>>>;
     fn run_tray_loop(&self, on_command: Box<dyn Fn(TrayCommand) + Send + 'static>) -> Result<bool>;
+    /// Updates the system tray icon badge (red dot), tooltip, and dynamic menu state.
+    fn update_tray_state(&self, _state: TrayBadgeState) {}
+    /// Displays a native OS notification tied to the tray icon with an optional click action.
+    fn show_tray_notification(
+        &self,
+        _title: &str,
+        _body: &str,
+        _click_action: TrayNotificationAction,
+    ) {
+    }
+    /// Requests the running system tray loop to exit cleanly (removing its tray icon immediately).
+    fn stop_tray_loop(&self) {}
 
     /// Configures a native preview window as a QuickLook-style floating overlay
     /// (hidden from taskbar, rounded corners, topmost without stealing focus).
     fn configure_floating_overlay(&self, _raw_handle: isize, _topmost: bool) {}
+
+    /// Configures a standalone normal desktop tool window (visible in taskbar, rounded corners,
+    /// DWM dark frame sync — used by the independent Plugin Manager window).
+    fn configure_standard_window(&self, _raw_handle: isize, _dark: bool) {}
+
+    /// Restores (if minimized) and brings a standard desktop window to the foreground.
+    fn focus_standard_window(&self, _raw_handle: isize) {}
 
     /// Configures a preview window as a hidden floating overlay (toolwindow + rounded corners +
     /// alpha=0, WITHOUT showing or activating it) and optionally positions it to `initial_rect`

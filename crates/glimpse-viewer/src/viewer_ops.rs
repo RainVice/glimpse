@@ -1534,11 +1534,16 @@ impl GlimpseViewer {
     pub fn install_plugin_package(&mut self, pkg_path: PathBuf, cx: &mut Context<Self>) {
         let s = self.locale.strings();
         let plugins_dir = glimpse_plugin::default_plugins_dir();
+        // Release any loaded Windows native `.dll` plugin handles before atomic replacement.
+        self.worker.shutdown();
+        self.preloader_worker.shutdown();
         match glimpse_plugin::install_package(&pkg_path, &plugins_dir) {
             Ok(installed) => {
-                self.worker.reload_plugins();
-                self.preloader_worker.reload_plugins();
                 self.cache.clear();
+                let _ = glimpse_ipc::send_message(
+                    &glimpse_ipc::daemon_endpoint(),
+                    &glimpse_ipc::DaemonCommand::RefreshUpdates,
+                );
                 self.status_notice = Some(format!(
                     "{}: {} v{}",
                     s.toast_plugin_installed, installed.manifest.name, installed.manifest.version
@@ -2100,13 +2105,5 @@ fn inject_event_payload(target: &EventTarget, payload: String) -> EventTarget {
 }
 
 fn fetch_remote_image_bytes(url: &str) -> Option<Vec<u8>> {
-    let mut cmd = std::process::Command::new("curl");
-    cmd.args(["-fsSL", "--max-time", "6", "--max-filesize", "8388608", url]);
-    glimpse_core::configure_no_window(&mut cmd);
-    let output = cmd.output().ok()?;
-    if output.status.success() && !output.stdout.is_empty() {
-        Some(output.stdout)
-    } else {
-        None
-    }
+    glimpse_updater::fetch_bytes(url, 8 * 1024 * 1024).ok()
 }

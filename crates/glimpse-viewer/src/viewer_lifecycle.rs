@@ -568,6 +568,22 @@ impl GlimpseViewer {
                 }
                 true
             }
+            DaemonCommand::ReleaseWorkers => {
+                self.worker.shutdown();
+                self.preloader_worker.shutdown();
+                self.cache.clear();
+                true
+            }
+            DaemonCommand::ReloadPlugins => {
+                self.worker.shutdown();
+                self.preloader_worker.shutdown();
+                self.cache.clear();
+                if self.visible {
+                    self.reload_active_views_for_context(window, cx);
+                }
+                true
+            }
+            DaemonCommand::OpenPluginManager { .. } | DaemonCommand::RefreshUpdates => true,
             DaemonCommand::Quit => {
                 self.worker.shutdown();
                 self.preloader_worker.shutdown();

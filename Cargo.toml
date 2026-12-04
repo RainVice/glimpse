@@ -7,6 +7,7 @@ members = [
     "crates/glimpse-plugin",
     "crates/glimpse-plugin-sdk",
     "crates/glimpse-platform",
+    "crates/glimpse-updater",
     "crates/glimpse-worker",
     "crates/glimpse-daemon",
     "crates/glimpse-cli",
@@ -14,7 +15,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0-alpha.1"
+version = "1.0.0-alpha.1"
 edition = "2024"
 rust-version = "1.92"
 license = "MIT OR Apache-2.0"
@@ -31,6 +32,8 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 infer = "0.19"
 clap = { version = "4.5", features = ["derive"] }
 regex = "1"
+sha2 = "0.10"
+ureq = { version = "3", default-features = false, features = ["rustls", "gzip", "socks-proxy", "win-system-proxy"] }
 gpui-kit = { version = "0.12.0", default-features = false, features = ["gpui-fast", "component", "assets", "x11", "web-threads"] }
 
 # Microkernel plugin host & packaging
@@ -72,6 +75,7 @@ glimpse-decoders = { path = "crates/glimpse-decoders" }
 glimpse-plugin = { path = "crates/glimpse-plugin" }
 glimpse-plugin-sdk = { path = "crates/glimpse-plugin-sdk" }
 glimpse-platform = { path = "crates/glimpse-platform" }
+glimpse-updater = { path = "crates/glimpse-updater" }
 
 # Optimize heavy GPUI layout/text dependencies in dev builds for 120fps debugging
 # while keeping proc-macros unoptimized to preserve fast compile times.

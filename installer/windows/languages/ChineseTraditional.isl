@@ -1,0 +1,42 @@
+﻿[LangOptions]
+LanguageName=繁體中文
+LanguageID=$0404
+LanguageCodePage=950
+
+[Messages]
+SetupAppTitle=安裝程式
+SetupWindowTitle=安裝 - %1
+UninstallAppTitle=解除安裝
+UninstallAppFullTitle=%1 解除安裝
+ButtonBack=< 上一步(&B)
+ButtonNext=下一步(&N) >
+ButtonInstall=安裝(&I)
+ButtonOK=確定
+ButtonCancel=取消
+ButtonYes=是(&Y)
+ButtonYesToAll=全是(&A)
+ButtonNo=否(&N)
+ButtonNoToAll=全否(&O)
+ButtonFinish=完成(&F)
+ButtonBrowse=瀏覽(&R)...
+ButtonWizardBrowse=瀏覽(&R)...
+ButtonNewFolder=新增資料夾(&M)
+WizardWelcome=歡迎使用 %1 安裝精靈
+WelcomeLabel1=歡迎使用 [name] 安裝精靈
+WelcomeLabel2=即將把 [name/ver] 安裝到您的電腦。%n%n覆蓋安裝時會自動關閉執行中的 Glimpse 處理程序，無須手動結束。
+ClickNext=點擊「下一步」繼續，或點擊「取消」結束安裝程式。
+WizardSelectDir=選擇目標位置
+SelectDirDesc=您希望將 [name] 安裝到哪裡？
+WizardSelectComponents=選擇元件
+SelectComponentsDesc=您希望安裝哪些元件？
+WizardSelectTasks=選擇附加工作
+SelectTasksDesc=您希望執行哪些附加工作？
+WizardReady=準備安裝
+ReadyLabel1=安裝程式已準備好將 [name] 安裝到您的電腦。
+WizardInstalling=正在安裝
+InstallingLabel=正在將 [name] 安裝到您的電腦，請稍候...
+FinishedHeadingLabel=[name] 安裝完成
+FinishedLabel=[name] 已成功安裝到您的電腦。
+ClickFinish=點擊「完成」結束安裝程式。
+ConfirmUninstall=確定要完全解除安裝 %1 及其所有元件嗎？
+UninstalledAll=%1 已成功從您的電腦移除。

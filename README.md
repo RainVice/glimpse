@@ -18,15 +18,18 @@
 
 ```text
 crates/
-├── glimpse-core        # FileProbe, PreviewDocument IR, CancelToken, Config, i18n, PluginManifest
+├── glimpse-core        # FileProbe, UiNode IR, CancelToken, Config, i18n, SemVer & update models
 ├── glimpse-ipc         # Length-prefixed Named Pipe / Unix Socket IPC protocol
 ├── glimpse-decoders    # Microkernel decoders (.glimpseplugin installer preview & Hex fallback)
 ├── glimpse-plugin      # Lazy manifest registry, .glimpseplugin installer & Native/WASM/RPC host
 ├── glimpse-plugin-sdk  # Public SDK & C-ABI v1 contract for official and community plugins
-├── glimpse-platform    # Windows (windows-rs) & macOS native bridges
-├── glimpse-daemon      # Ultra-lightweight resident tray & keyboard hook daemon
+├── glimpse-platform    # Windows (windows-rs) & macOS native bridges (tray badge, notifications, hooks)
+├── glimpse-updater     # Pure-Rust HTTPS (ureq) + SHA-256 updater & plugin marketplace client
+├── glimpse-worker      # Disposable out-of-process plugin execution sandbox
+├── glimpse-daemon      # Ultra-lightweight resident tray, global hooks & auto-update scheduler
 ├── glimpse-cli         # Command-line entrypoint (`glimpse <path...>`)
-└── glimpse-viewer      # GPUI floating Islands UI preview host (`gpui-kit`)
+└── glimpse-viewer      # GPUI floating Islands UI overlay & standalone Plugin Manager (`--plugins`)
+DESIGN.md               # Permanent JetBrains Islands UI & window separation contract
 bundled-plugins.json    # Declarative list of plugins bundled into Glimpse releases
 ```
 

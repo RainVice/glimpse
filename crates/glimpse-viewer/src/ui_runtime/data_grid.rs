@@ -1,7 +1,15 @@
 use std::rc::Rc;
 
 use glimpse_core::{EventTarget, GridCell, GridColumn, GridRow, TableAlignment};
-use gpui_kit::{base::Scrollbar, component::ActiveTheme, prelude::FluentBuilder as _, *};
+use gpui_kit::{
+    assets::IconName as LucideIcon,
+    base::Scrollbar,
+    component::{ActiveTheme, Icon},
+    prelude::FluentBuilder as _,
+    *,
+};
+
+use crate::islands::ISLAND_PANEL_HEADER_HEIGHT;
 
 use super::{SearchMatcher, active_accent_colors, rich_text::build_inline_spans};
 
@@ -9,9 +17,9 @@ const GRID_OVERSCAN: usize = 12;
 
 /// Renders a generic virtualized multi-column `UiNode::DataGrid` natively in GPUI.
 ///
-/// Powers directory browsers, archive tables, CSV/Excel spreadsheets, and Markdown tables
-/// uniformly with clickable sortable column headers, tree indentation (`row.depth`), cell
-/// selection, search match highlights, and O(1) virtual scrolling.
+/// Powers directory browsers, archive trees, CSV/Excel spreadsheets, and Markdown tables
+/// uniformly with refined Islands column headers, vector sort chevrons, tree indentation
+/// (`row.depth`), cell selection, search match highlights, and O(1) virtual scrolling.
 #[allow(clippy::too_many_arguments)]
 pub fn render_data_grid<FRender, FDispatch, FSelectCell>(
     id: &str,
@@ -21,6 +29,7 @@ pub fn render_data_grid<FRender, FDispatch, FSelectCell>(
     sort_asc: bool,
     striped: bool,
     compact: bool,
+    show_header: bool,
     empty_message: Option<&str>,
     on_sort: Option<&EventTarget>,
     selected_cell: Option<(usize, usize)>,
@@ -39,10 +48,10 @@ where
 {
     let fg = cx.theme().foreground;
     let muted = cx.theme().muted_foreground;
-    let border = cx.theme().border.opacity(0.45);
-    let header_bg = cx.theme().secondary.opacity(0.55);
-    let stripe_bg = cx.theme().secondary.opacity(0.22);
-    let hover_bg = cx.theme().secondary.opacity(0.6);
+    let border = cx.theme().border.opacity(0.35);
+    let header_bg = cx.theme().secondary.opacity(0.12);
+    let stripe_bg = cx.theme().secondary.opacity(0.18);
+    let hover_bg = cx.theme().secondary.opacity(0.5);
     let (accent_base, accent_fg, accent_bg) = active_accent_colors(cx);
     let match_bg = Hsla::from(rgb(0xF59E0B)).opacity(0.12);
     let active_match_bg = Hsla::from(rgb(0xF97316)).opacity(0.22);
@@ -53,78 +62,91 @@ where
     let vp_w: f32 = scroll_handle.bounds().size.width.into();
     let col_widths = compute_responsive_column_widths(columns, vp_w);
 
-    // Sticky column header row (extra right padding reserves space for the vertical scrollbar)
-    let mut header_row = div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .w_full()
-        .min_w(px(0.0))
-        .h(px(30.0))
-        .pl_3()
-        .pr(px(18.0))
-        .gap_2()
-        .flex_shrink_0()
-        .bg(header_bg)
-        .border_b_1()
-        .border_color(border)
-        .text_xs()
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(muted);
+    let render_header = show_header && !columns.is_empty();
+    let header_row = render_header.then(|| {
+        // Unified 34px translucent Islands header bar (replaces clunky solid grey table strip).
+        let mut header = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .w_full()
+            .min_w(px(0.0))
+            .h(px(ISLAND_PANEL_HEADER_HEIGHT))
+            .pl_3()
+            .pr(px(16.0))
+            .gap_2()
+            .flex_shrink_0()
+            .bg(header_bg)
+            .border_b_1()
+            .border_color(border)
+            .text_size(px(11.5))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(muted);
 
-    for (col_idx, col) in columns.iter().enumerate() {
-        let is_sorted = sort_col == Some(col_idx);
-        let arrow = if is_sorted {
-            if sort_asc { " ▲" } else { " ▼" }
-        } else {
-            ""
-        };
-        let label = format!("{}{}", col.label, arrow);
-        let mut cell = apply_col_layout(
-            div()
-                .id(ElementId::Name(format!("grid-{id}-hdr-{col_idx}").into()))
-                .flex()
-                .flex_row()
-                .items_center()
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .truncate()
-                .text_color(if is_sorted { accent_fg } else { muted }),
-            col,
-            col_widths[col_idx],
-        );
+        for (col_idx, col) in columns.iter().enumerate() {
+            let is_sorted = sort_col == Some(col_idx);
+            let mut cell = apply_col_layout(
+                div()
+                    .id(ElementId::Name(format!("grid-{id}-hdr-{col_idx}").into()))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_color(if is_sorted { fg } else { muted }),
+                col,
+                col_widths[col_idx],
+            );
 
-        if col.sortable
-            && let Some(sort_target) = on_sort
-        {
-            let target = with_sort_col_payload(sort_target, col_idx);
-            let cb = Rc::clone(&on_dispatch);
-            cell = cell
-                .cursor_pointer()
-                .rounded_sm()
-                .px_1()
-                .hover(move |s| s.bg(hover_bg))
-                .on_click(move |_, window, cx| {
-                    cb(target.clone(), window, cx);
-                });
+            if col.sortable
+                && let Some(sort_target) = on_sort
+            {
+                let target = with_sort_col_payload(sort_target, col_idx);
+                let cb = Rc::clone(&on_dispatch);
+                cell = cell
+                    .cursor_pointer()
+                    .rounded_md()
+                    .px(px(5.0))
+                    .py(px(3.0))
+                    .hover(move |s| s.bg(hover_bg))
+                    .on_click(move |_, window, cx| {
+                        cb(target.clone(), window, cx);
+                    });
+            }
+
+            cell = cell.child(div().truncate().child(col.label.clone()));
+            if is_sorted {
+                cell = cell.child(
+                    Icon::new(if sort_asc {
+                        LucideIcon::ChevronUp
+                    } else {
+                        LucideIcon::ChevronDown
+                    })
+                    .size(px(12.0))
+                    .text_color(accent_fg)
+                    .flex_shrink_0(),
+                );
+            }
+            header = header.child(cell);
         }
-        header_row = header_row.child(cell.child(label));
-    }
+        header
+    });
 
     if rows.is_empty() {
         return div()
             .flex()
             .flex_col()
             .flex_1()
-            .size_full()
+            .w_full()
             .min_w(px(0.0))
             .min_h(px(0.0))
-            .when(!columns.is_empty(), |d| d.child(header_row))
+            .when_some(header_row, |d, h| d.child(h))
             .child(
                 div()
                     .flex()
                     .flex_1()
-                    .size_full()
+                    .w_full()
                     .items_center()
                     .justify_center()
                     .p_6()
@@ -172,11 +194,11 @@ where
             .min_w(px(0.0))
             .h(px(row_h))
             .pl_3()
-            .pr(px(18.0))
+            .pr(px(16.0))
             .gap_2()
             .flex_shrink_0()
             .border_b_1()
-            .border_color(border.opacity(0.45))
+            .border_color(border.opacity(0.4))
             .text_xs()
             .text_color(fg);
 
@@ -232,7 +254,6 @@ where
                     .px_1();
             }
 
-            // Allow cell selection when row itself is not a navigation/click row.
             if row_data.on_click.is_none() {
                 let grid_id = id.to_string();
                 let sel_cb = Rc::clone(&on_select_cell);
@@ -304,7 +325,7 @@ where
         .flex()
         .flex_col()
         .flex_1()
-        .size_full()
+        .w_full()
         .min_w(px(0.0))
         .min_h(px(0.0))
         .overflow_y_scroll()
@@ -315,17 +336,18 @@ where
         .flex()
         .flex_col()
         .flex_1()
-        .size_full()
+        .w_full()
         .min_w(px(0.0))
         .min_h(px(0.0))
         .overflow_hidden()
-        .when(!columns.is_empty(), |d| d.child(header_row))
+        .when_some(header_row, |d, h| d.child(h))
         .child(
             div()
                 .relative()
                 .flex()
+                .flex_col()
                 .flex_1()
-                .size_full()
+                .w_full()
                 .min_w(px(0.0))
                 .min_h(px(0.0))
                 .overflow_hidden()
@@ -351,15 +373,13 @@ fn compute_responsive_column_widths(columns: &[GridColumn], viewport_w: f32) -> 
         return base;
     }
 
-    // Reserve left/right padding (12 + 18) and inter-column 8px gaps.
     let gaps = columns.len().saturating_sub(1) as f32 * 8.0;
-    let avail = (viewport_w - 30.0 - gaps).max(80.0);
+    let avail = (viewport_w - 28.0 - gaps).max(80.0);
     let total_base: f32 = base.iter().sum();
     if total_base <= avail {
         return base;
     }
 
-    // First relax flexible columns down to a readable 64px floor before proportionally trimming fixed columns.
     let mut out = base;
     let mut excess = total_base - avail;
     for (idx, col) in columns.iter().enumerate() {

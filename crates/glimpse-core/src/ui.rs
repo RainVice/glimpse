@@ -8,6 +8,10 @@ use crate::{CancelToken, FileProbe, format_bytes};
 /// Maximum bytes read by the built-in Hex fallback view.
 pub const MAX_HEX_PREVIEW_BYTES: usize = 64 * 1024;
 
+const fn default_true() -> bool {
+    true
+}
+
 /// Semantic tone token mapped by the host UI engine to active Light/Dark theme colors.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -57,6 +61,8 @@ pub enum IconToken {
     Refresh,
     Download,
     Check,
+    ArrowUpDown,
+    ChevronsDownUp,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -95,6 +101,8 @@ pub enum SurfaceStyle {
     Secondary,
     Card,
     Code,
+    /// Unified 34px translucent Islands sub-panel header (used by Style A split trees & sidebars).
+    PanelHeader,
     AccentSoft,
     WarningSoft,
     DangerSoft,
@@ -763,6 +771,10 @@ pub enum UiNode {
         sort_asc: bool,
         striped: bool,
         compact: bool,
+        /// Show the sticky column header bar (`true` by default; `false` for Style A tree panels
+        /// that render a custom IDE panel header above the grid).
+        #[serde(default = "default_true")]
+        show_header: bool,
         empty_message: Option<String>,
         on_sort: Option<EventTarget>,
     },

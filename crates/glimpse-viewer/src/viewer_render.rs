@@ -6,7 +6,7 @@ use std::{
 
 use glimpse_core::{
     ContextMenuItem, EmbeddedTarget, EventTarget, FileProbe, HeaderItem, HostEffect,
-    InspectorField, InspectorSection, PluginView, StatusAlign, StatusItem, UiTone, format_bytes,
+    InspectorField, InspectorSection, StatusAlign, StatusItem, UiNode, UiTone, format_bytes,
     format_epoch_utc,
 };
 use glimpse_platform::{PlatformBridge, native_platform};
@@ -26,7 +26,7 @@ use gpui_kit::{
 use crate::{
     SelectAllText, ToggleSearch,
     islands::{
-        ActivePaneResize, IslandPane, island_card, render_internal_split_pane,
+        ActivePaneResize, IslandPane, island_canvas_bg, island_card, island_panel_header,
         render_island_workspace,
     },
     navigation::GridCopyMode,
@@ -1067,19 +1067,10 @@ impl GlimpseViewer {
             .collect::<Vec<_>>()
             .join("\n\n");
 
-        let panel_header = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .px_3()
-            .py(px(6.0))
-            .flex_shrink_0()
-            .border_b_1()
-            .border_color(border)
+        let panel_header = island_panel_header(cx)
             .child(
                 div()
-                    .text_xs()
+                    .text_size(px(11.5))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(muted)
                     .child(s.inspector_title),
@@ -1722,9 +1713,9 @@ impl GlimpseViewer {
     }
 
     #[allow(clippy::type_complexity)]
-    fn render_plugin_view_body(
+    fn render_node_in_surface(
         &self,
-        view: &PluginView,
+        node: &UiNode,
         is_embedded: bool,
         cx: &mut Context<Self>,
     ) -> (
@@ -1739,7 +1730,7 @@ impl GlimpseViewer {
         let render_emb =
             |slot_id: &str, target: &EmbeddedTarget, title_override: Option<&str>, app: &App| {
                 if let Some(emb_cbs) = embedded_callbacks.as_ref() {
-                    render_embedded_slot_view(
+                    let (maybe_sb, body) = render_embedded_slot_islands(
                         self,
                         emb_cbs,
                         &embedded_pending_hl,
@@ -1747,7 +1738,23 @@ impl GlimpseViewer {
                         target,
                         title_override,
                         app,
-                    )
+                    );
+                    if let Some(sb_pane) = maybe_sb {
+                        let start_resize = Rc::clone(&emb_cbs.on_start_resize);
+                        render_island_workspace(
+                            vec![
+                                sb_pane,
+                                IslandPane::center(format!("emb-body-{slot_id}"), body),
+                            ],
+                            self.active_resize.as_ref().map(|r| r.pane_id.as_str()),
+                            move |pid, w, min_w, max_w, side, sx, win, cx| {
+                                start_resize(pid, w, min_w, max_w, side, sx, win, cx);
+                            },
+                            app,
+                        )
+                    } else {
+                        body
+                    }
                 } else {
                     div().into_any_element()
                 }
@@ -1777,7 +1784,7 @@ impl GlimpseViewer {
             selection_cursor: Cell::new(0),
         };
 
-        let body_el = render_ui_node(&view.body, &env, cx);
+        let body_el = render_ui_node(node, &env, cx);
         let pending_hl = env.pending_hl_slices.into_inner();
         (body_el, pending_hl, embedded_pending_hl.into_inner())
     }
@@ -1880,15 +1887,14 @@ impl GlimpseViewer {
                     .overflow_hidden();
                 if let Some(title) = &sb.title {
                     sb_col = sb_col.child(
-                        div()
-                            .px_3()
-                            .py_2()
-                            .border_b_1()
-                            .border_color(cx.theme().border.opacity(0.45))
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(muted)
-                            .child(title.clone()),
+                        island_panel_header(cx).child(
+                            div()
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(muted)
+                                .truncate()
+                                .child(title.clone()),
+                        ),
                     );
                 }
                 sb_col = sb_col.child(sb_body);
@@ -1903,9 +1909,94 @@ impl GlimpseViewer {
             }
         }
 
-        // 2. Center preview island (Body + standardized StatusBar)
-        let (body_el, pending_hl, emb_pending_hl) =
-            self.render_plugin_view_body(&primary_view, false, cx);
+        // 2. Top-Level Island Flattening (`DESIGN.md`):
+        //    When the primary body is a `UiNode::Split`, elevate its left pane and any active
+        //    embedded preview's `left_sidebar` (e.g. Markdown TOC / PDF thumbnails) directly into
+        //    sibling top-level floating `IslandPane` cards — zero nested cards, zero flat lines!
+        let mut pending_hl = Vec::new();
+        let mut emb_pending_hl = Vec::new();
+
+        let body_el = match &primary_view.body {
+            UiNode::Split {
+                id,
+                left_width,
+                min_left_width,
+                max_left_width,
+                left,
+                right,
+            } => match right.as_ref() {
+                UiNode::EmbeddedPreview {
+                    slot_id,
+                    target,
+                    title_override,
+                    ..
+                } => {
+                    let is_slot_active = self
+                        .embedded
+                        .as_ref()
+                        .is_some_and(|e| e.slot_id == *slot_id);
+                    if is_slot_active {
+                        let (left_el, phl, ehl) = self.render_node_in_surface(left, false, cx);
+                        pending_hl.extend(phl);
+                        emb_pending_hl.extend(ehl);
+                        let w = self.pane_width(id, *left_width);
+                        panes.push(IslandPane::left_sidebar(
+                            id.clone(),
+                            w,
+                            *min_left_width,
+                            *max_left_width,
+                            left_el,
+                        ));
+
+                        let emb_cbs = self.build_render_callbacks(true, cx);
+                        let emb_hl_cell = RefCell::new(Vec::new());
+                        let (maybe_emb_sb, emb_body) = render_embedded_slot_islands(
+                            self,
+                            &emb_cbs,
+                            &emb_hl_cell,
+                            slot_id,
+                            target,
+                            title_override.as_deref(),
+                            cx,
+                        );
+                        emb_pending_hl.extend(emb_hl_cell.into_inner());
+                        if let Some(sb_pane) = maybe_emb_sb {
+                            panes.push(sb_pane);
+                        }
+                        emb_body
+                    } else {
+                        let (left_el, phl, ehl) = self.render_node_in_surface(left, false, cx);
+                        pending_hl.extend(phl);
+                        emb_pending_hl.extend(ehl);
+                        left_el
+                    }
+                }
+                _ => {
+                    let (left_el, phl1, ehl1) = self.render_node_in_surface(left, false, cx);
+                    let (right_el, phl2, ehl2) = self.render_node_in_surface(right, false, cx);
+                    pending_hl.extend(phl1);
+                    pending_hl.extend(phl2);
+                    emb_pending_hl.extend(ehl1);
+                    emb_pending_hl.extend(ehl2);
+                    let w = self.pane_width(id, *left_width);
+                    panes.push(IslandPane::left_sidebar(
+                        id.clone(),
+                        w,
+                        *min_left_width,
+                        *max_left_width,
+                        left_el,
+                    ));
+                    right_el
+                }
+            },
+            other => {
+                let (el, phl, ehl) = self.render_node_in_surface(other, false, cx);
+                pending_hl.extend(phl);
+                emb_pending_hl.extend(ehl);
+                el
+            }
+        };
+
         if !pending_hl.is_empty() {
             self.request_viewport_highlights(false, pending_hl);
         }
@@ -2110,7 +2201,7 @@ impl GlimpseViewer {
 }
 
 #[allow(clippy::type_complexity)]
-fn render_embedded_slot_view(
+fn render_embedded_slot_islands(
     viewer: &GlimpseViewer,
     callbacks: &UiRenderCallbacks,
     pending_hl_out: &RefCell<Vec<(String, String, (usize, usize, usize))>>,
@@ -2118,35 +2209,41 @@ fn render_embedded_slot_view(
     _target: &EmbeddedTarget,
     title_override: Option<&str>,
     cx: &App,
-) -> AnyElement {
+) -> (Option<IslandPane>, AnyElement) {
     let s = viewer.locale.strings();
     let muted = cx.theme().muted_foreground;
 
     let Some(emb) = &viewer.embedded else {
-        return div()
-            .flex()
-            .flex_1()
-            .size_full()
-            .items_center()
-            .justify_center()
-            .text_sm()
-            .text_color(muted)
-            .child(s.loading_preview)
-            .into_any_element();
+        return (
+            None,
+            div()
+                .flex()
+                .flex_1()
+                .size_full()
+                .items_center()
+                .justify_center()
+                .text_sm()
+                .text_color(muted)
+                .child(s.loading_preview)
+                .into_any_element(),
+        );
     };
 
     if emb.slot_id != slot_id || emb.loading {
         let name = title_override.unwrap_or("…");
-        return div()
-            .flex()
-            .flex_1()
-            .size_full()
-            .items_center()
-            .justify_center()
-            .text_sm()
-            .text_color(muted)
-            .child(format!("{} {name}", s.loading_preview))
-            .into_any_element();
+        return (
+            None,
+            div()
+                .flex()
+                .flex_1()
+                .size_full()
+                .items_center()
+                .justify_center()
+                .text_sm()
+                .text_color(muted)
+                .child(format!("{} {name}", s.loading_preview))
+                .into_any_element(),
+        );
     }
 
     if let Some(err) = &emb.error {
@@ -2158,38 +2255,41 @@ fn render_embedded_slot_view(
         } else {
             0xDC2626
         }));
-        return div()
-            .flex()
-            .flex_col()
-            .flex_1()
-            .size_full()
-            .items_center()
-            .justify_center()
-            .gap_2()
-            .p_6()
-            .child(
-                div()
-                    .text_sm()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(err_color)
-                    .child(if is_sys {
-                        s.error_system_blocked_title
-                    } else {
-                        s.unable_to_preview
-                    }),
-            )
-            .child(
-                div()
-                    .max_w(px(460.0))
-                    .text_xs()
-                    .text_color(muted)
-                    .child(err.summary.clone()),
-            )
-            .into_any_element();
+        return (
+            None,
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .size_full()
+                .items_center()
+                .justify_center()
+                .gap_2()
+                .p_6()
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(err_color)
+                        .child(if is_sys {
+                            s.error_system_blocked_title
+                        } else {
+                            s.unable_to_preview
+                        }),
+                )
+                .child(
+                    div()
+                        .max_w(px(460.0))
+                        .text_xs()
+                        .text_color(muted)
+                        .child(err.summary.clone()),
+                )
+                .into_any_element(),
+        );
     }
 
     let Some(child_view) = emb.view.as_ref() else {
-        return div().into_any_element();
+        return (None, div().into_any_element());
     };
 
     let env = UiRenderEnv {
@@ -2219,9 +2319,9 @@ fn render_embedded_slot_view(
         pending_hl_out.borrow_mut().extend(hl);
     }
 
-    // Render any standardized `left_sidebar` contributed by the embedded plugin (e.g. Markdown TOC
-    // or PDF thumbnails) inside the split preview area, synced with the header sidebar toggle.
-    if let Some(sb) = &child_view.left_sidebar
+    // Elevate any standardized `left_sidebar` contributed by the embedded plugin (e.g. Markdown
+    // TOC or PDF thumbnails) into its own independent floating IslandPane!
+    let sb_pane = if let Some(sb) = &child_view.left_sidebar
         && emb.surface.sidebar_open.unwrap_or(sb.default_open)
     {
         let sb_env = UiRenderEnv {
@@ -2251,43 +2351,36 @@ fn render_embedded_slot_view(
             .flex_1()
             .size_full()
             .min_h(px(0.0))
-            .bg(cx.theme().secondary.opacity(0.22))
             .overflow_hidden();
         if let Some(title) = &sb.title {
             sb_col = sb_col.child(
-                div()
-                    .px_3()
-                    .py_2()
-                    .border_b_1()
-                    .border_color(cx.theme().border.opacity(0.45))
-                    .text_xs()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(muted)
-                    .child(title.clone()),
+                island_panel_header(cx).child(
+                    div()
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(muted)
+                        .truncate()
+                        .child(title.clone()),
+                ),
             );
         }
         sb_col = sb_col.child(sb_body);
 
         let pane_id = format!("emb-{}", sb.id);
-        let default_w = sb.default_width.min(200.0).max(sb.min_width);
+        let default_w = sb.default_width.min(210.0).max(sb.min_width);
         let width = viewer.pane_width(&pane_id, default_w);
-        let start_resize = Rc::clone(&callbacks.on_start_resize);
-        return render_internal_split_pane(
+        Some(IslandPane::left_sidebar(
             pane_id,
             width,
             sb.min_width,
             sb.max_width,
             sb_col.into_any_element(),
-            body_el,
-            viewer.active_resize.as_ref().map(|r| r.pane_id.as_str()),
-            move |pid, w, min_w, max_w, side, sx, win, cx| {
-                start_resize(pid, w, min_w, max_w, side, sx, win, cx);
-            },
-            cx,
-        );
-    }
+        ))
+    } else {
+        None
+    };
 
-    body_el
+    (sb_pane, body_el)
 }
 
 impl Render for GlimpseViewer {
@@ -2354,7 +2447,7 @@ impl Render for GlimpseViewer {
             .size_full()
             .p_2()
             .gap_2()
-            .bg(cx.theme().secondary.opacity(0.68))
+            .bg(island_canvas_bg(cx))
             .on_action(cx.listener(Self::on_input_escape))
             .on_action(cx.listener(Self::on_dismiss))
             .on_action(cx.listener(Self::on_space_dismiss))

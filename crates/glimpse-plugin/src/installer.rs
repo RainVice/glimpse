@@ -3,16 +3,45 @@ use std::{
     fs::{self, File},
     io::{self, Read},
     path::{Component, Path, PathBuf},
+    thread,
+    time::Duration,
 };
 
 use anyhow::{Context, Result, bail};
-use glimpse_core::PluginManifest;
+use glimpse_core::{PluginManifest, compare_semver};
 
 use crate::InstalledPlugin;
 
 pub use glimpse_core::default_plugins_dir;
 
 const BUNDLED_STATE_FILE: &str = ".bundled-state.json";
+
+/// Retries directory removal/rename briefly so freshly terminated `glimpse-worker` processes on
+/// Windows finish releasing native `.dll` handles before atomic replacement.
+fn retry_fs_op<F>(mut op: F) -> io::Result<()>
+where
+    F: FnMut() -> io::Result<()>,
+{
+    let mut last_err = None;
+    for attempt in 0..12 {
+        match op() {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                let retryable = matches!(
+                    err.kind(),
+                    io::ErrorKind::PermissionDenied | io::ErrorKind::WouldBlock
+                ) || err.raw_os_error() == Some(32)
+                    || err.raw_os_error() == Some(5);
+                if !retryable || attempt == 11 {
+                    return Err(err);
+                }
+                last_err = Some(err);
+                thread::sleep(Duration::from_millis(80));
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| io::Error::other("filesystem retry exhausted")))
+}
 
 /// Returns candidate read-only template directories shipping bundled official plugins
 /// (e.g. macOS `Glimpse.app/Contents/Resources/bundled-plugins` or `<app>/bundled-plugins`).
@@ -109,7 +138,6 @@ pub fn sync_bundled_plugins_into(
 
             match state.get(&safe_id).cloned() {
                 None => {
-                    // Never seeded before: copy into user dir unless user already placed one there.
                     if !dest_dir.exists() {
                         copy_plugin_dir_atomic(&src_dir, &dest_dir, user_plugins_dir, &safe_id)?;
                         synced += 1;
@@ -118,12 +146,9 @@ pub fn sync_bundled_plugins_into(
                     changed = true;
                 }
                 Some(prev_seeded_ver) => {
-                    // User intentionally deleted this built-in plugin -> respect uninstall forever!
                     if !dest_dir.exists() {
                         continue;
                     }
-                    // Only upgrade when the app ships a strictly newer bundled version AND it is
-                    // newer than whatever version the user currently has installed.
                     if compare_semver(&bundled_ver, &prev_seeded_ver).is_gt() {
                         let installed_ver = fs::read_to_string(dest_dir.join("manifest.toml"))
                             .ok()
@@ -173,9 +198,9 @@ fn copy_plugin_dir_atomic(
     }
 
     if dest_dir.exists() {
-        fs::remove_dir_all(dest_dir)?;
+        retry_fs_op(|| fs::remove_dir_all(dest_dir))?;
     }
-    fs::rename(&staging_dir, dest_dir)?;
+    retry_fs_op(|| fs::rename(&staging_dir, dest_dir))?;
     Ok(())
 }
 
@@ -192,32 +217,6 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
         }
     }
     Ok(())
-}
-
-fn parse_semver_tuple(ver: &str) -> (u64, u64, u64, String) {
-    let trimmed = ver.trim().trim_start_matches('v');
-    let (core, pre) = match trimmed.split_once('-') {
-        Some((c, p)) => (c, p.to_string()),
-        None => (trimmed, String::new()),
-    };
-    let mut parts = core.split('.').map(|p| p.parse::<u64>().unwrap_or(0));
-    let major = parts.next().unwrap_or(0);
-    let minor = parts.next().unwrap_or(0);
-    let patch = parts.next().unwrap_or(0);
-    (major, minor, patch, pre)
-}
-
-fn compare_semver(a: &str, b: &str) -> std::cmp::Ordering {
-    let (amaj, amin, apat, apre) = parse_semver_tuple(a);
-    let (bmaj, bmin, bpat, bpre) = parse_semver_tuple(b);
-    (amaj, amin, apat).cmp(&(bmaj, bmin, bpat)).then_with(|| {
-        match (apre.is_empty(), bpre.is_empty()) {
-            (true, true) => std::cmp::Ordering::Equal,
-            (true, false) => std::cmp::Ordering::Greater, // 1.0.0 > 1.0.0-alpha
-            (false, true) => std::cmp::Ordering::Less,
-            (false, false) => apre.cmp(&bpre),
-        }
-    })
 }
 
 /// Inspects a `.glimpseplugin` ZIP package and validates its `manifest.toml`
@@ -309,9 +308,9 @@ pub fn install_package(
     }
 
     if target_dir.exists() {
-        fs::remove_dir_all(&target_dir)?;
+        retry_fs_op(|| fs::remove_dir_all(&target_dir))?;
     }
-    fs::rename(&staging_dir, &target_dir)?;
+    retry_fs_op(|| fs::rename(&staging_dir, &target_dir))?;
 
     Ok(InstalledPlugin {
         manifest,
@@ -324,7 +323,7 @@ pub fn uninstall_plugin(plugin_id: &str, plugins_dir: impl AsRef<Path>) -> Resul
     let safe_id = sanitize_plugin_id(plugin_id)?;
     let target_dir = plugins_dir.as_ref().join(&safe_id);
     if target_dir.exists() {
-        fs::remove_dir_all(&target_dir)?;
+        retry_fs_op(|| fs::remove_dir_all(&target_dir))?;
     }
     Ok(())
 }

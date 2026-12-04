@@ -120,8 +120,33 @@ impl PlatformBridge for WindowsPlatform {
         tray::run_tray_loop(on_command)
     }
 
+    fn update_tray_state(&self, state: crate::TrayBadgeState) {
+        tray::update_tray_state(state);
+    }
+
+    fn show_tray_notification(
+        &self,
+        title: &str,
+        body: &str,
+        click_action: crate::TrayNotificationAction,
+    ) {
+        tray::show_tray_notification(title, body, click_action);
+    }
+
+    fn stop_tray_loop(&self) {
+        tray::stop_tray_loop();
+    }
+
     fn configure_floating_overlay(&self, raw_handle: isize, topmost: bool) {
         overlay::configure_floating_overlay(raw_handle, topmost);
+    }
+
+    fn configure_standard_window(&self, raw_handle: isize, dark: bool) {
+        overlay::configure_standard_window(raw_handle, dark);
+    }
+
+    fn focus_standard_window(&self, raw_handle: isize) {
+        overlay::focus_standard_window(raw_handle);
     }
 
     fn configure_floating_overlay_hidden(

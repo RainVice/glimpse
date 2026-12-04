@@ -13,7 +13,7 @@ use glimpse_ipc::{
     IpcError, WORKER_PLUGIN_ENTER_MARKER, WORKER_PLUGIN_EXIT_MARKER, WorkerRequest, WorkerResponse,
     read_worker_response, write_worker_request,
 };
-use tracing::{debug, warn};
+use tracing::debug;
 
 const MAX_STDERR_LINES: usize = 80;
 const MAX_STDERR_LINE_CHARS: usize = 512;
@@ -230,23 +230,6 @@ impl WorkerClient {
                 Err(worker_response_to_error(message, detail, None))
             }
             other => bail!("unexpected worker response for call_capability: {other:?}"),
-        }
-    }
-
-    /// Reloads plugin manifests if a worker process is currently alive (a fresh worker
-    /// spawned later automatically scans the latest unified plugins directory).
-    pub fn reload_plugins(&self) {
-        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(proc) = guard.as_mut() else {
-            return;
-        };
-        if proc.is_exited() {
-            *guard = None;
-            return;
-        }
-        if let Err(err) = proc.send_and_recv(&WorkerRequest::ReloadPlugins) {
-            warn!(error = %err, "worker reload_plugins failed; recycling worker");
-            *guard = None;
         }
     }
 

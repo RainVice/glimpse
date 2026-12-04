@@ -29,6 +29,12 @@ pub struct AppConfig {
     /// Number of adjacent sibling files cached by the background preloader.
     #[serde(default = "default_preloader_capacity")]
     pub preloader_capacity: usize,
+    /// Automatically check for Glimpse and plugin updates in the background.
+    #[serde(default = "default_auto_check_updates")]
+    pub auto_check_updates: bool,
+    /// Optional custom plugin marketplace `index.json` URL override.
+    #[serde(default)]
+    pub plugin_registry_url: Option<String>,
 }
 
 const fn default_idle_exit_secs() -> u64 {
@@ -39,6 +45,10 @@ const fn default_preloader_capacity() -> usize {
     4
 }
 
+const fn default_auto_check_updates() -> bool {
+    true
+}
+
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
@@ -46,6 +56,8 @@ impl Default for AppConfig {
             theme: ThemePreference::System,
             idle_exit_secs: default_idle_exit_secs(),
             preloader_capacity: default_preloader_capacity(),
+            auto_check_updates: default_auto_check_updates(),
+            plugin_registry_url: None,
         }
     }
 }

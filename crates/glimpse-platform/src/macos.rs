@@ -49,4 +49,19 @@ impl PlatformBridge for MacOsPlatform {
     ) -> Result<bool> {
         Ok(false)
     }
+
+    fn show_tray_notification(
+        &self,
+        title: &str,
+        body: &str,
+        _click_action: crate::TrayNotificationAction,
+    ) {
+        let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
+        let script = format!(
+            "display notification \"{}\" with title \"{}\"",
+            esc(body),
+            esc(title)
+        );
+        let _ = Command::new("osascript").args(["-e", &script]).spawn();
+    }
 }

@@ -1,36 +1,49 @@
-use std::sync::{Mutex, OnceLock};
+use std::sync::{
+    Mutex, OnceLock,
+    atomic::{AtomicIsize, Ordering},
+};
 
 use anyhow::Result;
+use glimpse_core::CURRENT_APP_VERSION;
 use windows::Win32::{
     Foundation::{CloseHandle, HWND, LPARAM, LRESULT, POINT, WPARAM},
     System::{LibraryLoader::GetModuleHandleW, Threading::CreateMutexW},
     UI::{
         Shell::{
-            NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE,
-            NOTIFYICONDATAW, Shell_NotifyIconW,
+            NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE, NIM_MODIFY,
+            NIN_BALLOONUSERCLICK, NOTIFYICONDATAW, Shell_NotifyIconW,
         },
         WindowsAndMessaging::{
             AppendMenuW, CreateIconFromResourceEx, CreatePopupMenu, CreateWindowExW,
-            DefWindowProcW, DestroyIcon, DestroyMenu, DispatchMessageW, GetCursorPos, GetMessageW,
-            IDI_APPLICATION, LR_DEFAULTCOLOR, LoadIconW, MF_CHECKED, MF_DISABLED, MF_GRAYED,
-            MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, PostQuitMessage, RegisterClassW,
-            SetForegroundWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TrackPopupMenu, TranslateMessage,
-            WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_COMMAND, WM_DESTROY, WM_RBUTTONUP, WNDCLASSW,
+            DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW,
+            GetCursorPos, GetMessageW, HICON, IDI_APPLICATION, LR_DEFAULTCOLOR, LoadIconW,
+            MF_CHECKED, MF_DISABLED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED,
+            MSG, PostMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow,
+            SetMenuDefaultItem, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TrackPopupMenu, TranslateMessage,
+            WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE, WM_COMMAND, WM_DESTROY,
+            WM_LBUTTONDBLCLK, WM_RBUTTONUP, WNDCLASSW,
         },
     },
 };
 use windows_core::{PCWSTR, w};
 
 use super::autostart::is_autostart_enabled;
-use crate::TrayCommand;
+use crate::{TrayBadgeState, TrayCommand, TrayNotificationAction};
 
 const APP_MUTEX_NAME: PCWSTR = w!("GlimpseSingleInstanceMutex");
 const TRAY_ICON_PNG: &[u8] = include_bytes!("../../../../assets/glimpse-tray-32.png");
+const TRAY_ICON_BADGE_PNG: &[u8] = include_bytes!("../../../../assets/glimpse-tray-32-badge.png");
 
 const WM_TRAY_ICON: u32 = WM_APP + 1;
+const WM_TRAY_SYNC_STATE: u32 = WM_APP + 2;
+const WM_TRAY_NOTIFY: u32 = WM_APP + 3;
+
+const MENU_UPDATE_APP: usize = 1000;
 const MENU_AUTOSTART: usize = 1001;
 const MENU_OPEN_PLUGINS: usize = 1002;
 const MENU_QUIT: usize = 1003;
+const MENU_PLUGIN_MANAGER: usize = 1004;
+const MENU_CHECK_UPDATES: usize = 1005;
 const MENU_LANG_SYSTEM: usize = 1010;
 const MENU_LANG_ZH_CN: usize = 1011;
 const MENU_LANG_ZH_TW: usize = 1012;
@@ -41,7 +54,74 @@ const MENU_THEME_LIGHT: usize = 1021;
 const MENU_THEME_DARK: usize = 1022;
 
 type TrayCallback = Box<dyn Fn(TrayCommand) + Send + 'static>;
+
+#[derive(Default)]
+struct TrayRuntimeState {
+    badge: TrayBadgeState,
+    pending_notification: Option<(String, String, TrayNotificationAction)>,
+    last_notification_action: TrayNotificationAction,
+    normal_icon: isize,
+    badge_icon: isize,
+}
+
 static TRAY_HANDLER: OnceLock<Mutex<TrayCallback>> = OnceLock::new();
+static TRAY_STATE: OnceLock<Mutex<TrayRuntimeState>> = OnceLock::new();
+static TRAY_HWND: AtomicIsize = AtomicIsize::new(0);
+
+fn tray_state() -> &'static Mutex<TrayRuntimeState> {
+    TRAY_STATE.get_or_init(|| Mutex::new(TrayRuntimeState::default()))
+}
+
+fn dispatch_tray_command(cmd: TrayCommand) {
+    if let Some(handler) = TRAY_HANDLER.get()
+        && let Ok(guard) = handler.lock()
+    {
+        guard(cmd);
+    }
+}
+
+pub(super) fn update_tray_state(state: TrayBadgeState) {
+    if let Ok(mut rt) = tray_state().lock() {
+        rt.badge = state;
+    }
+    let raw = TRAY_HWND.load(Ordering::Acquire);
+    if raw != 0 {
+        let hwnd = HWND(raw as *mut core::ffi::c_void);
+        // SAFETY: Valid hidden tray message window owned by the resident daemon.
+        unsafe {
+            let _ = PostMessageW(Some(hwnd), WM_TRAY_SYNC_STATE, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+pub(super) fn show_tray_notification(
+    title: &str,
+    body: &str,
+    click_action: TrayNotificationAction,
+) {
+    if let Ok(mut rt) = tray_state().lock() {
+        rt.pending_notification = Some((title.to_string(), body.to_string(), click_action));
+    }
+    let raw = TRAY_HWND.load(Ordering::Acquire);
+    if raw != 0 {
+        let hwnd = HWND(raw as *mut core::ffi::c_void);
+        // SAFETY: Valid hidden tray message window owned by the resident daemon.
+        unsafe {
+            let _ = PostMessageW(Some(hwnd), WM_TRAY_NOTIFY, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+pub(super) fn stop_tray_loop() {
+    let raw = TRAY_HWND.load(Ordering::Acquire);
+    if raw != 0 {
+        let hwnd = HWND(raw as *mut core::ffi::c_void);
+        // SAFETY: Sends WM_CLOSE so tray_wnd_proc destroys the window and exits GetMessageW cleanly.
+        unsafe {
+            let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+        }
+    }
+}
 
 pub(super) fn run_tray_loop(on_command: Box<dyn Fn(TrayCommand) + Send + 'static>) -> Result<bool> {
     let _ = TRAY_HANDLER.set(Mutex::new(on_command));
@@ -75,8 +155,9 @@ pub(super) fn run_tray_loop(on_command: Box<dyn Fn(TrayCommand) + Send + 'static
             Some(hinstance),
             None,
         )?;
+        TRAY_HWND.store(hwnd.0 as isize, Ordering::Release);
 
-        let (tray_icon, owns_icon) = match CreateIconFromResourceEx(
+        let (normal_icon, owns_normal) = match CreateIconFromResourceEx(
             TRAY_ICON_PNG,
             true,
             0x0003_0000,
@@ -88,13 +169,30 @@ pub(super) fn run_tray_loop(on_command: Box<dyn Fn(TrayCommand) + Send + 'static
             Err(_) => (LoadIconW(None, IDI_APPLICATION).unwrap_or_default(), false),
         };
 
+        let (badge_icon, owns_badge) = match CreateIconFromResourceEx(
+            TRAY_ICON_BADGE_PNG,
+            true,
+            0x0003_0000,
+            32,
+            32,
+            LR_DEFAULTCOLOR,
+        ) {
+            Ok(icon) => (icon, true),
+            Err(_) => (normal_icon, false),
+        };
+
+        if let Ok(mut rt) = tray_state().lock() {
+            rt.normal_icon = normal_icon.0 as isize;
+            rt.badge_icon = badge_icon.0 as isize;
+        }
+
         let mut nid = NOTIFYICONDATAW {
             cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
             hWnd: hwnd,
             uID: 1,
             uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_INFO,
             uCallbackMessage: WM_TRAY_ICON,
-            hIcon: tray_icon,
+            hIcon: normal_icon,
             dwInfoFlags: NIIF_INFO,
             ..Default::default()
         };
@@ -113,9 +211,13 @@ pub(super) fn run_tray_loop(on_command: Box<dyn Fn(TrayCommand) + Send + 'static
             DispatchMessageW(&msg);
         }
 
+        TRAY_HWND.store(0, Ordering::Release);
         let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
-        if owns_icon {
-            let _ = DestroyIcon(tray_icon);
+        if owns_badge {
+            let _ = DestroyIcon(badge_icon);
+        }
+        if owns_normal {
+            let _ = DestroyIcon(normal_icon);
         }
         if let Some(mutex) = app_mutex {
             let _ = CloseHandle(mutex);
@@ -126,9 +228,89 @@ pub(super) fn run_tray_loop(on_command: Box<dyn Fn(TrayCommand) + Send + 'static
 }
 
 fn copy_utf16_str(dst: &mut [u16], text: &str) {
+    dst.fill(0);
     let max_chars = dst.len().saturating_sub(1);
     for (slot, code_unit) in dst.iter_mut().take(max_chars).zip(text.encode_utf16()) {
         *slot = code_unit;
+    }
+}
+
+unsafe fn apply_tray_badge_visuals(hwnd: HWND) {
+    let (badge, normal_raw, badge_raw) = match tray_state().lock() {
+        Ok(rt) => (rt.badge.clone(), rt.normal_icon, rt.badge_icon),
+        Err(_) => return,
+    };
+
+    let cfg = glimpse_core::AppConfig::load();
+    let s = glimpse_core::Locale::from_config_or_system(&cfg).strings();
+    let icon_raw = if badge.has_updates() && badge_raw != 0 {
+        badge_raw
+    } else {
+        normal_raw
+    };
+    let hicon = HICON(icon_raw as *mut core::ffi::c_void);
+
+    let tip = if let Some(ver) = &badge.app_update_version {
+        if badge.plugin_update_count > 0 {
+            format!(
+                "{} (v{ver} · {} {})",
+                s.tray_tip_updates, badge.plugin_update_count, s.tray_plugin_updates_suffix
+            )
+        } else {
+            format!("{} (v{ver})", s.tray_tip_updates)
+        }
+    } else if badge.plugin_update_count > 0 {
+        format!(
+            "{} ({} {})",
+            s.tray_tip_updates, badge.plugin_update_count, s.tray_plugin_updates_suffix
+        )
+    } else {
+        s.tray_tip.to_string()
+    };
+
+    let mut nid = NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: 1,
+        uFlags: NIF_ICON | NIF_TIP,
+        hIcon: hicon,
+        ..Default::default()
+    };
+    copy_utf16_str(&mut nid.szTip, &tip);
+    // SAFETY: Updates existing tray icon and tooltip on the owning UI thread.
+    unsafe {
+        let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+    }
+}
+
+unsafe fn flush_pending_notification(hwnd: HWND) {
+    let item = match tray_state().lock() {
+        Ok(mut rt) => {
+            let taken = rt.pending_notification.take();
+            if let Some((_, _, action)) = &taken {
+                rt.last_notification_action = *action;
+            }
+            taken
+        }
+        Err(_) => None,
+    };
+    let Some((title, body, _)) = item else {
+        return;
+    };
+
+    let mut nid = NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: 1,
+        uFlags: NIF_INFO,
+        dwInfoFlags: NIIF_INFO,
+        ..Default::default()
+    };
+    copy_utf16_str(&mut nid.szInfoTitle, &title);
+    copy_utf16_str(&mut nid.szInfo, &body);
+    // SAFETY: Displays native Windows notification tied to our tray icon.
+    unsafe {
+        let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
     }
 }
 
@@ -140,14 +322,56 @@ unsafe extern "system" fn tray_wnd_proc(
 ) -> LRESULT {
     match msg {
         WM_TRAY_ICON => {
-            if (lparam.0 as u32) == WM_RBUTTONUP {
+            let ev = lparam.0 as u32;
+            if ev == WM_RBUTTONUP {
                 unsafe { show_tray_menu(hwnd) };
+            } else if ev == WM_LBUTTONDBLCLK {
+                let has_plugin_updates = tray_state()
+                    .lock()
+                    .map(|rt| rt.badge.plugin_update_count > 0)
+                    .unwrap_or(false);
+                dispatch_tray_command(TrayCommand::OpenPluginManager {
+                    updates_only: has_plugin_updates,
+                });
+            } else if ev == NIN_BALLOONUSERCLICK {
+                let action = tray_state()
+                    .lock()
+                    .map(|rt| rt.last_notification_action)
+                    .unwrap_or(TrayNotificationAction::None);
+                match action {
+                    TrayNotificationAction::UpdateApp => {
+                        dispatch_tray_command(TrayCommand::UpdateAppNow);
+                    }
+                    TrayNotificationAction::OpenPluginUpdates => {
+                        dispatch_tray_command(TrayCommand::OpenPluginManager {
+                            updates_only: true,
+                        });
+                    }
+                    TrayNotificationAction::None => {}
+                }
             }
+            LRESULT(0)
+        }
+        WM_TRAY_SYNC_STATE => {
+            unsafe { apply_tray_badge_visuals(hwnd) };
+            LRESULT(0)
+        }
+        WM_TRAY_NOTIFY => {
+            unsafe { flush_pending_notification(hwnd) };
             LRESULT(0)
         }
         WM_COMMAND => {
             let id = wparam.0 & 0xFFFF;
             let cmd = match id {
+                MENU_UPDATE_APP => Some(TrayCommand::UpdateAppNow),
+                MENU_PLUGIN_MANAGER => {
+                    let updates_only = tray_state()
+                        .lock()
+                        .map(|rt| rt.badge.plugin_update_count > 0)
+                        .unwrap_or(false);
+                    Some(TrayCommand::OpenPluginManager { updates_only })
+                }
+                MENU_CHECK_UPDATES => Some(TrayCommand::CheckForUpdates),
                 MENU_AUTOSTART => Some(TrayCommand::ToggleAutoStart),
                 MENU_OPEN_PLUGINS => Some(TrayCommand::OpenPluginsFolder),
                 MENU_THEME_SYSTEM => {
@@ -166,14 +390,19 @@ unsafe extern "system" fn tray_wnd_proc(
                 _ => None,
             };
             if let Some(cmd) = cmd {
-                if let Some(handler) = TRAY_HANDLER.get()
-                    && let Ok(guard) = handler.lock()
-                {
-                    guard(cmd);
-                }
+                dispatch_tray_command(cmd);
                 if cmd == TrayCommand::Quit {
                     unsafe { PostQuitMessage(0) };
+                } else if matches!(cmd, TrayCommand::SetLanguage(_)) {
+                    // Refresh tooltip immediately in the newly selected language.
+                    unsafe { apply_tray_badge_visuals(hwnd) };
                 }
+            }
+            LRESULT(0)
+        }
+        WM_CLOSE => {
+            unsafe {
+                let _ = DestroyWindow(hwnd);
             }
             LRESULT(0)
         }
@@ -189,6 +418,11 @@ unsafe fn show_tray_menu(hwnd: HWND) {
     let Ok(menu) = (unsafe { CreatePopupMenu() }) else {
         return;
     };
+    let badge = tray_state()
+        .lock()
+        .map(|rt| rt.badge.clone())
+        .unwrap_or_default();
+
     let autostart_flag = if is_autostart_enabled() {
         MF_CHECKED
     } else {
@@ -199,7 +433,27 @@ unsafe fn show_tray_menu(hwnd: HWND) {
     let s = glimpse_core::Locale::from_config_or_system(&cfg).strings();
     let to_wide =
         |text: &str| -> Vec<u16> { text.encode_utf16().chain(std::iter::once(0)).collect() };
-    let w_header = to_wide(s.tray_header);
+
+    let header_text = format!("{} v{CURRENT_APP_VERSION}", s.tray_header);
+    let w_header = to_wide(&header_text);
+
+    let pm_label = if badge.plugin_update_count > 0 {
+        format!(
+            "● {} ({} {})",
+            s.tray_plugin_manager, badge.plugin_update_count, s.tray_plugin_updates_suffix
+        )
+    } else {
+        s.tray_plugin_manager.to_string()
+    };
+    let w_plugin_manager = to_wide(&pm_label);
+
+    let check_label = if badge.checking {
+        s.tray_checking_updates
+    } else {
+        s.tray_check_updates
+    };
+    let w_check_updates = to_wide(check_label);
+
     let w_autostart = to_wide(s.tray_autostart);
     let w_plugins = to_wide(s.tray_plugins);
     let w_theme = to_wide(s.tray_theme);
@@ -240,12 +494,51 @@ unsafe fn show_tray_menu(hwnd: HWND) {
             PCWSTR(w_header.as_ptr()),
         );
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+
+        // Highlighted App Update item (only visible when a newer Glimpse release exists)
+        if let Some(ver) = &badge.app_update_version {
+            let label = if badge.downloading_app {
+                s.tray_updating_app.to_string()
+            } else {
+                format!("● {} (v{ver})", s.tray_update_app_now)
+            };
+            let w_upd = to_wide(&label);
+            let flags = if badge.downloading_app {
+                MF_STRING | MF_DISABLED | MF_GRAYED
+            } else {
+                MF_STRING
+            };
+            let _ = AppendMenuW(menu, flags, MENU_UPDATE_APP, PCWSTR(w_upd.as_ptr()));
+            if !badge.downloading_app {
+                let _ = SetMenuDefaultItem(menu, MENU_UPDATE_APP as u32, 0);
+            }
+        }
+
+        // Plugin Manager & Marketplace entry (shows red-dot prefix + count when plugin updates exist)
         let _ = AppendMenuW(
             menu,
-            MF_STRING | autostart_flag,
-            MENU_AUTOSTART,
-            PCWSTR(w_autostart.as_ptr()),
+            MF_STRING,
+            MENU_PLUGIN_MANAGER,
+            PCWSTR(w_plugin_manager.as_ptr()),
         );
+        if badge.app_update_version.is_none() && badge.plugin_update_count > 0 {
+            let _ = SetMenuDefaultItem(menu, MENU_PLUGIN_MANAGER as u32, 0);
+        }
+
+        // Manual Check for Updates
+        let check_flags = if badge.checking {
+            MF_STRING | MF_DISABLED | MF_GRAYED
+        } else {
+            MF_STRING
+        };
+        let _ = AppendMenuW(
+            menu,
+            check_flags,
+            MENU_CHECK_UPDATES,
+            PCWSTR(w_check_updates.as_ptr()),
+        );
+
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(
             menu,
             MF_STRING,
@@ -320,6 +613,13 @@ unsafe fn show_tray_menu(hwnd: HWND) {
                 PCWSTR(w_language.as_ptr()),
             );
         }
+
+        let _ = AppendMenuW(
+            menu,
+            MF_STRING | autostart_flag,
+            MENU_AUTOSTART,
+            PCWSTR(w_autostart.as_ptr()),
+        );
 
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(menu, MF_STRING, MENU_QUIT, PCWSTR(w_quit.as_ptr()));

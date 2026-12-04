@@ -2,9 +2,13 @@ use std::{path::PathBuf, process::Command};
 
 use anyhow::{Context, Result, bail};
 use clap::Parser;
-use glimpse_core::{CancelToken, RequestId, absolutize_path, format_bytes, resolve_sibling_binary};
+use glimpse_core::{
+    CancelToken, PluginManagerTab, RequestId, absolutize_path, format_bytes, resolve_sibling_binary,
+};
 use glimpse_decoders::core_registry;
-use glimpse_ipc::{DaemonCommand, daemon_endpoint, send_message, viewer_endpoint};
+use glimpse_ipc::{
+    DaemonCommand, daemon_endpoint, manager_endpoint, send_message, viewer_endpoint,
+};
 use glimpse_plugin::{PluginHost, PluginRegistry, default_plugins_dir, install_package};
 
 /// Glimpse — ultra-lightweight Quick Look file previewer CLI.
@@ -21,6 +25,10 @@ struct Cli {
     /// Emit structured JSON output (use with `--probe` or `--list-plugins`).
     #[arg(long)]
     json: bool,
+
+    /// Open the standalone Plugin Manager & Marketplace window.
+    #[arg(long)]
+    plugins: bool,
 
     /// Install a `.glimpseplugin` package into the user's plugins directory.
     #[arg(long, value_name = "PACKAGE")]
@@ -42,9 +50,27 @@ struct Cli {
 fn main() -> Result<()> {
     let cli = Cli::parse();
 
+    if cli.plugins {
+        let cmd = DaemonCommand::OpenPluginManager {
+            tab: PluginManagerTab::Installed,
+        };
+        if send_message(&manager_endpoint(), &cmd).is_ok() {
+            return Ok(());
+        }
+        let viewer = resolve_sibling_binary("glimpse-viewer");
+        Command::new(&viewer)
+            .arg("--plugins")
+            .spawn()
+            .with_context(|| format!("failed to launch Plugin Manager: {}", viewer.display()))?;
+        return Ok(());
+    }
+
     if let Some(pkg_path) = &cli.install_plugin {
         let plugins_dir = default_plugins_dir();
+        let _ = send_message(&viewer_endpoint(), &DaemonCommand::ReleaseWorkers);
         let installed = install_package(pkg_path, &plugins_dir)?;
+        let _ = send_message(&viewer_endpoint(), &DaemonCommand::ReloadPlugins);
+        let _ = send_message(&daemon_endpoint(), &DaemonCommand::RefreshUpdates);
         println!(
             "Installed plugin '{}' ({} v{}) into {}",
             installed.manifest.name,
@@ -87,6 +113,7 @@ fn main() -> Result<()> {
     if cli.quit_daemon {
         let _ = send_message(&daemon_endpoint(), &DaemonCommand::Quit);
         let _ = send_message(&viewer_endpoint(), &DaemonCommand::Quit);
+        let _ = send_message(&manager_endpoint(), &DaemonCommand::Quit);
         return Ok(());
     }
 

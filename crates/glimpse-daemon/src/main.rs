@@ -3,6 +3,8 @@
     windows_subsystem = "windows"
 )]
 
+mod updater;
+
 use std::{
     fs,
     io::ErrorKind,
@@ -18,15 +20,17 @@ use std::{
 
 use anyhow::{Context, Result};
 use glimpse_core::{
-    AppConfig, RequestId, RequestIdGenerator, absolutize_path, default_plugins_dir,
-    resolve_sibling_binary,
+    AppConfig, PluginManagerTab, RequestId, RequestIdGenerator, absolutize_path,
+    default_plugins_dir, resolve_sibling_binary,
 };
 use glimpse_ipc::{
-    DaemonCommand, IpcError, IpcServer, daemon_endpoint, is_endpoint_alive, read_message,
-    send_message, viewer_endpoint,
+    DaemonCommand, IpcError, IpcServer, daemon_endpoint, is_endpoint_alive, manager_endpoint,
+    read_message, send_message, viewer_endpoint,
 };
 use glimpse_platform::{HookKey, PlatformBridge, TrayCommand, native_platform};
 use tracing::{debug, info, warn};
+
+use crate::updater::UpdateCoordinator;
 
 const ARROW_DEBOUNCE: Duration = Duration::from_millis(35);
 const SPACE_DEBOUNCE: Duration = Duration::from_millis(90);
@@ -119,9 +123,49 @@ impl ViewerSupervisor {
     }
 }
 
+/// Opens or focuses the standalone Plugin Manager & Marketplace window (`glimpse-viewer --plugins`).
+fn open_plugin_manager_window(tab: PluginManagerTab) {
+    let mgr_ep = manager_endpoint();
+    if send_message(&mgr_ep, &DaemonCommand::OpenPluginManager { tab }).is_ok() {
+        return;
+    }
+
+    let tab_arg = match tab {
+        PluginManagerTab::Installed => "--tab=installed",
+        PluginManagerTab::Updates => "--tab=updates",
+        PluginManagerTab::Marketplace => "--tab=marketplace",
+    };
+    let viewer_bin = resolve_sibling_binary("glimpse-viewer");
+    info!(viewer = %viewer_bin.display(), tab = tab_arg, "launching standalone Plugin Manager window");
+    if let Err(err) = Command::new(&viewer_bin)
+        .args(["--plugins", tab_arg])
+        .spawn()
+    {
+        warn!(error = %err, "failed to launch Plugin Manager window");
+    }
+}
+
+/// Gracefully requests any running Glimpse daemon, preview viewer, and plugin manager to exit.
+/// Used by the Windows installer (`Glimpse.exe --quit`) before overwrite installation/uninstall.
+fn send_graceful_quit_and_wait() {
+    let daemon_ep = daemon_endpoint();
+    let _ = send_message(&daemon_ep, &DaemonCommand::Quit);
+    let _ = send_message(&viewer_endpoint(), &DaemonCommand::Quit);
+    let _ = send_message(&manager_endpoint(), &DaemonCommand::Quit);
+
+    let deadline = Instant::now() + Duration::from_millis(1800);
+    while Instant::now() < deadline {
+        if !is_endpoint_alive(&daemon_ep) && !is_endpoint_alive(&viewer_endpoint()) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 fn spawn_ipc_server(
     server: IpcServer,
     supervisor: Arc<ViewerSupervisor>,
+    updater: UpdateCoordinator,
     shutdown: Arc<AtomicBool>,
 ) -> Result<std::thread::JoinHandle<()>> {
     let handle = std::thread::Builder::new()
@@ -145,15 +189,27 @@ fn spawn_ipc_server(
                     }
                 };
 
-                if matches!(cmd, DaemonCommand::Quit) {
-                    info!("received Quit over daemon IPC");
-                    let _ = supervisor.send_if_running(&DaemonCommand::Quit);
-                    shutdown.store(true, Ordering::Relaxed);
-                    break;
-                }
-
-                if let Err(err) = supervisor.dispatch(&cmd) {
-                    warn!(error = %err, "failed to dispatch command to viewer");
+                match cmd {
+                    DaemonCommand::Quit => {
+                        info!("received Quit over daemon IPC");
+                        shutdown.store(true, Ordering::Relaxed);
+                        updater.shutdown();
+                        let _ = supervisor.send_if_running(&DaemonCommand::Quit);
+                        let _ = send_message(&manager_endpoint(), &DaemonCommand::Quit);
+                        native_platform().stop_tray_loop();
+                        break;
+                    }
+                    DaemonCommand::OpenPluginManager { tab } => {
+                        open_plugin_manager_window(tab);
+                    }
+                    DaemonCommand::RefreshUpdates => {
+                        updater.refresh_local_plugins();
+                    }
+                    other => {
+                        if let Err(err) = supervisor.dispatch(&other) {
+                            warn!(error = %err, "failed to dispatch command to viewer");
+                        }
+                    }
                 }
             }
         })?;
@@ -221,7 +277,6 @@ fn spawn_keyboard_worker(
                         if !supervisor.is_running() || !platform.is_file_manager_ready() {
                             continue;
                         }
-                        // Coalesce burst arrow navigation and allow Explorer to settle selection.
                         std::thread::sleep(ARROW_DEBOUNCE);
                         let mut latest_was_cancel = false;
                         while let Ok(next_key) = rx.try_recv() {
@@ -248,8 +303,6 @@ fn spawn_keyboard_worker(
                         }
                     }
                     HookKey::Escape | HookKey::Enter => {
-                        // Only dismiss preview when Esc/Enter happened directly in Explorer/Desktop,
-                        // NEVER when typing in Glimpse search/inputs, Chinese IME, or other apps.
                         if platform.is_file_manager_ready() {
                             let _ = supervisor.send_if_running(&DaemonCommand::Close);
                         }
@@ -290,7 +343,6 @@ fn spawn_foreground_worker(
                 };
                 needs_trim = true;
 
-                // Drain queued transitions so we act on the latest foreground context.
                 while let Ok(newer) = rx.try_recv() {
                     in_file_manager = newer;
                 }
@@ -301,7 +353,6 @@ fn spawn_foreground_worker(
                             in_file_manager: true,
                         });
                     } else {
-                        // Brief Alt+Tab debounce: only pre-warm if user actually stays in Explorer/Desktop.
                         std::thread::sleep(FOREGROUND_PREWARM_DEBOUNCE);
                         while let Ok(newer) = rx.try_recv() {
                             in_file_manager = newer;
@@ -352,6 +403,16 @@ fn main() -> Result<()> {
         )
         .init();
 
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    if raw_args.iter().any(|a| a == "--quit") {
+        send_graceful_quit_and_wait();
+        return Ok(());
+    }
+    if raw_args.iter().any(|a| a == "--plugins") {
+        open_plugin_manager_window(PluginManagerTab::Installed);
+        return Ok(());
+    }
+
     // Support direct file invocation (drag-and-drop onto Glimpse.exe, "Open with Glimpse",
     // or double-clicking a `.glimpseplugin` package) without spawning a console window.
     let direct_paths: Vec<PathBuf> = std::env::args_os()
@@ -383,21 +444,26 @@ fn main() -> Result<()> {
         viewer_endpoint = %viewer_ep,
         idle_exit_secs = config.idle_exit_secs,
         preloader_capacity = config.preloader_capacity,
+        auto_check_updates = config.auto_check_updates,
         "Glimpse resident service started"
     );
 
     let supervisor = Arc::new(ViewerSupervisor::new(viewer_ep));
     let shutdown = Arc::new(AtomicBool::new(false));
+    let updater = UpdateCoordinator::start(shutdown.clone());
 
-    let ipc_handle = spawn_ipc_server(server, supervisor.clone(), shutdown.clone())?;
+    let ipc_handle = spawn_ipc_server(
+        server,
+        supervisor.clone(),
+        updater.clone(),
+        shutdown.clone(),
+    )?;
 
     if let Some(rx) = platform.start_keyboard_hook()? {
         spawn_keyboard_worker(rx, supervisor.clone(), shutdown.clone())?;
         info!("native global keyboard hook active");
     }
 
-    // Event-driven context-aware pre-warm: keep the ultra-lightweight daemon resident and
-    // pre-warm the hidden 0%-CPU viewer when entering Explorer/Desktop for <40ms popups.
     if let Some(fg_rx) = platform.start_foreground_watcher()? {
         spawn_foreground_worker(fg_rx, supervisor.clone(), shutdown.clone())?;
         info!("context-aware foreground watcher active");
@@ -415,10 +481,26 @@ fn main() -> Result<()> {
         });
 
     let tray_supervisor = supervisor.clone();
+    let tray_updater = updater.clone();
     let tray_shutdown = shutdown.clone();
     let ran_native_tray = platform.run_tray_loop(Box::new(move |cmd| {
         let p = native_platform();
         match cmd {
+            TrayCommand::UpdateAppNow => {
+                tray_updater.start_app_update();
+            }
+            TrayCommand::OpenPluginManager { updates_only } => {
+                let tab = if updates_only {
+                    PluginManagerTab::Updates
+                } else {
+                    PluginManagerTab::Installed
+                };
+                open_plugin_manager_window(tab);
+                p.trim_working_set();
+            }
+            TrayCommand::CheckForUpdates => {
+                tray_updater.trigger_manual_check();
+            }
             TrayCommand::ToggleAutoStart => {
                 let next = !p.is_autostart_enabled();
                 if let Err(err) = p.set_autostart(next) {
@@ -446,7 +528,9 @@ fn main() -> Result<()> {
                 } else {
                     info!(theme = ?cfg.theme, "updated Glimpse appearance preference");
                 }
-                let _ = tray_supervisor.send_if_running(&DaemonCommand::SetTheme { mode });
+                let cmd = DaemonCommand::SetTheme { mode };
+                let _ = tray_supervisor.send_if_running(&cmd);
+                let _ = send_message(&manager_endpoint(), &cmd);
                 p.trim_working_set();
             }
             TrayCommand::SetLanguage(lang_tag) => {
@@ -457,14 +541,17 @@ fn main() -> Result<()> {
                 } else {
                     info!(language = ?cfg.language, "updated Glimpse UI language preference");
                 }
-                let _ = tray_supervisor
-                    .send_if_running(&DaemonCommand::SetLocale { tag: cfg.language });
+                let cmd = DaemonCommand::SetLocale { tag: cfg.language };
+                let _ = tray_supervisor.send_if_running(&cmd);
+                let _ = send_message(&manager_endpoint(), &cmd);
                 p.trim_working_set();
             }
             TrayCommand::Quit => {
                 info!("tray requested quit");
                 tray_shutdown.store(true, Ordering::Relaxed);
+                tray_updater.shutdown();
                 let _ = tray_supervisor.send_if_running(&DaemonCommand::Quit);
+                let _ = send_message(&manager_endpoint(), &DaemonCommand::Quit);
             }
         }
     }))?;

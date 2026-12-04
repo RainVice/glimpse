@@ -1,5 +1,8 @@
 use gpui_kit::{component::ActiveTheme, *};
 
+/// Standard height for every floating island sub-panel header (DataGrid, Sidebar TOC, Split Tree, Inspector).
+pub const ISLAND_PANEL_HEADER_HEIGHT: f32 = 34.0;
+
 /// Which edge of an [`IslandPane`] is attached to a draggable splitter handle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResizeSide {
@@ -33,8 +36,9 @@ impl ActivePaneResize {
 
 /// Declarative floating panel registered into Glimpse's universal Islands UI workspace.
 ///
-/// Any plugin-contributed left sidebar, center preview surface, or host inspector constructs an
-/// `IslandPane` and automatically inherits rounded Islands chrome + drag-to-resize splitters.
+/// Every top-level region (file tree, TOC sidebar, preview canvas, inspector, or manager sidebar)
+/// constructs an `IslandPane` and automatically inherits rounded Islands chrome + 8px gaps +
+/// drag-to-resize pill splitters.
 pub struct IslandPane {
     pub id: String,
     /// `Some(width_px)` for fixed/resizable side islands; `None` for the flexible center island.
@@ -92,21 +96,59 @@ impl IslandPane {
     }
 }
 
-/// Styled floating island surface following the JetBrains Islands UI aesthetic.
+/// Soft JetBrains Islands backdrop canvas tint contrasting cleanly against elevated [`island_card`]s.
+pub fn island_canvas_bg(cx: &App) -> Hsla {
+    let is_dark = cx.theme().background.l < 0.5;
+    if is_dark {
+        Hsla::from(rgb(0x111317)).opacity(0.94)
+    } else {
+        Hsla::from(rgb(0xE8EBF0)).opacity(0.92)
+    }
+}
+
+/// Styled floating island surface following the JetBrains Islands UI contract (`DESIGN.md`).
 pub fn island_card(cx: &App) -> Div {
+    let is_dark = cx.theme().background.l < 0.5;
+    let card_bg = if is_dark {
+        Hsla::from(rgb(0x1C1F26)).opacity(0.97)
+    } else {
+        Hsla::from(rgb(0xFFFFFF)).opacity(0.98)
+    };
+    let card_border = if is_dark {
+        cx.theme().border.opacity(0.62)
+    } else {
+        Hsla::from(rgb(0xD6DCE6)).opacity(0.85)
+    };
     div()
         .flex()
         .flex_col()
         .rounded(px(12.0))
-        .bg(cx.theme().background.opacity(0.92))
+        .bg(card_bg)
         .border_1()
-        .border_color(cx.theme().border.opacity(0.55))
+        .border_color(card_border)
         .shadow_xs()
         .overflow_hidden()
 }
 
+/// Standardized `34px` translucent header bar for any floating island panel (TOC, Tree, Inspector).
+pub fn island_panel_header(cx: &App) -> Div {
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .w_full()
+        .h(px(ISLAND_PANEL_HEADER_HEIGHT))
+        .px_3()
+        .gap_2()
+        .flex_shrink_0()
+        .bg(cx.theme().secondary.opacity(0.12))
+        .border_b_1()
+        .border_color(cx.theme().border.opacity(0.35))
+}
+
 /// Renders an ordered list of floating [`IslandPane`] cards in a horizontal workspace,
-/// automatically inserting interactive 8px drag-to-resize splitters between adjacent islands.
+/// automatically inserting interactive 8px drag-to-resize pill splitters between adjacent islands.
 pub fn render_island_workspace<FStart>(
     panes: Vec<IslandPane>,
     active_resize_id: Option<&str>,
@@ -146,6 +188,9 @@ where
         })
         .collect();
 
+    let is_dark = cx.theme().background.l < 0.5;
+    let accent = Hsla::from(rgb(if is_dark { 0x3B82F6 } else { 0x2563EB }));
+
     for (idx, pane) in panes.into_iter().enumerate() {
         let mut card = island_card(cx).h_full().min_h(px(0.0));
         if let Some(w) = pane.width {
@@ -155,7 +200,7 @@ where
         }
         row = row.child(card.child(pane.content));
 
-        // Insert an 8px Islands gap / drag-resize splitter between every pair of visible panes.
+        // Insert an 8px Islands gap / drag-resize pill splitter between every pair of visible panes.
         if idx + 1 < count {
             let left = &meta[idx];
             let right = &meta[idx + 1];
@@ -187,11 +232,11 @@ where
             if let Some((target_id, start_w, min_w, max_w, side)) = drag_target {
                 let is_dragging = active_resize_id == Some(target_id.as_str());
                 let pill_color = if is_dragging {
-                    cx.theme().primary.opacity(0.9)
+                    accent.opacity(0.95)
                 } else {
-                    cx.theme().border.opacity(0.65)
+                    cx.theme().border.opacity(0.75)
                 };
-                let pill_hover_color = cx.theme().primary.opacity(0.7);
+                let pill_hover_color = accent.opacity(0.75);
                 let cb = on_start_resize.clone();
                 let split_el_id = format!("island-splitter-{idx}-{target_id}");
                 let split_group = SharedString::from(format!("island-split-grp-{target_id}"));
@@ -226,7 +271,7 @@ where
                     .child(
                         div()
                             .w(px(3.0))
-                            .h(if is_dragging { px(48.0) } else { px(26.0) })
+                            .h(if is_dragging { px(48.0) } else { px(24.0) })
                             .rounded_full()
                             .bg(pill_color)
                             .group_hover(split_group, move |s| s.h(px(40.0)).bg(pill_hover_color)),
@@ -239,102 +284,4 @@ where
     }
 
     row.into_any_element()
-}
-
-/// Renders two side-by-side panes inside an existing island card separated by a crisp 1px
-/// hairline divider with a draggable resize hit strip (eliminating nested rounded card chrome
-/// for split views and embedded sub-view sidebars like Markdown TOC / PDF thumbnails).
-#[allow(clippy::too_many_arguments)]
-pub fn render_internal_split_pane<FStart>(
-    pane_id: String,
-    left_width: f32,
-    min_left_width: f32,
-    max_left_width: f32,
-    left_content: AnyElement,
-    right_content: AnyElement,
-    active_resize_id: Option<&str>,
-    on_start_resize: FStart,
-    cx: &App,
-) -> AnyElement
-where
-    FStart: Fn(String, f32, f32, f32, ResizeSide, f32, &mut Window, &mut App) + 'static,
-{
-    let clamped_w = left_width.clamp(min_left_width, max_left_width);
-    let is_dragging = active_resize_id == Some(pane_id.as_str());
-    let line_color = if is_dragging {
-        cx.theme().primary.opacity(0.85)
-    } else {
-        cx.theme().border.opacity(0.55)
-    };
-    let hover_color = cx.theme().primary.opacity(0.65);
-    let split_group = SharedString::from(format!("inner-split-grp-{pane_id}"));
-    let drag_id = pane_id.clone();
-
-    let divider = div()
-        .id(ElementId::Name(format!("inner-splitter-{pane_id}").into()))
-        .w(px(5.0))
-        .h_full()
-        .flex()
-        .items_center()
-        .justify_center()
-        .flex_shrink_0()
-        .cursor_col_resize()
-        .group(split_group.clone())
-        .on_mouse_down(
-            MouseButton::Left,
-            move |event: &MouseDownEvent, window, cx| {
-                cx.stop_propagation();
-                let start_x: f32 = event.position.x.into();
-                on_start_resize(
-                    drag_id.clone(),
-                    clamped_w,
-                    min_left_width,
-                    max_left_width,
-                    ResizeSide::RightEdge,
-                    start_x,
-                    window,
-                    cx,
-                );
-            },
-        )
-        .child(
-            div()
-                .w(if is_dragging { px(2.0) } else { px(1.0) })
-                .h_full()
-                .bg(line_color)
-                .group_hover(split_group, move |s| s.w(px(2.0)).bg(hover_color)),
-        );
-
-    div()
-        .flex()
-        .flex_row()
-        .flex_1()
-        .size_full()
-        .min_w(px(0.0))
-        .min_h(px(0.0))
-        .overflow_hidden()
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .w(px(clamped_w))
-                .h_full()
-                .min_h(px(0.0))
-                .flex_shrink_0()
-                .overflow_hidden()
-                .child(left_content),
-        )
-        .child(divider)
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .flex_1()
-                .h_full()
-                .min_w(px(0.0))
-                .min_h(px(0.0))
-                .overflow_hidden()
-                .child(right_content),
-        )
-        .into_any_element()
 }

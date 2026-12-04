@@ -6,7 +6,7 @@ use std::{
     path::PathBuf,
 };
 
-use glimpse_core::{RequestId, ThemePreference};
+use glimpse_core::{PluginManagerTab, RequestId, ThemePreference};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use thiserror::Error;
 
@@ -33,7 +33,8 @@ pub enum IpcError {
     Codec(#[from] serde_json::Error),
 }
 
-/// Commands sent from `glimpse-daemon` (or `glimpse-cli`) to `glimpse-viewer`.
+/// Commands exchanged between `glimpse-daemon`, `glimpse-viewer` (preview overlay),
+/// `glimpse-viewer --plugins` (standalone Plugin Manager window), and `glimpse-cli`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum DaemonCommand {
@@ -65,6 +66,17 @@ pub enum DaemonCommand {
     SetForegroundContext {
         in_file_manager: bool,
     },
+    /// Focuses or switches tab on the standalone Plugin Manager & Marketplace window.
+    OpenPluginManager {
+        tab: PluginManagerTab,
+    },
+    /// Instructs the preview viewer to shut down running `glimpse-worker` processes immediately
+    /// so native plugin `.dll` handles are released prior to live update or uninstallation.
+    ReleaseWorkers,
+    /// Instructs the preview viewer to clear its preview cache and reload plugins from disk.
+    ReloadPlugins,
+    /// Notifies `glimpse-daemon` that installed plugins changed so tray badge state refreshes.
+    RefreshUpdates,
     Quit,
 }
 
@@ -130,6 +142,11 @@ pub fn daemon_endpoint() -> String {
 /// Endpoint listened on by `glimpse-viewer --serve` for hot in-place preview updates.
 pub fn viewer_endpoint() -> String {
     named_endpoint("viewer")
+}
+
+/// Endpoint listened on by the standalone `glimpse-viewer --plugins` manager window.
+pub fn manager_endpoint() -> String {
+    named_endpoint("manager")
 }
 
 #[cfg(test)]

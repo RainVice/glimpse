@@ -4,6 +4,7 @@ mod crash_guard;
 mod ipc_queue;
 mod islands;
 mod navigation;
+mod plugin_manager;
 mod selectable_text;
 mod state;
 mod ui_runtime;
@@ -15,8 +16,10 @@ mod worker_client;
 
 use std::{borrow::Cow, io::ErrorKind, path::PathBuf};
 
-use glimpse_core::RequestId;
-use glimpse_ipc::{DaemonCommand, IpcError, IpcServer, send_message, viewer_endpoint};
+use glimpse_core::{PluginManagerTab, RequestId};
+use glimpse_ipc::{
+    DaemonCommand, IpcError, IpcServer, manager_endpoint, send_message, viewer_endpoint,
+};
 use gpui_kit::{
     assets::{Assets, icon_assets},
     component::{scroll::ScrollbarMode, theme::Theme},
@@ -24,13 +27,16 @@ use gpui_kit::{
 };
 use tracing::{info, warn};
 
-use crate::{ipc_queue::spawn_viewer_ipc_listener, state::GlimpseViewer};
+use crate::{
+    ipc_queue::spawn_viewer_ipc_listener, plugin_manager::PluginManagerWindow, state::GlimpseViewer,
+};
 
-// Bundle all Lucide SVG icons used by `IconToken` and standardized host chrome.
+// Bundle all Lucide SVG icons used by `IconToken`, standardized host chrome, and Plugin Manager.
 icon_assets!(
     ExtraIcons,
     [
         Archive,
+        ArrowUpDown,
         ArrowUpToLine,
         Binary,
         Check,
@@ -56,6 +62,7 @@ icon_assets!(
         Map,
         Maximize2,
         Minimize2,
+        Minus,
         Music,
         Package,
         PanelLeft,
@@ -68,6 +75,7 @@ icon_assets!(
         Table,
         TableOfContents,
         TextWrap,
+        Trash,
         TriangleAlert,
         Type,
         X,
@@ -159,6 +167,72 @@ fn bind_shortcuts(cx: &mut App) {
     ]);
 }
 
+fn init_gpui_theme(cx: &mut App) {
+    init(cx);
+    let startup_cfg = glimpse_core::AppConfig::load();
+    let initial_mode = match startup_cfg.theme {
+        glimpse_core::ThemePreference::System => {
+            gpui_kit::component::theme::ThemeMode::from(cx.window_appearance())
+        }
+        glimpse_core::ThemePreference::Light => gpui_kit::component::theme::ThemeMode::Light,
+        glimpse_core::ThemePreference::Dark => gpui_kit::component::theme::ThemeMode::Dark,
+    };
+    Theme::change(initial_mode, None, cx);
+    Theme::set_scrollbar_mode(ScrollbarMode::Always, cx);
+}
+
+fn run_plugin_manager_window(initial_tab: PluginManagerTab) {
+    let ep = manager_endpoint();
+    let ipc_queue = match IpcServer::bind(&ep) {
+        Ok(server) => {
+            info!(endpoint = %ep, "Plugin Manager single-instance IPC server active");
+            Some(spawn_viewer_ipc_listener(server))
+        }
+        Err(IpcError::Io(err)) if err.kind() == ErrorKind::AddrInUse => {
+            let _ = send_message(&ep, &DaemonCommand::OpenPluginManager { tab: initial_tab });
+            return;
+        }
+        Err(err) => {
+            warn!(error = %err, "failed to bind Plugin Manager IPC server; opening standalone");
+            None
+        }
+    };
+
+    let ipc_queue_cell = std::cell::RefCell::new(ipc_queue);
+    application().with_assets(GlimpseAssets).run(move |cx| {
+        init_gpui_theme(cx);
+        let bounds = Bounds::centered(None, size(px(940.0), px(640.0)), cx);
+        let queue = ipc_queue_cell.borrow_mut().take();
+
+        #[cfg(target_os = "windows")]
+        let backdrop = WindowBackgroundAppearance::MicaBackdrop;
+        #[cfg(not(target_os = "windows"))]
+        let backdrop = WindowBackgroundAppearance::Blurred;
+
+        open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                titlebar: Some(TitlebarOptions {
+                    title: None,
+                    appears_transparent: true,
+                    traffic_light_position: None,
+                }),
+                focus: true,
+                show: true,
+                is_movable: true,
+                is_resizable: true,
+                is_minimizable: true,
+                window_background: backdrop,
+                window_min_size: Some(size(px(680.0), px(460.0))),
+                ..Default::default()
+            },
+            cx,
+            move |window, cx| cx.new(|cx| PluginManagerWindow::new(initial_tab, queue, window, cx)),
+        )
+        .expect("failed to open Glimpse Plugin Manager window");
+    });
+}
+
 fn main() {
     crash_guard::install_viewer_panic_hook();
 
@@ -171,16 +245,33 @@ fn main() {
 
     let mut serve_mode = false;
     let mut hidden_mode = false;
+    let mut plugins_mode = false;
+    let mut manager_tab = PluginManagerTab::Installed;
     let mut initial_paths = Vec::new();
     for arg in std::env::args_os().skip(1) {
-        if arg == "--serve" {
+        let s = arg.to_string_lossy();
+        if s == "--serve" {
             serve_mode = true;
-        } else if arg == "--hidden" {
+        } else if s == "--hidden" {
             hidden_mode = true;
+        } else if s == "--plugins" {
+            plugins_mode = true;
+        } else if let Some(tab_val) = s.strip_prefix("--tab=") {
+            manager_tab = match tab_val {
+                "updates" => PluginManagerTab::Updates,
+                "marketplace" => PluginManagerTab::Marketplace,
+                _ => PluginManagerTab::Installed,
+            };
         } else {
             initial_paths.push(PathBuf::from(arg));
         }
     }
+
+    if plugins_mode {
+        run_plugin_manager_window(manager_tab);
+        return;
+    }
+
     if !initial_paths.is_empty() {
         hidden_mode = false;
     }
@@ -217,17 +308,7 @@ fn main() {
     let ipc_queue_cell = std::cell::RefCell::new(ipc_queue);
 
     application().with_assets(GlimpseAssets).run(move |cx| {
-        init(cx);
-        let startup_cfg = glimpse_core::AppConfig::load();
-        let initial_mode = match startup_cfg.theme {
-            glimpse_core::ThemePreference::System => {
-                gpui_kit::component::theme::ThemeMode::from(cx.window_appearance())
-            }
-            glimpse_core::ThemePreference::Light => gpui_kit::component::theme::ThemeMode::Light,
-            glimpse_core::ThemePreference::Dark => gpui_kit::component::theme::ThemeMode::Dark,
-        };
-        Theme::change(initial_mode, None, cx);
-        Theme::set_scrollbar_mode(ScrollbarMode::Always, cx);
+        init_gpui_theme(cx);
         bind_shortcuts(cx);
 
         let bounds = Bounds::centered(None, size(px(1040.0), px(700.0)), cx);
