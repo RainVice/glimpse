@@ -298,6 +298,55 @@ fn spawn_keyboard_worker(
                                 req_id: req_gen.next_id(),
                                 paths: snapshot.selected,
                                 only_if_visible: true,
+                                respect_pin: true,
+                            };
+                            let _ = supervisor.send_if_running(&cmd);
+                        }
+                    }
+                    HookKey::MouseClick => {
+                        if !supervisor.is_running() || !platform.is_foreground_file_manager() {
+                            continue;
+                        }
+                        // Allow File Explorer / Desktop to settle its selection after mouse-up.
+                        std::thread::sleep(Duration::from_millis(55));
+                        let mut saw_space = false;
+                        let mut saw_cancel = false;
+                        while let Ok(next_key) = rx.try_recv() {
+                            match next_key {
+                                HookKey::Space => saw_space = true,
+                                HookKey::Escape | HookKey::Enter => saw_cancel = true,
+                                _ => {}
+                            }
+                        }
+                        if saw_cancel {
+                            if platform.is_file_manager_ready() {
+                                let _ = supervisor.send_if_running(&DaemonCommand::Close);
+                            }
+                            continue;
+                        }
+                        if saw_space {
+                            if let Ok(Some(snapshot)) = platform.resolve_selection()
+                                && !snapshot.selected.is_empty()
+                            {
+                                let cmd = DaemonCommand::Toggle {
+                                    req_id: req_gen.next_id(),
+                                    paths: snapshot.selected,
+                                };
+                                let _ = supervisor.dispatch(&cmd);
+                            }
+                            continue;
+                        }
+                        if !platform.is_file_manager_ready() {
+                            continue;
+                        }
+                        if let Ok(Some(snapshot)) = platform.resolve_selection()
+                            && !snapshot.selected.is_empty()
+                        {
+                            let cmd = DaemonCommand::Preview {
+                                req_id: req_gen.next_id(),
+                                paths: snapshot.selected,
+                                only_if_visible: true,
+                                respect_pin: true,
                             };
                             let _ = supervisor.send_if_running(&cmd);
                         }
@@ -377,6 +426,7 @@ fn dispatch_direct_files(paths: Vec<PathBuf>) -> Result<()> {
         req_id: RequestId(1),
         paths: abs_paths.clone(),
         only_if_visible: false,
+        respect_pin: false,
     };
 
     if send_message(&viewer_endpoint(), &cmd).is_ok() {

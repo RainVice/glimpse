@@ -3,8 +3,12 @@ use std::{
     io::{BufRead, BufReader, BufWriter},
     path::Path,
     process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Condvar, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     thread::JoinHandle,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, bail};
@@ -13,10 +17,13 @@ use glimpse_ipc::{
     IpcError, WORKER_PLUGIN_ENTER_MARKER, WORKER_PLUGIN_EXIT_MARKER, WorkerRequest, WorkerResponse,
     read_worker_response, write_worker_request,
 };
-use tracing::debug;
+use tracing::{debug, warn};
 
 const MAX_STDERR_LINES: usize = 80;
 const MAX_STDERR_LINE_CHARS: usize = 512;
+/// Maximum time a newer preview request waits for an older in-flight worker request to finish
+/// cooperative cancellation before hard-replacing the disposable worker subprocess.
+const COOPERATIVE_CANCEL_GRACE: Duration = Duration::from_millis(160);
 
 /// Outcome of dispatching an interactive event to a plugin via `glimpse-worker`.
 #[derive(Debug)]
@@ -90,37 +97,112 @@ impl WorkerStderrState {
 }
 
 struct WorkerProcess {
-    child: Child,
-    stdin: BufWriter<ChildStdin>,
-    stdout: BufReader<ChildStdout>,
+    child: Mutex<Child>,
+    stdin: Mutex<BufWriter<ChildStdin>>,
+    stdout: Mutex<BufReader<ChildStdout>>,
     stderr_state: Arc<Mutex<WorkerStderrState>>,
-    stderr_thread: Option<JoinHandle<()>>,
+    stderr_thread: Mutex<Option<JoinHandle<()>>>,
+    busy: Mutex<bool>,
+    idle_cv: Condvar,
 }
 
 impl WorkerProcess {
-    fn is_exited(&mut self) -> bool {
-        matches!(self.child.try_wait(), Ok(Some(_)))
+    fn is_exited(&self) -> bool {
+        self.child
+            .lock()
+            .ok()
+            .is_some_and(|mut c| matches!(c.try_wait(), Ok(Some(_))))
     }
 
-    fn send_and_recv(&mut self, req: &WorkerRequest) -> Result<WorkerResponse, IpcError> {
+    fn is_busy(&self) -> bool {
+        *self.busy.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Sends a fire-and-forget cooperative cancel frame (<5µs) without blocking on stdout.
+    fn send_cancel(&self) {
+        if let Ok(mut stdin) = self.stdin.lock() {
+            let _ = write_worker_request(&mut *stdin, &WorkerRequest::Cancel);
+        }
+    }
+
+    /// Waits up to `timeout` for an in-flight request on this worker to return cleanly.
+    fn wait_idle_timeout(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut busy = self.busy.lock().unwrap_or_else(|e| e.into_inner());
+        while *busy {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return false;
+            }
+            let (next_busy, res) = self
+                .idle_cv
+                .wait_timeout(busy, rem)
+                .unwrap_or_else(|e| e.into_inner());
+            busy = next_busy;
+            if res.timed_out() && *busy {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Terminates the underlying worker process immediately to unblock any stuck native decode.
+    fn force_kill(&self) {
+        if let Ok(mut child) = self.child.lock() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+
+    fn send_and_recv(&self, req: &WorkerRequest) -> Result<WorkerResponse, IpcError> {
+        // Hold `stdout` for the duration of the 1-to-1 request/response exchange on this worker,
+        // while `stdin` is locked only for the brief write so `send_cancel()` never blocks.
+        let mut stdout = self.stdout.lock().unwrap_or_else(|e| e.into_inner());
+        {
+            let mut busy = self.busy.lock().unwrap_or_else(|e| e.into_inner());
+            *busy = true;
+        }
+        struct BusyGuard<'a> {
+            busy: &'a Mutex<bool>,
+            cv: &'a Condvar,
+        }
+        impl Drop for BusyGuard<'_> {
+            fn drop(&mut self) {
+                let mut b = self.busy.lock().unwrap_or_else(|e| e.into_inner());
+                *b = false;
+                self.cv.notify_all();
+            }
+        }
+        let _guard = BusyGuard {
+            busy: &self.busy,
+            cv: &self.idle_cv,
+        };
+
         if let Ok(mut st) = self.stderr_state.lock() {
             st.reset_for_request();
         }
-        write_worker_request(&mut self.stdin, req)?;
-        read_worker_response(&mut self.stdout)
+        {
+            let mut stdin = self.stdin.lock().unwrap_or_else(|e| e.into_inner());
+            write_worker_request(&mut *stdin, req)?;
+        }
+        read_worker_response(&mut *stdout)
     }
 
     /// Reaps a dead/failed worker and drains its stderr pipe so crash attribution
     /// includes the exact exit status, active plugin (if any), and panic/backtrace output.
-    fn collect_crash_diagnostics(mut self) -> (Option<ExitStatus>, Option<ErrorSource>, String) {
-        let status = match self.child.try_wait() {
-            Ok(Some(st)) => Some(st),
-            _ => {
-                let _ = self.child.kill();
-                self.child.wait().ok()
-            }
-        };
-        if let Some(handle) = self.stderr_thread.take() {
+    fn collect_crash_diagnostics(&self) -> (Option<ExitStatus>, Option<ErrorSource>, String) {
+        let status = self
+            .child
+            .lock()
+            .ok()
+            .and_then(|mut child| match child.try_wait() {
+                Ok(Some(st)) => Some(st),
+                _ => {
+                    let _ = child.kill();
+                    child.wait().ok()
+                }
+            });
+        if let Some(handle) = self.stderr_thread.lock().ok().and_then(|mut g| g.take()) {
             let _ = handle.join();
         }
         let (active_plugin, stderr_text) = self
@@ -134,19 +216,22 @@ impl WorkerProcess {
 
 impl Drop for WorkerProcess {
     fn drop(&mut self) {
-        if !self.is_exited() {
-            let _ = self.child.kill();
+        if let Ok(mut child) = self.child.lock() {
+            if !matches!(child.try_wait(), Ok(Some(_))) {
+                let _ = child.kill();
+            }
+            let _ = child.wait();
         }
-        let _ = self.child.wait();
     }
 }
 
 /// Thread-safe v2 client for a disposable out-of-process `glimpse-worker` subprocess.
 ///
-/// Supports strictly 3 universal format-blind operations: `open`, `dispatch`, and `call_capability`.
+/// Supports cooperative cancellation + bounded hard-kill preemption so rapid keyboard/mouse
+/// file switching never queues stale decodes behind slow archives, PDFs, or large images.
 pub struct WorkerClient {
     idle_secs: u64,
-    state: Mutex<Option<WorkerProcess>>,
+    state: Mutex<Option<Arc<WorkerProcess>>>,
 }
 
 impl WorkerClient {
@@ -168,12 +253,63 @@ impl WorkerClient {
             max_redirects,
             context: context.clone(),
         };
-        match self.request(&req, Some(path))? {
-            WorkerResponse::View { view } => Ok(*view),
-            WorkerResponse::Error { message, detail } => {
+        match self.request(&req, Some(path), None)? {
+            Some(WorkerResponse::View { view }) => Ok(*view),
+            Some(WorkerResponse::Error { message, detail }) => {
                 Err(worker_response_to_error(message, detail, Some(path)))
             }
-            other => bail!("unexpected worker response for open: {other:?}"),
+            Some(WorkerResponse::Cancelled) | None => bail!("preview decode cancelled"),
+            Some(other) => bail!("unexpected worker response for open: {other:?}"),
+        }
+    }
+
+    /// Generation-aware, preemptive open used by interactive navigation (`load_current`).
+    ///
+    /// Returns `Ok(None)` cleanly (never an error) whenever a newer navigation generation
+    /// supersedes `expected_gen` before or during decoding.
+    pub fn open_cancellable(
+        &self,
+        path: &Path,
+        max_redirects: u8,
+        context: &RenderContext,
+        expected_gen: u64,
+        latest_gen: &AtomicU64,
+    ) -> Result<Option<PluginView>> {
+        if latest_gen.load(Ordering::SeqCst) != expected_gen {
+            return Ok(None);
+        }
+        let req = WorkerRequest::Open {
+            path: path.to_path_buf(),
+            max_redirects,
+            context: context.clone(),
+        };
+        match self.request(&req, Some(path), Some((expected_gen, latest_gen)))? {
+            None | Some(WorkerResponse::Cancelled) => Ok(None),
+            Some(WorkerResponse::View { view }) => {
+                if latest_gen.load(Ordering::SeqCst) != expected_gen {
+                    Ok(None)
+                } else {
+                    Ok(Some(*view))
+                }
+            }
+            Some(WorkerResponse::Error { message, detail }) => {
+                if latest_gen.load(Ordering::SeqCst) != expected_gen {
+                    Ok(None)
+                } else {
+                    Err(worker_response_to_error(message, detail, Some(path)))
+                }
+            }
+            Some(other) => bail!("unexpected worker response for open: {other:?}"),
+        }
+    }
+
+    /// Sends a cooperative cancel signal to any currently executing request without blocking.
+    pub fn cancel_in_flight(&self) {
+        let current = self.state.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some(proc) = current
+            && proc.is_busy()
+        {
+            proc.send_cancel();
         }
     }
 
@@ -195,19 +331,20 @@ impl WorkerClient {
             payload: payload.map(str::to_string),
             context: context.clone(),
         };
-        match self.request(&req, Some(path))? {
-            WorkerResponse::View { view } => Ok(WorkerDispatchResult::View(view)),
-            WorkerResponse::Effects {
+        match self.request(&req, Some(path), None)? {
+            Some(WorkerResponse::View { view }) => Ok(WorkerDispatchResult::View(view)),
+            Some(WorkerResponse::Effects {
                 effects,
                 session_state,
-            } => Ok(WorkerDispatchResult::Effects {
+            }) => Ok(WorkerDispatchResult::Effects {
                 effects,
                 session_state,
             }),
-            WorkerResponse::Error { message, detail } => {
+            Some(WorkerResponse::Error { message, detail }) => {
                 Err(worker_response_to_error(message, detail, Some(path)))
             }
-            other => bail!("unexpected worker response for dispatch: {other:?}"),
+            Some(WorkerResponse::Cancelled) | None => bail!("plugin dispatch cancelled"),
+            Some(other) => bail!("unexpected worker response for dispatch: {other:?}"),
         }
     }
 
@@ -224,63 +361,139 @@ impl WorkerClient {
             payload: payload_json.to_string(),
             context: context.clone(),
         };
-        match self.request(&req, None)? {
-            WorkerResponse::Capability { payload } => Ok(payload),
-            WorkerResponse::Error { message, detail } => {
+        match self.request(&req, None, None)? {
+            Some(WorkerResponse::Capability { payload }) => Ok(payload),
+            Some(WorkerResponse::Error { message, detail }) => {
                 Err(worker_response_to_error(message, detail, None))
             }
-            other => bail!("unexpected worker response for call_capability: {other:?}"),
+            Some(WorkerResponse::Cancelled) | None => Ok(None),
+            Some(other) => bail!("unexpected worker response for call_capability: {other:?}"),
         }
     }
 
-    /// Gracefully stops any running worker subprocess and reaps its exit status.
+    /// Gracefully stops any running worker subprocess and reaps its exit status so Windows
+    /// native plugin `.dll` handles are released immediately.
     pub fn shutdown(&self) {
-        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(mut proc) = guard.take() {
-            if !proc.is_exited() {
-                let _ = proc.send_and_recv(&WorkerRequest::Shutdown);
+        let taken = self.state.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(proc) = taken
+            && !proc.is_exited()
+        {
+            if proc.is_busy() {
+                proc.send_cancel();
+                if !proc.wait_idle_timeout(COOPERATIVE_CANCEL_GRACE) {
+                    proc.force_kill();
+                    return;
+                }
             }
-            drop(proc);
+            let _ = proc.send_and_recv(&WorkerRequest::Shutdown);
+            proc.force_kill();
         }
     }
 
-    fn request(&self, req: &WorkerRequest, target_path: Option<&Path>) -> Result<WorkerResponse> {
-        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+    fn acquire_or_preempt(
+        &self,
+        target_path: Option<&Path>,
+        cancel_guard: Option<(u64, &AtomicU64)>,
+    ) -> Result<Option<(Arc<WorkerProcess>, bool)>> {
+        if let Some((expected, latest)) = cancel_guard
+            && latest.load(Ordering::SeqCst) != expected
+        {
+            return Ok(None);
+        }
 
-        for attempt in 0..2 {
-            let had_existing = guard.is_some();
-            if let Some(proc) = guard.as_mut()
-                && proc.is_exited()
+        // If a previous request is busy on the active worker and this call is generation-guarded,
+        // preempt it cooperatively first, then hard-replace the disposable worker if it stays stuck.
+        if let Some((expected, latest)) = cancel_guard {
+            let existing = self.state.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            if let Some(proc) = existing
+                && proc.is_busy()
             {
-                *guard = None;
-            }
-
-            if guard.is_none() {
-                *guard = Some(spawn_worker_process(self.idle_secs).map_err(|err| {
-                    let mut info = PreviewErrorInfo::core(
-                        "glimpse-worker",
-                        err.to_string(),
-                        format!("{err:#}"),
+                proc.send_cancel();
+                let became_idle = proc.wait_idle_timeout(COOPERATIVE_CANCEL_GRACE);
+                if latest.load(Ordering::SeqCst) != expected {
+                    return Ok(None);
+                }
+                if !became_idle {
+                    warn!(
+                        "preempting unresponsive glimpse-worker decode after {}ms to keep navigation instant",
+                        COOPERATIVE_CANCEL_GRACE.as_millis()
                     );
-                    if let Some(p) = target_path {
-                        info = info.with_path(p);
+                    let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    if guard.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &proc)) {
+                        *guard = None;
                     }
-                    anyhow::Error::new(WorkerClientError {
-                        info: Box::new(info),
-                    })
-                })?);
+                    drop(guard);
+                    proc.force_kill();
+                }
             }
+        }
 
-            let proc = guard.as_mut().expect("worker just spawned");
+        if let Some((expected, latest)) = cancel_guard
+            && latest.load(Ordering::SeqCst) != expected
+        {
+            return Ok(None);
+        }
+
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let had_existing = guard.is_some();
+        if let Some(proc) = guard.as_ref()
+            && proc.is_exited()
+        {
+            *guard = None;
+        }
+        if let Some(proc) = guard.as_ref() {
+            return Ok(Some((Arc::clone(proc), had_existing)));
+        }
+
+        let spawned = Arc::new(spawn_worker_process(self.idle_secs).map_err(|err| {
+            let mut info =
+                PreviewErrorInfo::core("glimpse-worker", err.to_string(), format!("{err:#}"));
+            if let Some(p) = target_path {
+                info = info.with_path(p);
+            }
+            anyhow::Error::new(WorkerClientError {
+                info: Box::new(info),
+            })
+        })?);
+        *guard = Some(Arc::clone(&spawned));
+        Ok(Some((spawned, false)))
+    }
+
+    fn request(
+        &self,
+        req: &WorkerRequest,
+        target_path: Option<&Path>,
+        cancel_guard: Option<(u64, &AtomicU64)>,
+    ) -> Result<Option<WorkerResponse>> {
+        for attempt in 0..2 {
+            let Some((proc, had_existing)) = self.acquire_or_preempt(target_path, cancel_guard)?
+            else {
+                return Ok(None);
+            };
+
             match proc.send_and_recv(req) {
-                Ok(resp) => return Ok(resp),
+                Ok(resp) => return Ok(Some(resp)),
+                Err(IpcError::Io(_))
+                    if cancel_guard
+                        .is_some_and(|(exp, latest)| latest.load(Ordering::SeqCst) != exp) =>
+                {
+                    // This request was intentionally superseded/preempted by a newer navigation step.
+                    return Ok(None);
+                }
                 Err(IpcError::Io(err)) if attempt == 0 && had_existing => {
                     debug!(error = %err, "retrying request on freshly respawned glimpse-worker");
-                    *guard = None;
+                    let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    if guard.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &proc)) {
+                        *guard = None;
+                    }
                 }
                 Err(err) => {
-                    let dead = guard.take();
-                    let info = build_worker_crash_error(&err, dead, target_path);
+                    let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    if guard.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &proc)) {
+                        *guard = None;
+                    }
+                    drop(guard);
+                    let info = build_worker_crash_error(&err, Some(&proc), target_path);
                     return Err(WorkerClientError {
                         info: Box::new(info),
                     }
@@ -326,7 +539,7 @@ fn worker_response_to_error(
 
 fn build_worker_crash_error(
     ipc_err: &IpcError,
-    dead_worker: Option<WorkerProcess>,
+    dead_worker: Option<&WorkerProcess>,
     target_path: Option<&Path>,
 ) -> PreviewErrorInfo {
     let (status, active_plugin, stderr_text) = dead_worker
@@ -421,10 +634,12 @@ fn spawn_worker_process(idle_secs: u64) -> Result<WorkerProcess> {
     });
 
     Ok(WorkerProcess {
-        child,
-        stdin: BufWriter::with_capacity(64 * 1024, stdin),
-        stdout: BufReader::with_capacity(256 * 1024, stdout),
+        child: Mutex::new(child),
+        stdin: Mutex::new(BufWriter::with_capacity(64 * 1024, stdin)),
+        stdout: Mutex::new(BufReader::with_capacity(256 * 1024, stdout)),
         stderr_state,
-        stderr_thread,
+        stderr_thread: Mutex::new(stderr_thread),
+        busy: Mutex::new(false),
+        idle_cv: Condvar::new(),
     })
 }

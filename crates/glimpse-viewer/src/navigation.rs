@@ -76,8 +76,15 @@ impl GlimpseViewer {
             return;
         }
 
-        // If an interactive MediaStage exists in the active surface, zoom it.
+        // If a PageFlow document viewport exists in the active surface, zoom it directly.
         let is_embedded = self.embedded.as_ref().is_some_and(|e| e.view.is_some());
+        let first_flow_id = self.active_surface().page_flows.keys().next().cloned();
+        if let Some(flow_id) = first_flow_id {
+            self.adjust_page_flow_zoom(is_embedded, &flow_id, direction as isize, cx);
+            return;
+        }
+
+        // If an interactive MediaStage exists in the active surface, zoom it.
         let first_media_id = self.active_surface().media_stages.keys().next().cloned();
         if let Some(media_id) = first_media_id {
             let (w, h) = self.media_dims_for(is_embedded, &media_id);
@@ -107,7 +114,7 @@ impl GlimpseViewer {
         let next = (self.current_index as isize + delta).rem_euclid(len) as usize;
         if next != self.current_index {
             self.current_index = next;
-            self.load_current(window, cx);
+            self.load_current(true, window, cx);
             cx.notify();
         }
     }

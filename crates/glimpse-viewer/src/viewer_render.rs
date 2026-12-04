@@ -34,7 +34,7 @@ use crate::{
     ui_runtime::{
         UiRenderCallbacks, UiRenderEnv, active_accent_colors, active_toggle_variant,
         error_panel::{ErrorPanelProps, render_error_panel},
-        map_icon, map_tone,
+        islands_primary_variant, map_icon, map_tone,
         media_stage::{MediaStageCallbacks, render_lightbox_overlay},
         render_ui_node,
         virtual_text::DEFAULT_TEXT_FONT_SIZE,
@@ -96,7 +96,7 @@ impl GlimpseViewer {
                 .unwrap_or(sb.default_open);
             left_controls = left_controls.child(
                 Button::new("hdr-toggle-sidebar")
-                    .with_variant(active_toggle_variant(is_open))
+                    .with_variant(active_toggle_variant(is_open, cx))
                     .compact()
                     .icon(LucideIcon::PanelLeft)
                     .tooltip(sb.title.clone().unwrap_or_else(|| "Sidebar".to_string()))
@@ -124,7 +124,7 @@ impl GlimpseViewer {
         left_controls = left_controls
             .child(
                 Button::new("hdr-topmost")
-                    .with_variant(active_toggle_variant(self.prefs.topmost))
+                    .with_variant(active_toggle_variant(self.prefs.topmost, cx))
                     .compact()
                     .icon(LucideIcon::ArrowUpToLine)
                     .tooltip(if self.prefs.topmost {
@@ -140,7 +140,7 @@ impl GlimpseViewer {
             )
             .child(
                 Button::new("hdr-pin")
-                    .with_variant(active_toggle_variant(self.prefs.pinned))
+                    .with_variant(active_toggle_variant(self.prefs.pinned, cx))
                     .compact()
                     .icon(if self.prefs.pinned {
                         LucideIcon::Pin
@@ -276,7 +276,7 @@ impl GlimpseViewer {
         right_group = right_group
             .child(
                 Button::new("hdr-search")
-                    .with_variant(active_toggle_variant(self.search.show))
+                    .with_variant(active_toggle_variant(self.search.show, cx))
                     .compact()
                     .icon(IconName::Search)
                     .tooltip(s.tip_search)
@@ -296,7 +296,7 @@ impl GlimpseViewer {
             )
             .child(
                 Button::new("hdr-inspector")
-                    .with_variant(active_toggle_variant(self.prefs.show_spotter))
+                    .with_variant(active_toggle_variant(self.prefs.show_spotter, cx))
                     .compact()
                     .icon(IconName::Info)
                     .tooltip(s.tip_inspector)
@@ -394,10 +394,10 @@ impl GlimpseViewer {
             } => {
                 // Dynamically hydrate live host toggle states with zero plugin hardcoding!
                 let live_active = *active || self.is_action_live_active(action, is_embedded);
-                let variant = if *primary || live_active {
-                    ButtonVariant::Primary
+                let variant = if *primary {
+                    islands_primary_variant(cx)
                 } else {
-                    ButtonVariant::Ghost
+                    active_toggle_variant(live_active, cx)
                 };
                 let mut btn = Button::new(ElementId::Name(format!("hdr-item-{id}").into()))
                     .with_variant(variant)
@@ -496,7 +496,7 @@ impl GlimpseViewer {
                 on_reset,
                 on_inc,
             } => {
-                // Live zoom percentage reflection when stepper drives a `MediaZoom` host effect.
+                // Live zoom percentage reflection for MediaStage & PageFlow host effects.
                 let live_label = match on_dec {
                     EventTarget::Host {
                         effect: HostEffect::MediaZoom { media_id, .. },
@@ -506,6 +506,14 @@ impl GlimpseViewer {
                         .get(media_id)
                         .and_then(|st| st.zoom_percent())
                         .map(|p| format!("{p}%"))
+                        .unwrap_or_else(|| label.clone()),
+                    EventTarget::Host {
+                        effect: HostEffect::PageFlowZoom { flow_id, .. },
+                    } => self
+                        .surface_for(is_embedded)
+                        .page_flows
+                        .get(flow_id)
+                        .map(|st| format!("{}%", st.effective_zoom_pct()))
                         .unwrap_or_else(|| label.clone()),
                     _ => label.clone(),
                 };
@@ -602,6 +610,13 @@ impl GlimpseViewer {
                 .get(media_id)
                 .copied()
                 .unwrap_or(false),
+            EventTarget::Host {
+                effect: HostEffect::PageFlowSetFit { flow_id, mode },
+            } => self
+                .surface_for(is_embedded)
+                .page_flows
+                .get(flow_id)
+                .is_some_and(|st| st.effective_fit() == *mode),
             EventTarget::Contributor {
                 plugin_id,
                 action_id,
@@ -675,10 +690,18 @@ impl GlimpseViewer {
             )
         });
 
+        let page_flow_info = surface
+            .page_flows
+            .values()
+            .next()
+            .filter(|pf| pf.page_count > 1)
+            .map(|pf| (pf.active_page + 1, pf.page_count));
+
         let has_plugin_status = !view.status_items.is_empty();
         if !has_plugin_status
             && vt_info.is_none()
             && busy_job.is_none()
+            && page_flow_info.is_none()
             && !self.search.matcher.is_active()
         {
             return None;
@@ -753,6 +776,21 @@ impl GlimpseViewer {
                     .bg(accent_bg)
                     .text_color(accent_fg)
                     .child(busy_label.clone())
+                    .into_any_element(),
+            );
+        }
+
+        if let Some((cur_page, total_pages)) = page_flow_info {
+            push_sep(&mut left_els);
+            left_els.push(
+                div()
+                    .px(px(6.0))
+                    .py(px(1.0))
+                    .rounded_full()
+                    .bg(accent_bg)
+                    .text_color(accent_fg)
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(format!("{cur_page} / {total_pages}"))
                     .into_any_element(),
             );
         }
@@ -1487,7 +1525,10 @@ impl GlimpseViewer {
             )
             .child(
                 Button::new("search-case")
-                    .with_variant(active_toggle_variant(self.search.options.case_sensitive))
+                    .with_variant(active_toggle_variant(
+                        self.search.options.case_sensitive,
+                        cx,
+                    ))
                     .compact()
                     .label("Aa")
                     .tooltip(s.tip_search_case)
@@ -1498,7 +1539,7 @@ impl GlimpseViewer {
             )
             .child(
                 Button::new("search-word")
-                    .with_variant(active_toggle_variant(self.search.options.whole_word))
+                    .with_variant(active_toggle_variant(self.search.options.whole_word, cx))
                     .compact()
                     .label("Ab")
                     .tooltip(s.tip_search_whole_word)
@@ -1509,7 +1550,7 @@ impl GlimpseViewer {
             )
             .child(
                 Button::new("search-regex")
-                    .with_variant(active_toggle_variant(self.search.options.use_regex))
+                    .with_variant(active_toggle_variant(self.search.options.use_regex, cx))
                     .compact()
                     .label(".*")
                     .tooltip(s.tip_search_regex)
@@ -1601,7 +1642,9 @@ impl GlimpseViewer {
         let e_mw = entity.clone();
         let e_md = entity.clone();
         let e_mm = entity.clone();
-        let e_mu = entity;
+        let e_mu = entity.clone();
+        let e_pfz = entity.clone();
+        let e_pfs = entity;
 
         UiRenderCallbacks {
             on_dispatch: Rc::new(move |target, window, cx| {
@@ -1707,6 +1750,17 @@ impl GlimpseViewer {
                     {
                         cx.notify();
                     }
+                });
+            }),
+            on_page_flow_zoom: Rc::new(move |flow_id, dir, _window, cx| {
+                e_pfz.update(cx, |this, cx| {
+                    this.adjust_page_flow_zoom(is_embedded, &flow_id, dir, cx);
+                });
+            }),
+            on_page_flow_scroll: Rc::new(move |_window, cx| {
+                e_pfs.update(cx, |this, cx| {
+                    this.last_scroll_activity = Some(std::time::Instant::now());
+                    cx.notify();
                 });
             }),
         }
@@ -1822,7 +1876,7 @@ impl GlimpseViewer {
                         }) as Box<dyn Fn(&mut Window, &mut App) + 'static>
                     }),
                     on_retry: Box::new(move |window, cx| {
-                        e_retry.update(cx, |this, cx| this.load_current(window, cx));
+                        e_retry.update(cx, |this, cx| this.load_current(false, window, cx));
                     }),
                 },
                 cx,
@@ -2408,8 +2462,9 @@ impl Render for GlimpseViewer {
             return div().size_full().into_any_element();
         }
 
-        // Rasterize any pure-Rust SVGs at exact zoom × DPI before layout/paint.
+        // Rasterize any pure-Rust SVGs at exact zoom × DPI and sync paged-document scroll/thumbnails.
         self.ensure_svgs_rasterized(window, cx);
+        self.sync_page_flows();
 
         // Zero-flash post-present reveal on Windows (alpha=0 -> Frame 1 presented -> alpha=255).
         if let Some(reveal_gen) = self.pending_reveal_gen.take() {

@@ -62,7 +62,14 @@ impl AsyncIpcQueue {
     pub async fn recv(&self) -> Option<DaemonCommand> {
         std::future::poll_fn(|cx| {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(cmd) = guard.0.pop_front() {
+            if let Some(mut cmd) = guard.0.pop_front() {
+                if matches!(cmd, DaemonCommand::Preview { .. }) {
+                    while let Some(DaemonCommand::Preview { .. }) = guard.0.front() {
+                        if let Some(newer) = guard.0.pop_front() {
+                            cmd = newer;
+                        }
+                    }
+                }
                 Poll::Ready(Some(cmd))
             } else if guard.2 {
                 Poll::Ready(None)
@@ -171,13 +178,48 @@ pub fn open_via_worker_cached(
     max_redirects: u8,
     context: &glimpse_core::RenderContext,
 ) -> anyhow::Result<Arc<PluginView>> {
-    let probe = FileProbe::from_path(path)?;
-    let key = CacheKey::from_probe(&probe);
-    if let Some(hit) = cache.get(&key) {
+    let cache_key = CacheKey::from_path_metadata(path).map(|(k, _, _)| k);
+    if let Some(key) = &cache_key
+        && let Some(hit) = cache.get(key)
+    {
         return Ok(hit);
     }
 
     let view = Arc::new(worker.open(path, max_redirects, context)?);
-    cache.insert(key, view.clone());
+    if let Some(key) = cache_key {
+        cache.insert(key, Arc::clone(&view));
+    }
     Ok(view)
+}
+
+/// Generation-aware, preemptible cached open for interactive keyboard & mouse navigation.
+pub fn open_via_worker_cached_cancellable(
+    path: &Path,
+    worker: &WorkerClient,
+    cache: &PreviewCache,
+    max_redirects: u8,
+    context: &glimpse_core::RenderContext,
+    expected_gen: u64,
+    latest_gen: &std::sync::atomic::AtomicU64,
+) -> anyhow::Result<Option<Arc<PluginView>>> {
+    if latest_gen.load(std::sync::atomic::Ordering::SeqCst) != expected_gen {
+        return Ok(None);
+    }
+    let cache_key = CacheKey::from_path_metadata(path).map(|(k, _, _)| k);
+    if let Some(key) = &cache_key
+        && let Some(hit) = cache.get(key)
+    {
+        return Ok(Some(hit));
+    }
+
+    let Some(view) =
+        worker.open_cancellable(path, max_redirects, context, expected_gen, latest_gen)?
+    else {
+        return Ok(None);
+    };
+    let view = Arc::new(view);
+    if let Some(key) = cache_key {
+        cache.insert(key, Arc::clone(&view));
+    }
+    Ok(Some(view))
 }

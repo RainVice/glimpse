@@ -24,6 +24,7 @@ use crate::{
     ui_runtime::{
         SearchMatcher, SearchOptions,
         media_stage::ImageStageState,
+        page_flow::PageFlowState,
         virtual_text::{DEFAULT_TEXT_FONT_SIZE, PreparedTextView, ViewportSliceKey},
     },
     webview::NativeWebViewHost,
@@ -149,6 +150,9 @@ pub struct ViewSurfaceState {
     pub media_stages: HashMap<String, ImageStageState>,
     pub media_rotations: HashMap<String, u8>,
     pub media_checkerboards: HashMap<String, bool>,
+    pub page_flows: HashMap<String, PageFlowState>,
+    /// Live active item indices synced into sidebar `VirtualList` widgets (e.g. PDF thumbnails).
+    pub synced_list_active: HashMap<String, usize>,
     pub scroll_handles: HashMap<String, ScrollHandle>,
     pub virtual_texts: HashMap<String, VirtualTextSurface>,
     pub busy_contributor: Option<BusyContributorJob>,
@@ -176,6 +180,8 @@ impl Default for ViewSurfaceState {
             media_stages: HashMap::new(),
             media_rotations: HashMap::new(),
             media_checkerboards: HashMap::new(),
+            page_flows: HashMap::new(),
+            synced_list_active: HashMap::new(),
             scroll_handles: HashMap::new(),
             virtual_texts: HashMap::new(),
             busy_contributor: None,
@@ -271,6 +277,11 @@ pub struct GlimpseViewer {
     pub in_file_manager: bool,
     pub reveal_generation: u64,
     pub decode_generation: u64,
+    /// Atomic mirror of `decode_generation` shared with background decode tasks & `WorkerClient`
+    /// for zero-delay stale skipping and cooperative preemption.
+    pub decode_gen_atomic: Arc<AtomicU64>,
+    /// Timestamp of the previous file switch, used to auto-debounce burst keyboard navigation.
+    pub last_nav_at: Option<Instant>,
     pub preload_generation: Arc<AtomicU64>,
     pub remote_image_gen: Arc<AtomicU64>,
     pub pending_reveal_gen: Option<u64>,

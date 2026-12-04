@@ -63,6 +63,8 @@ pub enum IconToken {
     Check,
     ArrowUpDown,
     ChevronsDownUp,
+    ArrowLeftRight,
+    Maximize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -229,6 +231,21 @@ pub enum EmbeddedTarget {
     TempFile { path: PathBuf, display_name: String },
 }
 
+/// Viewport fitting policy for a paged document flow (`UiNode::PageFlow`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PageFitMode {
+    /// Single-page documents fit the whole page centered (`FitPage`); multi-page documents fit width (`FitWidth`).
+    #[default]
+    Auto,
+    /// Fit page width comfortably inside the preview viewport (centered horizontally).
+    FitWidth,
+    /// Fit an entire page inside the preview viewport (centered horizontally and vertically).
+    FitPage,
+    /// Explicit user zoom factor (`50%..=300%`) controlled via Ctrl+Wheel / shortcuts / header stepper.
+    Manual,
+}
+
 /// Built-in format-blind host actions executed directly inside `glimpse-viewer` without a
 /// worker round-trip.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -284,6 +301,16 @@ pub enum HostEffect {
     },
     MediaToggleCheckerboard {
         media_id: String,
+    },
+    /// Adjusts zoom on a [`UiNode::PageFlow`] (`delta > 0` zoom in, `< 0` zoom out, `0` reset).
+    PageFlowZoom {
+        flow_id: String,
+        delta: i8,
+    },
+    /// Switches the fitting mode (`FitWidth` / `FitPage` / `Auto`) on a [`UiNode::PageFlow`].
+    PageFlowSetFit {
+        flow_id: String,
+        mode: PageFitMode,
     },
     WebEval {
         frame_id: String,
@@ -630,6 +657,19 @@ pub enum MediaSource {
     },
 }
 
+/// Single rendered page inside a declarative [`UiNode::PageFlow`] document viewport.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PageFlowItem {
+    pub id: String,
+    pub source: MediaSource,
+    pub width: u32,
+    pub height: u32,
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub searchable_text: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "shape", rename_all = "snake_case")]
 pub enum VectorShape {
@@ -788,6 +828,21 @@ pub enum UiNode {
         caption: Option<String>,
         on_click: Option<EventTarget>,
     },
+    /// Centered continuous paged document viewport (PDF, presentations, multi-page scans) with
+    /// native host-side 0ms zoom (Ctrl+Wheel / FitWidth / FitPage / Manual), 2D scrolling, and
+    /// bidirectional sidebar thumbnail scroll synchronization.
+    PageFlow {
+        id: String,
+        pages: Vec<PageFlowItem>,
+        #[serde(default)]
+        default_fit: PageFitMode,
+        /// Optional sidebar `VirtualList` ID whose active highlight & scroll offset stay synced
+        /// with the currently visible page in this flow.
+        #[serde(default)]
+        sync_thumb_list_id: Option<String>,
+        #[serde(default)]
+        empty_message: Option<String>,
+    },
     VectorCanvas {
         width: Option<f32>,
         height: f32,
@@ -800,6 +855,9 @@ pub enum UiNode {
         tooltip: Option<String>,
         primary: bool,
         active: bool,
+        /// Render as a sleek borderless transparent icon/action button (e.g. inside `PanelHeader`).
+        #[serde(default)]
+        ghost: bool,
         disabled: bool,
         action: EventTarget,
     },
@@ -905,6 +963,7 @@ impl UiNode {
         match self {
             Self::VirtualText { .. } => push(WidgetKind::VirtualText),
             Self::MediaStage { .. } => push(WidgetKind::MediaStage),
+            Self::PageFlow { .. } => push(WidgetKind::PageFlow),
             Self::DataGrid { .. } => push(WidgetKind::DataGrid),
             Self::VirtualList { items, .. } => {
                 push(WidgetKind::VirtualList);
@@ -970,6 +1029,7 @@ impl UiNode {
 pub enum WidgetKind {
     VirtualText,
     MediaStage,
+    PageFlow,
     DataGrid,
     VirtualList,
     WebFrame,

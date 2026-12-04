@@ -160,6 +160,7 @@ impl Decoder for PluginPackageDecoder {
                 tooltip: None,
                 primary: true,
                 active: false,
+                ghost: false,
                 disabled: false,
                 action: install_target.clone(),
             }],

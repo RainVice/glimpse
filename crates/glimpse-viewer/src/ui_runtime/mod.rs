@@ -1,6 +1,7 @@
 pub mod data_grid;
 pub mod error_panel;
 pub mod media_stage;
+pub mod page_flow;
 pub mod rich_text;
 pub mod virtual_list;
 pub mod virtual_text;
@@ -16,7 +17,7 @@ use gpui_kit::{
     base::{Disableable as _, Scrollbar, TextSelectionHandle},
     component::{
         ActiveTheme, Icon, Sizable,
-        button::{Button, ButtonVariant, ButtonVariants},
+        button::{Button, ButtonCustomVariant, ButtonVariant, ButtonVariants},
         input::Input,
     },
     *,
@@ -33,6 +34,7 @@ use crate::{
             MediaStageCallbacks, PreparedMediaSurface, render_inline_media,
             render_interactive_media_stage,
         },
+        page_flow::{PageFlowState, render_page_flow},
         rich_text::{
             OpenUrlFn, RichTextStyleOpts, apply_text_size, render_rich_text, render_vector_canvas,
         },
@@ -79,6 +81,8 @@ pub const fn map_icon(token: IconToken) -> LucideIcon {
         IconToken::Check => LucideIcon::Check,
         IconToken::ArrowUpDown => LucideIcon::ArrowUpDown,
         IconToken::ChevronsDownUp => LucideIcon::ChevronsDownUp,
+        IconToken::ArrowLeftRight => LucideIcon::ArrowLeftRight,
+        IconToken::Maximize => LucideIcon::Maximize,
     }
 }
 
@@ -107,12 +111,37 @@ pub fn active_accent_colors(cx: &App) -> (Hsla, Hsla, Hsla) {
     }
 }
 
-pub fn active_toggle_variant(active: bool) -> ButtonVariant {
+/// JetBrains Islands active toggle button variant: soft tinted blue pill (`~20%` opacity with
+/// vibrant accent icon/text) instead of harsh solid white blocks in Dark mode.
+pub fn active_toggle_variant(active: bool, cx: &App) -> ButtonVariant {
     if active {
-        ButtonVariant::Primary
+        let (base, fg, _) = active_accent_colors(cx);
+        let is_dark = cx.theme().background.l < 0.5;
+        ButtonVariant::Custom(
+            ButtonCustomVariant::new(cx)
+                .color(base)
+                .foreground(fg)
+                .hover_foreground(fg)
+                .hover(base.opacity(if is_dark { 0.32 } else { 0.22 }))
+                .active(base.opacity(if is_dark { 0.42 } else { 0.30 })),
+        )
     } else {
         ButtonVariant::Ghost
     }
+}
+
+/// JetBrains Islands primary CTA variant (used for prominent actions like installing a plugin).
+pub fn islands_primary_variant(cx: &App) -> ButtonVariant {
+    let (base, fg, _) = active_accent_colors(cx);
+    let is_dark = cx.theme().background.l < 0.5;
+    ButtonVariant::Custom(
+        ButtonCustomVariant::new(cx)
+            .color(base)
+            .foreground(fg)
+            .hover_foreground(fg)
+            .hover(base.opacity(if is_dark { 0.36 } else { 0.24 }))
+            .active(base.opacity(if is_dark { 0.46 } else { 0.34 })),
+    )
 }
 
 // ── Universal Search Matcher & Highlight Merger ─────────────────────────────────────────────────
@@ -253,6 +282,8 @@ pub type MediaMouseDownFn =
     Rc<dyn Fn(String, Point<Pixels>, usize, &mut Window, &mut App) + 'static>;
 pub type MediaMouseMoveFn = Rc<dyn Fn(String, Point<Pixels>, &mut Window, &mut App) + 'static>;
 pub type MediaMouseUpFn = Rc<dyn Fn(String, &mut Window, &mut App) + 'static>;
+pub type PageFlowZoomCb = Rc<dyn Fn(String, isize, &mut Window, &mut App) + 'static>;
+pub type PageFlowScrollCb = Rc<dyn Fn(&mut Window, &mut App) + 'static>;
 pub type RenderEmbeddedFn<'a> = &'a dyn Fn(&str, &EmbeddedTarget, Option<&str>, &App) -> AnyElement;
 
 pub struct UiRenderCallbacks {
@@ -264,6 +295,8 @@ pub struct UiRenderCallbacks {
     pub on_media_down: MediaMouseDownFn,
     pub on_media_move: MediaMouseMoveFn,
     pub on_media_up: MediaMouseUpFn,
+    pub on_page_flow_zoom: PageFlowZoomCb,
+    pub on_page_flow_scroll: PageFlowScrollCb,
 }
 
 pub struct UiRenderEnv<'a> {
@@ -363,8 +396,10 @@ pub fn render_ui_node(node: &UiNode, env: &UiRenderEnv<'_>, cx: &App) -> AnyElem
                 }
                 SurfaceStyle::PanelHeader => el
                     .w_full()
+                    .min_w(px(0.0))
                     .h(px(crate::islands::ISLAND_PANEL_HEADER_HEIGHT))
-                    .px_3()
+                    .pl_3()
+                    .pr_2()
                     .flex_shrink_0()
                     .bg(cx.theme().secondary.opacity(0.12))
                     .border_b_1()
@@ -724,6 +759,7 @@ pub fn render_ui_node(node: &UiNode, env: &UiRenderEnv<'_>, cx: &App) -> AnyElem
                 .get(id)
                 .cloned()
                 .unwrap_or_else(ScrollHandle::new);
+            let synced_active_idx = env.surface.synced_list_active.get(id).copied();
             let dispatch = Rc::clone(&env.callbacks.on_dispatch);
             render_virtual_list(
                 id,
@@ -739,6 +775,7 @@ pub fn render_ui_node(node: &UiNode, env: &UiRenderEnv<'_>, cx: &App) -> AnyElem
                 &handle,
                 env.search,
                 env.active_match_index,
+                synced_active_idx,
                 |child, _idx| render_ui_node(child, env, cx),
                 move |target, window, cx| dispatch(target, window, cx),
                 cx,
@@ -871,6 +908,47 @@ pub fn render_ui_node(node: &UiNode, env: &UiRenderEnv<'_>, cx: &App) -> AnyElem
             }
         }
 
+        UiNode::PageFlow {
+            id,
+            pages,
+            default_fit,
+            sync_thumb_list_id,
+            empty_message,
+        } => {
+            let handle = env
+                .surface
+                .scroll_handles
+                .get(id)
+                .cloned()
+                .unwrap_or_else(ScrollHandle::new);
+            let fallback_state;
+            let state = if let Some(st) = env.surface.page_flows.get(id) {
+                st
+            } else {
+                let dims = pages.iter().map(|p| (p.width, p.height)).collect();
+                fallback_state = PageFlowState::new(*default_fit, sync_thumb_list_id.clone(), dims);
+                &fallback_state
+            };
+
+            let fid_z = id.clone();
+            let cb_zoom = Rc::clone(&env.callbacks.on_page_flow_zoom);
+            let cb_scroll = Rc::clone(&env.callbacks.on_page_flow_scroll);
+
+            render_page_flow(
+                id,
+                pages,
+                state,
+                empty_message.as_deref(),
+                &handle,
+                env.search,
+                env.active_match_index,
+                |page| resolve_media_surface(&page.id, &page.source, env).0,
+                Box::new(move |dir, w, cx| cb_zoom(fid_z.clone(), dir, w, cx)),
+                Box::new(move |w, cx| cb_scroll(w, cx)),
+                cx,
+            )
+        }
+
         UiNode::VectorCanvas {
             width,
             height,
@@ -884,16 +962,26 @@ pub fn render_ui_node(node: &UiNode, env: &UiRenderEnv<'_>, cx: &App) -> AnyElem
             tooltip,
             primary,
             active,
+            ghost,
             disabled,
             action,
         } => {
-            let mut btn = Button::new(ElementId::Name(format!("ui-btn-{id}").into()))
-                .with_variant(if *primary || *active {
-                    ButtonVariant::Primary
-                } else {
-                    ButtonVariant::Secondary
-                })
-                .compact();
+            let variant = if *primary {
+                islands_primary_variant(cx)
+            } else if *active {
+                active_toggle_variant(true, cx)
+            } else if *ghost {
+                ButtonVariant::Ghost
+            } else {
+                ButtonVariant::Secondary
+            };
+            let mut btn =
+                Button::new(ElementId::Name(format!("ui-btn-{id}").into())).with_variant(variant);
+            btn = if *ghost && label.is_none() {
+                btn.xsmall()
+            } else {
+                btn.compact()
+            };
             if let Some(tok) = icon {
                 btn = btn.icon(map_icon(*tok));
             }

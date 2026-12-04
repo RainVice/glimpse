@@ -34,9 +34,9 @@ pub use ui::{
     Align, ContextMenuItem, DefaultCopy, Direction, EmbeddedTarget, EventTarget, FontAsset,
     GridCell, GridColumn, GridRow, HeaderItem, HostEffect, IconToken, ImageFormatKind, InlineSpan,
     InspectorField, InspectorSection, Justify, ListItem, MAX_HEX_PREVIEW_BYTES, MediaSource,
-    PluginView, SegmentOption, SidebarSlot, StatusAlign, StatusItem, StyledSpan, SurfaceStyle,
-    TabItem, TableAlignment, TextSize, TextWeight, UiNode, UiTone, VectorShape, WebFrameSource,
-    WidgetKind, build_hex_fallback_view, spans_plain_text,
+    PageFitMode, PageFlowItem, PluginView, SegmentOption, SidebarSlot, StatusAlign, StatusItem,
+    StyledSpan, SurfaceStyle, TabItem, TableAlignment, TextSize, TextWeight, UiNode, UiTone,
+    VectorShape, WebFrameSource, WidgetKind, build_hex_fallback_view, spans_plain_text,
 };
 pub use updates::{
     AppUpdateManifest, CURRENT_APP_VERSION, DEFAULT_APP_RELEASES_API_URL,

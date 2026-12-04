@@ -42,9 +42,12 @@ pub enum DaemonCommand {
     Preview {
         req_id: RequestId,
         paths: Vec<PathBuf>,
-        /// When true (e.g. Explorer arrow-key navigation), only switch content if
+        /// When true (e.g. Explorer arrow-key or click navigation), only switch content if
         /// the preview overlay is already visible; never reopen a hidden warm viewer.
         only_if_visible: bool,
+        /// When true, do not replace the currently previewed file if the user pinned the window.
+        #[serde(default)]
+        respect_pin: bool,
     },
     /// Toggle preview for the given selection (close if already showing same target).
     Toggle {
@@ -160,6 +163,7 @@ mod tests {
             req_id: RequestId(42),
             paths: vec![PathBuf::from("/tmp/example.png")],
             only_if_visible: false,
+            respect_pin: false,
         };
 
         let mut buf = Vec::new();
@@ -190,6 +194,7 @@ mod tests {
                 req_id: RequestId(7),
                 paths: vec![PathBuf::from("demo.md")],
                 only_if_visible: true,
+                respect_pin: true,
             };
             send_message(&ep_clone, &cmd).unwrap();
         });
@@ -204,6 +209,7 @@ mod tests {
                 req_id: RequestId(7),
                 paths: vec![PathBuf::from("demo.md")],
                 only_if_visible: true,
+                respect_pin: true,
             }
         );
     }

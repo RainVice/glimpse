@@ -121,6 +121,8 @@ fn main() {
         }
     }));
 
+    let active_cancel: Arc<Mutex<Option<CancelToken>>> = Arc::new(Mutex::new(None));
+    let cancel_for_reader = Arc::clone(&active_cancel);
     let (tx, rx) = mpsc::channel::<WorkerRequest>();
     let _ = std::thread::Builder::new()
         .name("glimpse-worker-stdin".to_string())
@@ -128,7 +130,22 @@ fn main() {
             let stdin = std::io::stdin();
             let mut reader = BufReader::with_capacity(64 * 1024, stdin.lock());
             while let Ok(req) = read_worker_request(&mut reader) {
+                if matches!(req, WorkerRequest::Cancel) {
+                    if let Ok(guard) = cancel_for_reader.lock()
+                        && let Some(token) = guard.as_ref()
+                    {
+                        token.cancel();
+                    }
+                    // Cancel is fire-and-forget and never enqueued or answered with its own frame.
+                    continue;
+                }
                 let is_shutdown = matches!(req, WorkerRequest::Shutdown);
+                if is_shutdown
+                    && let Ok(guard) = cancel_for_reader.lock()
+                    && let Some(token) = guard.as_ref()
+                {
+                    token.cancel();
+                }
                 if tx.send(req).is_err() || is_shutdown {
                     break;
                 }
@@ -146,18 +163,29 @@ fn main() {
                 context,
             }) => {
                 let cancel = CancelToken::new();
-                let resp = match plugins.open_with_fallback(
+                if let Ok(mut guard) = active_cancel.lock() {
+                    *guard = Some(cancel.clone());
+                }
+                let outcome = plugins.open_with_fallback(
                     &host,
                     &registry,
                     &path,
                     max_redirects,
                     &context,
                     &cancel,
-                ) {
-                    Ok((_, view)) => WorkerResponse::View {
-                        view: Box::new(view),
-                    },
-                    Err(err) => error_response_from_anyhow(err, Some(&path)),
+                );
+                if let Ok(mut guard) = active_cancel.lock() {
+                    *guard = None;
+                }
+                let resp = if cancel.is_cancelled() {
+                    WorkerResponse::Cancelled
+                } else {
+                    match outcome {
+                        Ok((_, view)) => WorkerResponse::View {
+                            view: Box::new(view),
+                        },
+                        Err(err) => error_response_from_anyhow(err, Some(&path)),
+                    }
                 };
                 if write_worker_response(&mut writer, resp).is_err() {
                     break;
@@ -172,7 +200,10 @@ fn main() {
                 context,
             }) => {
                 let cancel = CancelToken::new();
-                let resp = match plugins.dispatch(
+                if let Ok(mut guard) = active_cancel.lock() {
+                    *guard = Some(cancel.clone());
+                }
+                let outcome = plugins.dispatch(
                     &host,
                     &plugin_id,
                     &path,
@@ -181,16 +212,24 @@ fn main() {
                     payload,
                     &context,
                     &cancel,
-                ) {
-                    Ok(DispatchOutcome::View(view)) => WorkerResponse::View { view },
-                    Ok(DispatchOutcome::Effects {
-                        effects,
-                        session_state,
-                    }) => WorkerResponse::Effects {
-                        effects,
-                        session_state,
-                    },
-                    Err(err) => error_response_from_anyhow(err, Some(&path)),
+                );
+                if let Ok(mut guard) = active_cancel.lock() {
+                    *guard = None;
+                }
+                let resp = if cancel.is_cancelled() {
+                    WorkerResponse::Cancelled
+                } else {
+                    match outcome {
+                        Ok(DispatchOutcome::View(view)) => WorkerResponse::View { view },
+                        Ok(DispatchOutcome::Effects {
+                            effects,
+                            session_state,
+                        }) => WorkerResponse::Effects {
+                            effects,
+                            session_state,
+                        },
+                        Err(err) => error_response_from_anyhow(err, Some(&path)),
+                    }
                 };
                 if write_worker_response(&mut writer, resp).is_err() {
                     break;
@@ -203,23 +242,36 @@ fn main() {
                 context,
             }) => {
                 let cancel = CancelToken::new();
+                if let Ok(mut guard) = active_cancel.lock() {
+                    *guard = Some(cancel.clone());
+                }
                 let resp = match serde_json::from_str::<serde_json::Value>(&payload) {
-                    Ok(val) => match plugins.call_capability(
-                        &host,
-                        &capability,
-                        plugin_id.as_deref(),
-                        val,
-                        &context,
-                        &cancel,
-                    ) {
-                        Ok(Some(out_val)) => WorkerResponse::Capability {
-                            payload: Some(out_val.to_string()),
-                        },
-                        Ok(None) => WorkerResponse::Capability { payload: None },
-                        Err(err) => error_response_from_anyhow(err, None),
-                    },
+                    Ok(val) => {
+                        let outcome = plugins.call_capability(
+                            &host,
+                            &capability,
+                            plugin_id.as_deref(),
+                            val,
+                            &context,
+                            &cancel,
+                        );
+                        if cancel.is_cancelled() {
+                            WorkerResponse::Cancelled
+                        } else {
+                            match outcome {
+                                Ok(Some(out_val)) => WorkerResponse::Capability {
+                                    payload: Some(out_val.to_string()),
+                                },
+                                Ok(None) => WorkerResponse::Capability { payload: None },
+                                Err(err) => error_response_from_anyhow(err, None),
+                            }
+                        }
+                    }
                     Err(err) => error_response_from_anyhow(err.into(), None),
                 };
+                if let Ok(mut guard) = active_cancel.lock() {
+                    *guard = None;
+                }
                 if write_worker_response(&mut writer, resp).is_err() {
                     break;
                 }
@@ -230,6 +282,7 @@ fn main() {
                     break;
                 }
             }
+            Ok(WorkerRequest::Cancel) => {}
             Ok(WorkerRequest::Shutdown) => {
                 let _ = write_worker_response(&mut writer, WorkerResponse::Ok);
                 break;

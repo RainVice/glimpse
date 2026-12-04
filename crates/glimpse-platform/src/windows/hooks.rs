@@ -17,8 +17,8 @@ use windows::Win32::{
         WindowsAndMessaging::{
             CallNextHookEx, DispatchMessageW, EVENT_SYSTEM_FOREGROUND, GetForegroundWindow,
             GetMessageW, HHOOK, KBDLLHOOKSTRUCT, MSG, SetWindowsHookExW, TranslateMessage,
-            UnhookWindowsHookEx, WH_KEYBOARD_LL, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
-            WM_KEYDOWN,
+            UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WINEVENT_OUTOFCONTEXT,
+            WINEVENT_SKIPOWNPROCESS, WM_KEYDOWN, WM_LBUTTONUP,
         },
     },
 };
@@ -88,14 +88,22 @@ pub(super) fn start_keyboard_hook() -> Result<Option<Receiver<HookKey>>> {
     std::thread::Builder::new()
         .name("glimpse-ll-hook".to_string())
         .spawn(|| {
-            // SAFETY: Installs a lightweight WH_KEYBOARD_LL hook on a dedicated Win32 message loop.
-            let hook: HHOOK =
+            // SAFETY: Installs lightweight WH_KEYBOARD_LL + WH_MOUSE_LL hooks on one shared Win32 message loop.
+            let kb_hook: HHOOK =
                 match unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_keyboard_proc), None, 0) }
                 {
                     Ok(h) => h,
                     Err(err) => {
                         warn!(error = %err, "failed to install WH_KEYBOARD_LL hook");
                         return;
+                    }
+                };
+            let mouse_hook: Option<HHOOK> =
+                match unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(ll_mouse_proc), None, 0) } {
+                    Ok(h) => Some(h),
+                    Err(err) => {
+                        warn!(error = %err, "failed to install WH_MOUSE_LL hook");
+                        None
                     }
                 };
 
@@ -108,7 +116,10 @@ pub(super) fn start_keyboard_hook() -> Result<Option<Receiver<HookKey>>> {
             }
 
             unsafe {
-                let _ = UnhookWindowsHookEx(hook);
+                if let Some(mh) = mouse_hook {
+                    let _ = UnhookWindowsHookEx(mh);
+                }
+                let _ = UnhookWindowsHookEx(kb_hook);
             }
         })?;
 
@@ -161,6 +172,20 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
                 let _ = tx.try_send(key);
             }
         }
+    }
+
+    // SAFETY: Always chain to the next hook immediately.
+    unsafe { CallNextHookEx(None, code, wparam, lparam) }
+}
+
+/// Ultra-fast low-level mouse hook callback (< 20µs, ZERO COM/UIA/IO).
+/// Emits `HookKey::MouseClick` on left-button release so daemon can live-follow Explorer/Desktop clicks.
+unsafe extern "system" fn ll_mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code >= 0
+        && (wparam.0 as u32) == WM_LBUTTONUP
+        && let Some(tx) = HOOK_SENDER.get()
+    {
+        let _ = tx.try_send(HookKey::MouseClick);
     }
 
     // SAFETY: Always chain to the next hook immediately.

@@ -179,6 +179,8 @@ impl GlimpseViewer {
             in_file_manager,
             reveal_generation: 0,
             decode_generation: 0,
+            decode_gen_atomic: Arc::new(AtomicU64::new(0)),
+            last_nav_at: None,
             preload_generation: Arc::new(AtomicU64::new(0)),
             remote_image_gen: Arc::new(AtomicU64::new(0)),
             pending_reveal_gen: None,
@@ -229,7 +231,7 @@ impl GlimpseViewer {
 
         if !hidden_mode {
             if !viewer.paths.is_empty() {
-                viewer.load_current(window, cx);
+                viewer.load_current(false, window, cx);
             }
             #[cfg(target_os = "windows")]
             {
@@ -456,13 +458,17 @@ impl GlimpseViewer {
             DaemonCommand::Preview {
                 paths,
                 only_if_visible,
+                respect_pin,
                 ..
             } => {
                 if only_if_visible && !self.visible {
                     return true;
                 }
+                if respect_pin && self.prefs.pinned && self.visible {
+                    return true;
+                }
                 if !paths.is_empty() {
-                    self.show_paths(paths, window, cx);
+                    self.show_paths(paths, only_if_visible, window, cx);
                 }
                 true
             }
@@ -480,7 +486,7 @@ impl GlimpseViewer {
                 if same_target {
                     self.dismiss_or_hide(window, cx);
                 } else {
-                    self.show_paths(paths, window, cx);
+                    self.show_paths(paths, false, window, cx);
                 }
                 true
             }
@@ -628,9 +634,26 @@ impl GlimpseViewer {
     pub fn show_paths(
         &mut self,
         incoming_paths: Vec<PathBuf>,
+        from_navigation: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Fast O(1) same-directory path reuse: avoids re-running `fs::read_dir` on every arrow
+        // keypress or Explorer click inside large folders, and ignores duplicate selection clicks.
+        let same_dir_index = if incoming_paths.len() == 1 {
+            self.paths.iter().position(|p| p == &incoming_paths[0])
+        } else {
+            None
+        };
+
+        if let Some(pos) = same_dir_index
+            && self.visible
+            && pos == self.current_index
+            && (self.view.is_some() || self.loading_target.is_some())
+        {
+            return;
+        }
+
         let was_hidden = !self.visible;
         self.reveal_generation = self.reveal_generation.wrapping_add(1);
         let reveal_gen = self.reveal_generation;
@@ -638,9 +661,13 @@ impl GlimpseViewer {
 
         self.webview.hide();
         self.clear_embedded_slot(Some(window), cx);
-        let (paths, current_index) = resolve_navigation_list(incoming_paths);
-        self.paths = paths;
-        self.current_index = current_index;
+        if let Some(pos) = same_dir_index {
+            self.current_index = pos;
+        } else {
+            let (paths, current_index) = resolve_navigation_list(incoming_paths);
+            self.paths = paths;
+            self.current_index = current_index;
+        }
         self.visible = true;
         self.idle_since = None;
         self.search.show = false;
@@ -656,7 +683,7 @@ impl GlimpseViewer {
             .input
             .update(cx, |input, cx| input.set_value("", window, cx));
 
-        self.load_current(window, cx);
+        self.load_current(from_navigation, window, cx);
         self.maintenance_wake.notify();
 
         if was_hidden {
@@ -675,7 +702,9 @@ impl GlimpseViewer {
 
     pub fn dismiss_or_hide(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.reveal_generation = self.reveal_generation.wrapping_add(1);
-        self.decode_generation = self.decode_generation.wrapping_add(1);
+        let next_gen = self.decode_gen_atomic.fetch_add(1, Ordering::SeqCst) + 1;
+        self.decode_generation = next_gen;
+        self.worker.cancel_in_flight();
         self.preload_generation.fetch_add(1, Ordering::Relaxed);
         self.remote_image_gen.fetch_add(1, Ordering::Relaxed);
         let reveal_gen = self.reveal_generation;

@@ -10,7 +10,7 @@ use std::{
 
 use anyhow::Result;
 
-/// Global keystrokes intercepted by the lightweight resident daemon.
+/// Global keystrokes and mouse-click selection triggers intercepted by the resident daemon.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HookKey {
     Space,
@@ -20,6 +20,8 @@ pub enum HookKey {
     Right,
     Up,
     Down,
+    /// Left mouse button release; daemon checks whether Explorer/Desktop selection changed while preview is open.
+    MouseClick,
 }
 
 /// Actions triggered from the native OS tray / menu bar icon or notification clicks.

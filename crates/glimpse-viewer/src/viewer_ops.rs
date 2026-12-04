@@ -9,10 +9,10 @@ use std::{
 };
 
 use glimpse_core::{
-    CancelToken, ContributorActionRequest, ContributorActionResponse, EmbeddedTarget, EventTarget,
-    FileProbe, HighlightRequest, HighlightResponse, HostEffect, ImageFormatKind, MediaSource,
-    PluginView, PreviewErrorInfo, RenderContext, UiNode, VirtualTextSnapshot,
-    build_hex_fallback_view,
+    CacheKey, CancelToken, ContributorActionRequest, ContributorActionResponse, EmbeddedTarget,
+    EventTarget, FileProbe, HighlightRequest, HighlightResponse, HostEffect, ImageFormatKind,
+    MediaSource, PageFitMode, PluginView, PreviewErrorInfo, RenderContext, UiNode,
+    VirtualTextSnapshot, build_hex_fallback_view,
 };
 use glimpse_platform::{PlatformBridge, native_platform};
 use gpui_kit::{
@@ -22,7 +22,7 @@ use gpui_kit::{
 };
 
 use crate::{
-    ipc_queue::open_via_worker_cached,
+    ipc_queue::{open_via_worker_cached, open_via_worker_cached_cancellable},
     state::{
         ActiveWebFrame, BusyContributorJob, EmbeddedSlotState, GlimpseViewer, LightboxState,
         MAX_VIEWPORT_HL_CACHE_ENTRIES, ViewSurfaceState, ViewportHighlightResult,
@@ -32,6 +32,7 @@ use crate::{
         media_stage::{
             ImageStageState, sniff_image_format_and_dims, to_gpui_image_format, wrap_rotated_svg,
         },
+        page_flow::{PAGE_FLOW_MAX_ZOOM, PAGE_FLOW_MIN_ZOOM, PageFlowState},
         virtual_text::{MAX_TEXT_SELECTION_POOL, PreparedTextView, ViewportSliceKey},
     },
     worker_client::{WorkerDispatchResult, extract_worker_error},
@@ -39,6 +40,8 @@ use crate::{
 
 const MAX_SVG_RASTER_DIM: u32 = 4096;
 const VIEWPORT_HL_LEFT_CONTEXT_BYTES: usize = 512;
+const RAPID_NAV_BURST_WINDOW: Duration = Duration::from_millis(260);
+const RAPID_NAV_DEBOUNCE: Duration = Duration::from_millis(55);
 
 impl GlimpseViewer {
     /// Builds the universal locale + appearance context forwarded to plugins and capabilities.
@@ -151,10 +154,26 @@ impl GlimpseViewer {
         cx.notify();
     }
 
-    pub fn load_current(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.decode_generation = self.decode_generation.wrapping_add(1);
-        let generation = self.decode_generation;
+    pub fn load_current(
+        &mut self,
+        from_navigation: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let generation = self.decode_gen_atomic.fetch_add(1, Ordering::SeqCst) + 1;
+        self.decode_generation = generation;
+        // Abort any obsolete in-flight decode or neighbor preload immediately.
+        self.preload_generation.fetch_add(1, Ordering::Relaxed);
         self.remote_image_gen.fetch_add(1, Ordering::Relaxed);
+        self.worker.cancel_in_flight();
+
+        let now = Instant::now();
+        let rapid_burst = from_navigation
+            && self
+                .last_nav_at
+                .is_some_and(|prev| now.duration_since(prev) < RAPID_NAV_BURST_WINDOW);
+        self.last_nav_at = Some(now);
+
         self.webview.hide();
         self.clear_embedded_slot(Some(window), cx);
         self.status_notice = None;
@@ -184,38 +203,53 @@ impl GlimpseViewer {
             return;
         }
 
-        if let Ok(probe) = FileProbe::from_path(&path) {
-            let key = glimpse_core::CacheKey::from_probe(&probe);
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.display().to_string());
+
+        // Metadata-only cache lookup (NEVER opens the file / reads 8KB on the GPUI main thread!).
+        if let Some((key, file_size, is_dir)) = CacheKey::from_path_metadata(&path) {
             if let Some(hit) = self.cache.get(&key) {
                 self.apply_primary_view(hit, &path, window, cx);
                 self.preload_neighbors(cx);
                 return;
             }
-            let name = probe.file_name.clone();
-            self.loading_target = Some((name.clone(), probe.file_size, probe.is_dir));
-            self.view = None;
-            window.set_window_title(&format!("Glimpse — {name}"));
+            self.loading_target = Some((name.clone(), file_size, is_dir));
         } else {
-            let name = path
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| path.display().to_string());
             self.loading_target = Some((name.clone(), 0, false));
-            self.view = None;
-            window.set_window_title(&format!("Glimpse — {name}"));
         }
+        self.view = None;
+        window.set_window_title(&format!("Glimpse — {name}"));
 
         let worker = Arc::clone(&self.worker);
         let cache = Arc::clone(&self.cache);
+        let decode_gen_atomic = Arc::clone(&self.decode_gen_atomic);
         let target_path = path.clone();
         let render_ctx = self.render_context();
 
         cx.spawn_in(window, async move |weak_self, cx| {
+            if rapid_burst {
+                cx.background_executor().timer(RAPID_NAV_DEBOUNCE).await;
+                if decode_gen_atomic.load(Ordering::SeqCst) != generation {
+                    return;
+                }
+            }
+
             let path_for_bg = target_path.clone();
+            let gen_for_bg = Arc::clone(&decode_gen_atomic);
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    open_via_worker_cached(&path_for_bg, &worker, &cache, 3, &render_ctx)
+                    open_via_worker_cached_cancellable(
+                        &path_for_bg,
+                        &worker,
+                        &cache,
+                        3,
+                        &render_ctx,
+                        generation,
+                        &gen_for_bg,
+                    )
                 })
                 .await;
 
@@ -223,13 +257,17 @@ impl GlimpseViewer {
                 if this.decode_generation != generation {
                     return;
                 }
-                this.loading_target = None;
                 match result {
-                    Ok(view) => {
+                    Ok(Some(view)) => {
+                        this.loading_target = None;
                         this.apply_primary_view(view, &target_path, window, cx);
                         this.preload_neighbors(cx);
                     }
+                    Ok(None) => {
+                        // Cleanly cancelled/superseded by a newer navigation step.
+                    }
                     Err(err) => {
+                        this.loading_target = None;
                         this.view = None;
                         let info = extract_worker_error(&err).cloned().unwrap_or_else(|| {
                             PreviewErrorInfo::from_anyhow_or_core("glimpse-viewer", &err)
@@ -1090,11 +1128,38 @@ impl GlimpseViewer {
                 } else {
                     Some(&mut self.surface)
                 };
-                if let Some(handle) = surf.and_then(|sf| sf.scroll_handles.get(&list_id)) {
-                    handle.scroll_to_top_of_item(index);
-                    self.last_scroll_activity = Some(Instant::now());
-                    cx.notify();
+                if let Some(sf) = surf {
+                    if let Some(flow) = sf.page_flows.get_mut(&list_id) {
+                        let clamped = index.min(flow.page_count.saturating_sub(1));
+                        flow.active_page = clamped;
+                        flow.pending_jump_page = Some(clamped);
+                        if let Some(handle) = sf.scroll_handles.get(&list_id) {
+                            let bounds = handle.bounds().size;
+                            flow.recompute_layout(bounds.width.into(), bounds.height.into());
+                            let target_y = flow.scroll_y_for_page(clamped);
+                            handle.set_offset(point(handle.offset().x, px(-target_y)));
+                        }
+                        if let Some(thumb_id) = flow.sync_thumb_list_id.clone() {
+                            flow.last_synced_thumb = Some(clamped);
+                            sf.synced_list_active.insert(thumb_id.clone(), clamped);
+                            if let Some(th) = sf.scroll_handles.get(&thumb_id) {
+                                th.scroll_to_item(clamped);
+                            }
+                        }
+                        self.last_scroll_activity = Some(Instant::now());
+                        cx.notify();
+                    } else if let Some(handle) = sf.scroll_handles.get(&list_id) {
+                        handle.scroll_to_top_of_item(index);
+                        self.last_scroll_activity = Some(Instant::now());
+                        cx.notify();
+                    }
                 }
+            }
+            HostEffect::PageFlowZoom { flow_id, delta } => {
+                self.adjust_page_flow_zoom(is_embedded, &flow_id, delta as isize, cx);
+            }
+            HostEffect::PageFlowSetFit { flow_id, mode } => {
+                self.set_page_flow_fit(is_embedded, &flow_id, mode, cx);
             }
             HostEffect::MediaZoom { media_id, delta } => {
                 let (w, h) = self.media_dims_for(is_embedded, &media_id);
@@ -1574,6 +1639,158 @@ impl GlimpseViewer {
         }
     }
 
+    /// Synchronizes all active `UiNode::PageFlow` viewports with their linked sidebar thumbnail
+    /// lists right before rendering (active highlight + automatic thumbnail sidebar scroll-follow).
+    pub fn sync_page_flows(&mut self) {
+        Self::sync_surface_page_flows(&mut self.surface);
+        if let Some(emb) = &mut self.embedded {
+            Self::sync_surface_page_flows(&mut emb.surface);
+        }
+    }
+
+    fn sync_surface_page_flows(surface: &mut ViewSurfaceState) {
+        let flow_ids: Vec<String> = surface.page_flows.keys().cloned().collect();
+        for flow_id in flow_ids {
+            let Some(handle) = surface.scroll_handles.get(&flow_id).cloned() else {
+                continue;
+            };
+            let bounds = handle.bounds().size;
+            let vp_w: f32 = bounds.width.into();
+            let vp_h: f32 = bounds.height.into();
+            let scroll_y: f32 = (-handle.offset().y).into();
+
+            let (active_page, thumb_to_scroll) = {
+                let Some(flow) = surface.page_flows.get_mut(&flow_id) else {
+                    continue;
+                };
+                flow.recompute_layout(vp_w, vp_h);
+                if let Some(jump_idx) = flow.pending_jump_page.take() {
+                    let clamped = jump_idx.min(flow.page_count.saturating_sub(1));
+                    flow.active_page = clamped;
+                    let target_y = flow.scroll_y_for_page(clamped);
+                    handle.set_offset(point(handle.offset().x, px(-target_y)));
+                } else if flow.page_count > 0 {
+                    flow.active_page = flow.page_at_scroll(scroll_y, flow.last_viewport_h);
+                }
+
+                let mut scroll_thumb = None;
+                if let Some(thumb_id) = flow.sync_thumb_list_id.clone() {
+                    if flow.last_synced_thumb != Some(flow.active_page) {
+                        flow.last_synced_thumb = Some(flow.active_page);
+                        scroll_thumb = Some((thumb_id.clone(), flow.active_page));
+                    }
+                    surface
+                        .synced_list_active
+                        .insert(thumb_id, flow.active_page);
+                }
+                (flow.active_page, scroll_thumb)
+            };
+
+            let _ = active_page;
+            if let Some((thumb_id, page_idx)) = thumb_to_scroll
+                && let Some(th) = surface.scroll_handles.get(&thumb_id)
+            {
+                th.scroll_to_item(page_idx);
+            }
+        }
+    }
+
+    /// Adjusts zoom directly inside a `UiNode::PageFlow` viewport (`delta == 0` resets to Auto fit)
+    /// while preserving the current reading page with zero plugin worker re-rendering.
+    pub fn adjust_page_flow_zoom(
+        &mut self,
+        is_embedded: bool,
+        flow_id: &str,
+        delta: isize,
+        cx: &mut Context<Self>,
+    ) {
+        let surf = if is_embedded {
+            self.embedded.as_mut().map(|e| &mut e.surface)
+        } else {
+            Some(&mut self.surface)
+        };
+        let Some(sf) = surf else {
+            return;
+        };
+        let handle = sf.scroll_handles.get(flow_id).cloned();
+        let Some(flow) = sf.page_flows.get_mut(flow_id) else {
+            return;
+        };
+
+        let (vp_w, vp_h, old_scroll_y) = if let Some(h) = &handle {
+            let b = h.bounds().size;
+            (b.width.into(), b.height.into(), (-h.offset().y).into())
+        } else {
+            (flow.last_viewport_w, flow.last_viewport_h, 0.0f32)
+        };
+
+        let old_total_h = flow.recompute_layout(vp_w, vp_h).max(1.0);
+        let center_ratio =
+            ((old_scroll_y + flow.last_viewport_h * 0.40) / old_total_h).clamp(0.0, 1.0);
+
+        if delta == 0 {
+            flow.fit_mode = PageFitMode::Auto;
+            flow.zoom = 1.0;
+        } else {
+            let cur = flow.effective_zoom_ratio();
+            let factor = if delta > 0 { 1.15f32 } else { 1.0 / 1.15f32 };
+            let next = (cur * factor).clamp(PAGE_FLOW_MIN_ZOOM, PAGE_FLOW_MAX_ZOOM);
+            // Snap cleanly near 100% for crisp tactile feel.
+            let snapped = if (next - 1.0).abs() < 0.04 { 1.0 } else { next };
+            flow.fit_mode = PageFitMode::Manual;
+            flow.zoom = snapped;
+        }
+
+        let new_total_h = flow.recompute_layout(vp_w, vp_h);
+        if let Some(h) = &handle {
+            let new_scroll_y = (center_ratio * new_total_h - flow.last_viewport_h * 0.40)
+                .clamp(0.0, (new_total_h - flow.last_viewport_h).max(0.0));
+            let new_scroll_x = if flow.fit_mode != PageFitMode::Manual || flow.zoom <= 1.01 {
+                px(0.0)
+            } else {
+                h.offset().x
+            };
+            h.set_offset(point(new_scroll_x, px(-new_scroll_y)));
+        }
+        self.last_scroll_activity = Some(Instant::now());
+        cx.notify();
+    }
+
+    /// Switches fit mode (`FitWidth` / `FitPage` / `Auto`) on a `UiNode::PageFlow` in place.
+    pub fn set_page_flow_fit(
+        &mut self,
+        is_embedded: bool,
+        flow_id: &str,
+        mode: PageFitMode,
+        cx: &mut Context<Self>,
+    ) {
+        let surf = if is_embedded {
+            self.embedded.as_mut().map(|e| &mut e.surface)
+        } else {
+            Some(&mut self.surface)
+        };
+        let Some(sf) = surf else {
+            return;
+        };
+        let handle = sf.scroll_handles.get(flow_id).cloned();
+        let Some(flow) = sf.page_flows.get_mut(flow_id) else {
+            return;
+        };
+
+        let cur_page = flow.active_page;
+        flow.fit_mode = mode;
+        flow.zoom = 1.0;
+        flow.pending_jump_page = Some(cur_page);
+        if let Some(h) = &handle {
+            let b = h.bounds().size;
+            flow.recompute_layout(b.width.into(), b.height.into());
+            let target_y = flow.scroll_y_for_page(cur_page);
+            h.set_offset(point(px(0.0), px(-target_y)));
+        }
+        self.last_scroll_activity = Some(Instant::now());
+        cx.notify();
+    }
+
     pub fn preload_neighbors(&self, _cx: &Context<Self>) {
         if self.paths.len() <= 1 {
             return;
@@ -1596,7 +1813,8 @@ impl GlimpseViewer {
         let render_ctx = self.render_context();
 
         std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(90));
+            // Wait until rapid keyboard/mouse switching settles before spending disk/CPU on neighbors.
+            std::thread::sleep(Duration::from_millis(260));
             for p in neighbors {
                 if gen_ref.load(Ordering::Relaxed) != gen_id {
                     break;
@@ -1871,6 +2089,82 @@ fn collect_node_surfaces(
                     }
                 }
             }
+        }
+        UiNode::PageFlow {
+            id,
+            pages,
+            default_fit,
+            sync_thumb_list_id,
+            ..
+        } => {
+            surface.scroll_handles.entry(id.clone()).or_default();
+            let mut dims = Vec::with_capacity(pages.len());
+            for page in pages {
+                dims.push((page.width, page.height));
+                match &page.source {
+                    MediaSource::Blob { blob_id, format } => {
+                        if let Some(bytes) = view.blobs.get(blob_id) {
+                            if *format == ImageFormatKind::Svg {
+                                surface.svg_sources.insert(page.id.clone(), bytes.clone());
+                                if let Ok(parsed) = cx.svg_renderer().parse_svg(bytes) {
+                                    surface
+                                        .parsed_svgs
+                                        .insert(page.id.clone(), (Arc::new(parsed), 0));
+                                }
+                            } else if !surface.blob_images.contains_key(blob_id) {
+                                let img = Arc::new(Image::from_bytes(
+                                    to_gpui_image_format(*format),
+                                    bytes.clone(),
+                                ));
+                                surface.blob_images.insert(blob_id.clone(), img);
+                            }
+                        }
+                    }
+                    MediaSource::FilePath { path } => {
+                        if !surface.file_images.contains_key(path) {
+                            let resolved = Path::new(path);
+                            let full = if resolved.is_absolute() {
+                                resolved.to_path_buf()
+                            } else if let Some(base) = base_dir {
+                                base.join(resolved)
+                            } else {
+                                resolved.to_path_buf()
+                            };
+                            if let Ok(bytes) = fs::read(&full)
+                                && let Some((fmt, w, h)) = sniff_image_format_and_dims(&bytes)
+                                && fmt != ImageFormatKind::Svg
+                            {
+                                let img =
+                                    Arc::new(Image::from_bytes(to_gpui_image_format(fmt), bytes));
+                                surface.file_images.insert(path.clone(), (img, w, h));
+                            }
+                        }
+                    }
+                    MediaSource::SvgMarkup { xml } => {
+                        let bytes = xml.as_bytes().to_vec();
+                        if let Ok(parsed) = cx.svg_renderer().parse_svg(&bytes) {
+                            surface
+                                .parsed_svgs
+                                .insert(page.id.clone(), (Arc::new(parsed), 0));
+                        }
+                        surface.svg_sources.insert(page.id.clone(), bytes);
+                    }
+                    MediaSource::RemoteUrl { url } => {
+                        if url.starts_with("https://") || url.starts_with("http://") {
+                            remote_urls.push(url.clone());
+                        }
+                    }
+                }
+            }
+            if let Some(thumb_id) = sync_thumb_list_id {
+                surface
+                    .synced_list_active
+                    .entry(thumb_id.clone())
+                    .or_insert(0);
+            }
+            surface.page_flows.entry(id.clone()).or_insert_with(|| {
+                PageFlowState::new(*default_fit, sync_thumb_list_id.clone(), dims)
+            });
         }
         UiNode::Input {
             id,

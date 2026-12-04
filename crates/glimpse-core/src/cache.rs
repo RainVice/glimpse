@@ -23,6 +23,23 @@ impl CacheKey {
             modified: probe.modified,
         }
     }
+
+    /// Lightweight metadata-only cache key lookup (no file open / 8KB header read), safe on the UI thread.
+    pub fn from_path_metadata(path: &std::path::Path) -> Option<(Self, u64, bool)> {
+        let meta = std::fs::metadata(path).ok()?;
+        let is_dir = meta.is_dir();
+        let file_size = if is_dir { 0 } else { meta.len() };
+        let modified = meta.modified().ok();
+        Some((
+            Self {
+                path: path.to_path_buf(),
+                file_size,
+                modified,
+            },
+            file_size,
+            is_dir,
+        ))
+    }
 }
 
 /// Small bounded thread-safe LRU cache used by the background Preloader so

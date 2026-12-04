@@ -164,6 +164,7 @@ fn main() -> Result<()> {
         req_id: RequestId(1),
         paths: abs_paths.clone(),
         only_if_visible: false,
+        respect_pin: false,
     };
 
     if send_message(&viewer_endpoint(), &cmd).is_ok() {

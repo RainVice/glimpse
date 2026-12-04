@@ -14,12 +14,12 @@ pub use glimpse_core::{
     FileProbe, FontAsset, GridCell, GridColumn, GridRow, HeaderItem, HighlightRequest,
     HighlightResponse, HostEffect, IconToken, ImageFormatKind, InlineSpan, InspectorExtractRequest,
     InspectorExtractResponse, InspectorField, InspectorSection, Justify, ListItem, Locale,
-    MediaSource, PluginManifest, PluginPermission, PluginRuntime, PluginView, RenderContext,
-    SegmentOption, SidebarSlot, StatusAlign, StatusItem, StyledSpan, SurfaceStyle, TabItem,
-    TableAlignment, TargetMatchKind, TextSize, TextWeight, ThemePreference, UiNode, UiTone,
-    VectorShape, VirtualTextContext, VirtualTextSnapshot, WebFrameSource, WidgetKind, cap,
-    format_bytes, format_epoch_utc, parse_svg_dimensions, parse_svg_viewbox, priority,
-    resolve_local_asset_path, spans_plain_text,
+    MediaSource, PageFitMode, PageFlowItem, PluginManifest, PluginPermission, PluginRuntime,
+    PluginView, RenderContext, SegmentOption, SidebarSlot, StatusAlign, StatusItem, StyledSpan,
+    SurfaceStyle, TabItem, TableAlignment, TargetMatchKind, TextSize, TextWeight, ThemePreference,
+    UiNode, UiTone, VectorShape, VirtualTextContext, VirtualTextSnapshot, WebFrameSource,
+    WidgetKind, cap, format_bytes, format_epoch_utc, parse_svg_dimensions, parse_svg_viewbox,
+    priority, resolve_local_asset_path, spans_plain_text,
 };
 
 /// C-ABI version exported by `runtime = "native"` (`.dll` / `.dylib` / `.so`) plugins.

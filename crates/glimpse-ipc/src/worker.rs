@@ -54,6 +54,9 @@ pub enum WorkerRequest {
         context: RenderContext,
     },
     ReloadPlugins,
+    /// Fire-and-forget cooperative cancellation signal for the currently executing request.
+    /// Produces NO response frame so stdout request/response framing stays strictly 1-to-1.
+    Cancel,
     Shutdown,
 }
 
@@ -72,6 +75,8 @@ pub enum WorkerResponse {
         /// `None` when no installed plugin provides the requested capability.
         payload: Option<String>,
     },
+    /// Returned cleanly when an in-flight request was cooperatively aborted by `WorkerRequest::Cancel`.
+    Cancelled,
     Ok,
     Error {
         message: String,

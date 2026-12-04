@@ -289,6 +289,7 @@ fn main() {
                         req_id: RequestId(1),
                         paths: initial_paths,
                         only_if_visible: false,
+                        respect_pin: false,
                     };
                     let _ = send_message(&ep, &cmd);
                 }

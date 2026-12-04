@@ -33,6 +33,7 @@ pub fn render_virtual_list<FRender, FDispatch>(
     scroll_handle: &ScrollHandle,
     search: &SearchMatcher,
     active_match_idx: Option<usize>,
+    synced_active_idx: Option<usize>,
     render_item_content: FRender,
     on_dispatch: FDispatch,
     cx: &App,
@@ -43,7 +44,7 @@ where
 {
     let muted = cx.theme().muted_foreground;
     let hover_bg = cx.theme().secondary.opacity(0.65);
-    let (_, _, accent_bg) = active_accent_colors(cx);
+    let (accent_base, _, accent_bg) = active_accent_colors(cx);
     let match_bg = Hsla::from(rgb(0xF59E0B)).opacity(0.12);
     let active_match_bg = Hsla::from(rgb(0xF97316)).opacity(0.22);
 
@@ -103,7 +104,9 @@ where
                 false,
                 search,
                 active_match_idx,
+                synced_active_idx,
                 hover_bg,
+                accent_base,
                 accent_bg,
                 match_bg,
                 active_match_bg,
@@ -154,7 +157,9 @@ where
                 flush_doc,
                 search,
                 active_match_idx,
+                synced_active_idx,
                 hover_bg,
+                accent_base,
                 accent_bg,
                 match_bg,
                 active_match_bg,
@@ -200,7 +205,9 @@ fn render_single_list_row<FRender, FDispatch>(
     flush_doc: bool,
     search: &SearchMatcher,
     active_match_idx: Option<usize>,
+    synced_active_idx: Option<usize>,
     hover_bg: Hsla,
+    accent_base: Hsla,
     accent_bg: Hsla,
     match_bg: Hsla,
     active_match_bg: Hsla,
@@ -213,6 +220,8 @@ where
 {
     let is_match = search.is_active() && search.is_match(&item.searchable_text);
     let is_active_match = active_match_idx == Some(idx) && is_match;
+    let is_synced_active = synced_active_idx == Some(idx);
+    let is_selected = item.selected || is_synced_active;
     let indent_px = f32::from(item.depth.min(10)) * 16.0;
 
     let mut row = div()
@@ -225,12 +234,23 @@ where
         .w_full()
         .min_w(px(0.0))
         .flex_shrink_0()
-        .rounded_md();
+        .rounded_lg();
+
+    if synced_active_idx.is_some() {
+        // Reserve a constant 1px border on synced thumbnail cards so active highlight causes 0px shift.
+        row = row.border_1().border_color(if is_synced_active {
+            accent_base.opacity(0.75)
+        } else {
+            transparent_black()
+        });
+    }
 
     if flush_doc && item.on_click.is_none() {
         if indent_px > 0.0 {
             row = row.pl(px(indent_px));
         }
+    } else if synced_active_idx.is_some() {
+        row = row.justify_center().p(px(4.0));
     } else {
         row = row.pl(px(8.0 + indent_px)).pr_2();
         row = if let Some(h) = fixed_h {
@@ -240,7 +260,7 @@ where
         };
     }
 
-    if item.selected {
+    if is_selected {
         row = row.bg(accent_bg);
     } else if is_active_match {
         row = row.bg(active_match_bg);
@@ -252,7 +272,13 @@ where
         let cb = Rc::clone(on_dispatch);
         row = row
             .cursor_pointer()
-            .hover(move |s| s.bg(hover_bg))
+            .hover(move |s| {
+                if is_selected {
+                    s.bg(accent_bg)
+                } else {
+                    s.bg(hover_bg)
+                }
+            })
             .on_click(move |_, window, cx| {
                 cb(target.clone(), window, cx);
             });
