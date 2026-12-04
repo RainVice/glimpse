@@ -880,6 +880,12 @@ impl GlimpseViewer {
                                     v5.update(cx, |this, cx| {
                                         this.prefs.image_checkerboard =
                                             !this.prefs.image_checkerboard;
+                                        if this.surface.image.use_webview_svg {
+                                            this.webview.eval_script(&format!(
+                                                "window.__glimpseSvg && window.__glimpseSvg.setCheckerboard({});",
+                                                this.prefs.image_checkerboard
+                                            ));
+                                        }
                                         cx.notify();
                                     });
                                 }),

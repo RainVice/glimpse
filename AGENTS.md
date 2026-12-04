@@ -46,7 +46,7 @@ Glimpse uses a strict **3-process microkernel architecture**:
    - The only permissible content truncation is the explicit file-size byte cap in the text decoder (which sets `truncated = true` and displays a clear footer notice with total file size).
 2. **TRUE virtual scrolling only — NEVER fake full-DOM line caps**:
    - Never introduce a hardcoded DOM row cap like `MAX_RENDERED_LINES = 600` over a flat `flex_col`.
-   - Source/text views MUST use windowed virtualization: compute visible `[start_idx..end_idx]` from live `ScrollHandle` offset & viewport dimensions (with small overscan), render top/bottom spacers + visible rows only, and reuse a bounded `TextSelectionHandle` pool (`MAX_TEXT_SELECTION_POOL`).
+   - Source/text views MUST use windowed virtualization with **exact fixed-height visual rows (`TEXT_ROW_HEIGHT_PX`)** in BOTH unwrapped and word-wrap modes: in word-wrap mode, pre-wrap logical lines into cached UTF-8 visual row slices (`WrappedTextCache`, rebuilt only on `wrap_cols`/document/search changes), render `whitespace_nowrap()` + `overflow_hidden()` fixed-height rows with exact top/bottom spacers, and align the GPU minimap 1:1 to visual rows — **NEVER** estimate wrapped spacer heights with heuristic line-wrapping math (causes `max_offset` oscillation and violent minimap thumb jumping on multi-kilobyte JSON lines).
    - Virtualization MUST preserve 2D scrollbars, word-wrap toggle, `Ctrl+F` search jumping to any line index, `Ctrl+A`/`Ctrl+C` full-file & drag copy, and frame-exact GPU minimap synchronization.
 3. **Scroll & Minimap Safety**:
    - NEVER call `f32::clamp(min, max)` without guaranteeing `min.is_finite() && max.is_finite() && min <= max`. Always guard `remaining < MIN_SEG_W` using the exact same constant as the clamp lower bound.
@@ -57,10 +57,11 @@ Glimpse uses a strict **3-process microkernel architecture**:
 
 1. **UTF-8 Safe SVG Parsing (`glimpse-core::parse_svg_dimensions`)**:
    - NEVER slice `&bytes[..N]` directly into `std::str::from_utf8` (splitting a multi-byte UTF-8/CJK character causes silent `(None, None)` failures). Always use `from_utf8_lossy` or char-boundary clamping, and parse specifically within the root `<svg ...>` opening tag (`viewBox`, non-percentage `width`/`height`, inline `style`).
-2. **Complex SVG Rendering (`glimpse-core::svg_needs_browser_renderer`)**:
-   - `usvg`/`resvg` drops `<foreignObject>` HTML labels (Mermaid, draw.io, Excalidraw) and turns unresolved `<style>` / CSS variables (`var(--...)`) into solid black rectangles.
-   - Whenever `svg_needs_browser_renderer(bytes)` is `true` and `NativeWebViewHost::is_supported()` is `true`, render the SVG inside the embedded native WebView interactive SVG stage (parsed via `DOMParser('image/svg+xml')`) with:
-     - smooth cursor-anchored wheel zoom (`15%–800%`),
+2. **True Lossless Vector SVG Rendering & Zero-Flash WebView Reveal (`webview.rs`)**:
+   - GPUI's `Image::from_bytes(ImageFormat::Svg, ...)` calls `render_single_frame(..., 1.0)` (fixed 1× bitmap that blurs on HiDPI and zoom), and `usvg`/`resvg` drops `<foreignObject>`, `<style>`, CSS variables (`var(--...)`), and `color-mix(...)`.
+   - Whenever `NativeWebViewHost::is_supported()` is `true` (Windows & macOS), render **ALL** standalone `.svg` previews inside the embedded native WebView interactive SVG stage (parsed via `DOMParser('image/svg+xml')`) with:
+     - **Zero-flash reveal**: ALWAYS create/reuse the native WebView hidden (`with_visible(false)` / `set_visible(false)`) with `with_background_color` / `set_background_color` matched pixel-for-pixel to the GPUI stage surface (`cx.theme().background` or checkerboard `#F5F6F8`), strip blocking remote HTTP(S) `@import` rules inside SVG `<style>` blocks before mounting, force layout flush, and reveal only after `window.ipc.postMessage('glimpse:ready')` (with a 260ms safety fallback). Never gate `glimpse:ready` on `requestAnimationFrame` while hidden (throttled under WebView2 `SetIsVisible(FALSE)`).
+     - **TRUE lossless vector zoom (`15%–1600%`)**: ALWAYS ensure a valid `viewBox` and zoom by updating `<svg>` CSS `width`/`height` directly (`baseW * scale`, `baseH * scale`) — **NEVER** use `will-change: transform` or CSS `transform: scale(...)` on the SVG container (which forces Chromium/WebKit to bilinear-stretch a cached low-res GPU bitmap!).
      - left-drag pan (works even at Fit),
      - instant 90° clockwise rotation (`window.__glimpseSvg.setRotation`),
      - transparency checkerboard toggle (`window.__glimpseSvg.setCheckerboard`),

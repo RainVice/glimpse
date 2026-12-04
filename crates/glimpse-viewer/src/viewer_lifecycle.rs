@@ -15,7 +15,10 @@ use glimpse_ipc::DaemonCommand;
 use glimpse_platform::{PlatformBridge, native_platform};
 use gpui_kit::{
     base::TextSelection,
-    component::input::{InputEvent, InputState},
+    component::{
+        ActiveTheme,
+        input::{InputEvent, InputState},
+    },
     *,
 };
 use tracing::info;
@@ -275,7 +278,7 @@ impl GlimpseViewer {
                     .update_in(cx, |this, window, cx| {
                         this.poll_remote_images(cx);
                         this.sync_scroll_visuals(cx);
-                        this.sync_native_webview(window);
+                        this.sync_native_webview(window, cx);
                         this.webview.reap_if_idle(Duration::from_secs(60));
                         let keep = this.check_idle_exit(cx);
                         (keep, this.maintenance_interval())
@@ -303,6 +306,7 @@ impl GlimpseViewer {
         }
         if self.surface.rich.pending_remote_images > 0
             || self.webview.is_visible()
+            || self.webview.is_pending_reveal()
             || self.surface.image.use_webview_svg
         {
             return Some(Duration::from_millis(16));
@@ -332,15 +336,17 @@ impl GlimpseViewer {
         self.pane_widths.get(id).copied().unwrap_or(default_w)
     }
 
-    pub fn sync_native_webview(&mut self, window: &Window) {
+    pub fn sync_native_webview(&mut self, window: &Window, cx: &App) {
         if !self.visible || self.surface.lightbox.is_some() {
-            if self.webview.is_visible() {
+            if self.webview.is_visible() || self.webview.is_pending_reveal() {
                 self.webview.hide();
             }
             return;
         }
 
-        // 1. Complex SVG interactive browser stage (Mermaid / <foreignObject> / CSS variables)
+        let (theme_bg_rgba, _) = crate::webview::hsla_to_bg_rgba_and_hex(cx.theme().background);
+
+        // 1. Lossless vector SVG interactive browser stage (all standalone `.svg` previews)
         if self.surface.image.use_webview_svg
             && matches!(
                 self.active_doc().map(|d| &d.body),
@@ -351,8 +357,13 @@ impl GlimpseViewer {
                 self.surface.image.stage.bounds.get(),
                 self.surface.image.webview_svg_html.as_ref(),
             ) {
-                let target = WebViewTarget::Html(html.clone());
-                self.webview.sync(window, Some(&target), bounds);
+                let target = WebViewTarget::SvgHtml(html.clone());
+                let bg_rgba = if self.prefs.image_checkerboard {
+                    crate::webview::CHECKERBOARD_BG_RGBA
+                } else {
+                    theme_bg_rgba
+                };
+                self.webview.sync(window, Some(&target), bounds, bg_rgba);
             }
             return;
         }
@@ -365,7 +376,7 @@ impl GlimpseViewer {
             );
 
         if !should_show_html {
-            if self.webview.is_visible() {
+            if self.webview.is_visible() || self.webview.is_pending_reveal() {
                 self.webview.hide();
             }
             return;
@@ -388,7 +399,8 @@ impl GlimpseViewer {
             _ => None,
         };
 
-        self.webview.sync(window, target.as_ref(), bounds);
+        self.webview
+            .sync(window, target.as_ref(), bounds, theme_bg_rgba);
     }
 
     pub fn handle_daemon_command(

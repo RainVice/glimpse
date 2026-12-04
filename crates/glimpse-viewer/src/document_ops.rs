@@ -7,7 +7,6 @@ use std::{
 
 use glimpse_core::{
     CacheKey, FileProbe, ImageFormatKind, MarkdownBlock, PreviewBody, PreviewDocument, StyledSpan,
-    svg_needs_browser_renderer,
 };
 use glimpse_plugin::{default_plugins_dir, install_package};
 use gpui_kit::{
@@ -157,16 +156,14 @@ impl GlimpseViewer {
             } => {
                 let img = Image::from_bytes(to_gpui_image_format(*format), encoded_bytes.clone());
                 self.surface.image.cached_image = Some(Arc::new(img));
-                if *format == ImageFormatKind::Svg
-                    && NativeWebViewHost::is_supported()
-                    && svg_needs_browser_renderer(encoded_bytes)
-                {
-                    let is_dark = cx.theme().mode.is_dark();
+                if *format == ImageFormatKind::Svg && NativeWebViewHost::is_supported() {
+                    let (_, bg_hex) =
+                        crate::webview::hsla_to_bg_rgba_and_hex(cx.theme().background);
                     self.surface.image.use_webview_svg = true;
                     self.surface.image.webview_svg_html = Some(build_interactive_svg_html(
                         encoded_bytes,
                         self.prefs.image_checkerboard,
-                        is_dark,
+                        &bg_hex,
                     ));
                 }
             }

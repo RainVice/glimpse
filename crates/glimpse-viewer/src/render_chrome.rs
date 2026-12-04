@@ -1058,6 +1058,19 @@ impl Render for GlimpseViewer {
             });
         }
 
+        let wants_webview = self.surface.lightbox.is_none()
+            && (self.surface.image.use_webview_svg
+                || (self.surface.rich.html_mode == HtmlViewMode::WebView
+                    && matches!(
+                        self.active_doc().map(|d| &d.body),
+                        Some(PreviewBody::Html { .. })
+                    )));
+        if wants_webview && !self.webview.is_visible() && !self.webview.is_pending_reveal() {
+            cx.on_next_frame(window, |this, window, cx| {
+                this.sync_native_webview(window, cx);
+            });
+        }
+
         let header_island = self.render_header_island(window, cx);
         let workspace = self.render_workspace_islands(cx);
 

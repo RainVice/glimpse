@@ -13,7 +13,7 @@ use gpui_kit::{
 
 /// Discrete zoom steps shared by main image preview and inline image Lightbox.
 pub const IMAGE_ZOOM_STEPS: &[u32] = &[
-    15, 25, 33, 50, 67, 75, 100, 125, 150, 200, 300, 400, 600, 800,
+    15, 25, 33, 50, 67, 75, 100, 125, 150, 200, 300, 400, 600, 800, 1200, 1600,
 ];
 
 /// Reusable interactive pan/zoom/drag state shared by the main Image viewer and Lightbox overlay.

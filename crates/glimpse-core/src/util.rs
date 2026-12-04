@@ -270,42 +270,6 @@ pub fn parse_svg_dimensions(bytes: &[u8]) -> (Option<u32>, Option<u32>) {
     )
 }
 
-fn contains_ascii_icase(haystack: &[u8], needle: &[u8]) -> bool {
-    if needle.is_empty() || needle.len() > haystack.len() {
-        return false;
-    }
-    haystack
-        .windows(needle.len())
-        .any(|win| win.eq_ignore_ascii_case(needle))
-}
-
-/// Returns `true` when an SVG uses HTML/CSS/SMIL features (`<foreignObject>`, `<style>`,
-/// CSS custom properties `var(--...)`, `currentColor`, animations, scripts, filters, or modern
-/// CSS color functions) that lightweight static rasterizers (`usvg`/`resvg`) drop or render as
-/// solid black rectangles, so the viewer should use the embedded browser-engine SVG stage.
-pub fn svg_needs_browser_renderer(bytes: &[u8]) -> bool {
-    const COMPLEX_TOKENS: &[&[u8]] = &[
-        b"<foreignobject",
-        b"<style",
-        b"var(--",
-        b"currentcolor",
-        b"<animate",
-        b"<script",
-        b"<filter",
-        b"filter=",
-        b"filter:",
-        b"rgba(",
-        b"hsla(",
-        b"hsl(",
-        b"color-mix(",
-        b"@import",
-        b"@font-face",
-    ];
-    COMPLEX_TOKENS
-        .iter()
-        .any(|needle| contains_ascii_icase(bytes, needle))
-}
-
 /// Returns true when the first non-comment line matches a known Mermaid diagram directive.
 pub fn looks_like_mermaid(source: &str) -> bool {
     let Some(first_non_comment) = source
@@ -429,19 +393,6 @@ mod tests {
         }
         svg.push_str("中文边界验证</g></svg>");
         assert_eq!(parse_svg_dimensions(svg.as_bytes()), (Some(960), Some(540)));
-    }
-
-    #[test]
-    fn detects_complex_svgs_needing_browser_renderer() {
-        let mermaid = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 400"><style>.node rect{fill:#eee}</style><foreignObject width="120" height="40"><div>Label</div></foreignObject></svg>"#;
-        assert!(svg_needs_browser_renderer(mermaid));
-
-        let css_var =
-            br#"<svg viewBox="0 0 24 24"><path fill="var(--accent)" d="M0 0h24v24H0z"/></svg>"#;
-        assert!(svg_needs_browser_renderer(css_var));
-
-        let simple = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10" fill="#2563EB"/></svg>"##;
-        assert!(!svg_needs_browser_renderer(simple));
     }
 
     #[test]

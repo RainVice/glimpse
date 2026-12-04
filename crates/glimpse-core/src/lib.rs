@@ -29,5 +29,5 @@ pub use probe::{FileProbe, PROBE_HEADER_LEN, ProbeError};
 pub use util::{
     absolutize_path, configure_no_window, default_plugins_dir, extract_html_attr,
     looks_like_mermaid, parse_svg_dimensions, parse_svg_viewbox, portable_root_dir,
-    resolve_local_asset_path, resolve_sibling_binary, svg_needs_browser_renderer,
+    resolve_local_asset_path, resolve_sibling_binary,
 };

@@ -179,17 +179,17 @@ impl GlimpseViewer {
             _ => return,
         };
 
+        if self.surface.image.use_webview_svg {
+            self.webview.eval_script(&format!(
+                "window.__glimpseSvg && window.__glimpseSvg.zoomBy({direction});"
+            ));
+            cx.notify();
+            return;
+        }
         self.surface
             .image
             .stage
             .zoom_at(img_w, img_h, direction, cursor_pos);
-        if self.surface.image.use_webview_svg
-            && let Some(pct) = self.surface.image.stage.zoom_percent
-        {
-            self.webview.eval_script(&format!(
-                "window.__glimpseSvg && window.__glimpseSvg.setZoomPercent({pct});"
-            ));
-        }
         cx.notify();
     }
 
@@ -534,23 +534,22 @@ impl GlimpseViewer {
         };
 
         if let Some((content, _)) = self.active_source_text(doc) {
-            let total_lines = self
-                .surface
-                .text
-                .prepared
-                .as_ref()
-                .map(|p| p.lines.len())
-                .unwrap_or_else(|| content.lines().count());
             let max_off: f32 = self.surface.text.scroll_handle.max_offset().y.into();
             if max_off > 1.0 {
                 let vp_h: f32 = self.surface.text.scroll_handle.bounds().size.height.into();
-                let approx_y = if !self.prefs.word_wrap {
-                    TEXT_LIST_PAD_Y + (target_idx as f32 + 0.5) * TEXT_ROW_HEIGHT_PX
+                let visual_idx = if self.prefs.word_wrap {
+                    self.surface
+                        .text
+                        .prepared
+                        .as_ref()
+                        .and_then(|p| p.visual_row_for_logical_line(target_idx))
+                        .unwrap_or(target_idx)
                 } else {
-                    let doc_h = vp_h + max_off;
-                    ((target_idx as f32 + 0.5) / total_lines.max(1) as f32).clamp(0.0, 1.0) * doc_h
+                    target_idx
                 };
-                let target_y = (approx_y - vp_h * 0.35).clamp(0.0, max_off);
+                let _ = content;
+                let exact_y = TEXT_LIST_PAD_Y + (visual_idx as f32 + 0.5) * TEXT_ROW_HEIGHT_PX;
+                let target_y = (exact_y - vp_h * 0.35).clamp(0.0, max_off);
                 self.surface.text.scroll_handle.set_offset(point(
                     self.surface.text.scroll_handle.offset().x,
                     px(-target_y),
