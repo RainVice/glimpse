@@ -138,13 +138,28 @@ pub fn spans_plain_text(spans: &[InlineSpan]) -> String {
     out
 }
 
+/// Column text alignment inside a Markdown or HTML table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TableAlignment {
+    #[default]
+    None,
+    Left,
+    Center,
+    Right,
+}
+
 /// Structured block produced by Markdown and HTML decoders for native GPUI rendering.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum MarkdownBlock {
     Heading {
         level: u8,
+        /// Clean plain heading text used for TOC navigation & search (no raw Markdown markers).
         text: String,
+        /// Optional rich inline spans (`code`, `bold`, `italic`, `strike`, `link`) inside the heading.
+        #[serde(default)]
+        spans: Vec<InlineSpan>,
     },
     Paragraph {
         spans: Vec<InlineSpan>,
@@ -162,6 +177,9 @@ pub enum MarkdownBlock {
         ordered: bool,
         index: Option<u64>,
         checked: Option<bool>,
+        /// Nesting depth (`0` = top-level list item, `1+` = nested sub-list item).
+        #[serde(default)]
+        depth: u8,
         spans: Vec<InlineSpan>,
     },
     BlockQuote {
@@ -170,6 +188,15 @@ pub enum MarkdownBlock {
     Table {
         headers: Vec<String>,
         rows: Vec<Vec<String>>,
+        /// Optional per-column alignments parsed from GFM delimiter rows.
+        #[serde(default)]
+        alignments: Vec<TableAlignment>,
+        /// Optional rich inline spans for each header cell (backward-compatible with legacy plugins).
+        #[serde(default)]
+        header_spans: Vec<Vec<InlineSpan>>,
+        /// Optional rich inline spans for each body cell (backward-compatible with legacy plugins).
+        #[serde(default)]
+        row_spans: Vec<Vec<Vec<InlineSpan>>>,
     },
     Image {
         alt: String,
@@ -189,7 +216,7 @@ impl MarkdownBlock {
             | Self::ListItem { spans, .. }
             | Self::BlockQuote { spans } => spans_plain_text(spans),
             Self::CodeBlock { code, .. } => code.clone(),
-            Self::Table { headers, rows } => {
+            Self::Table { headers, rows, .. } => {
                 let mut out = headers.join("\t");
                 for row in rows {
                     if !out.is_empty() {
@@ -604,6 +631,49 @@ mod tests {
                 assert_eq!(pages[1].png_bytes, vec![4, 5, 6, 7]);
             }
             _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn deserializes_legacy_markdown_blocks_without_new_optional_fields() {
+        let legacy_table: MarkdownBlock =
+            serde_json::from_str(r#"{"kind":"table","headers":["A","B"],"rows":[["1","2"]]}"#)
+                .unwrap();
+        match legacy_table {
+            MarkdownBlock::Table {
+                headers,
+                rows,
+                alignments,
+                header_spans,
+                row_spans,
+            } => {
+                assert_eq!(headers, vec!["A", "B"]);
+                assert_eq!(rows, vec![vec!["1", "2"]]);
+                assert!(alignments.is_empty());
+                assert!(header_spans.is_empty());
+                assert!(row_spans.is_empty());
+            }
+            other => panic!("expected Table, got {other:?}"),
+        }
+
+        let legacy_heading: MarkdownBlock =
+            serde_json::from_str(r#"{"kind":"heading","level":2,"text":"Title"}"#).unwrap();
+        match legacy_heading {
+            MarkdownBlock::Heading { level, text, spans } => {
+                assert_eq!(level, 2);
+                assert_eq!(text, "Title");
+                assert!(spans.is_empty());
+            }
+            other => panic!("expected Heading, got {other:?}"),
+        }
+
+        let legacy_item: MarkdownBlock = serde_json::from_str(
+            r#"{"kind":"list_item","ordered":false,"index":null,"checked":null,"spans":[]}"#,
+        )
+        .unwrap();
+        match legacy_item {
+            MarkdownBlock::ListItem { depth, .. } => assert_eq!(depth, 0),
+            other => panic!("expected ListItem, got {other:?}"),
         }
     }
 }

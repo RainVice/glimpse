@@ -471,7 +471,8 @@ where
         let box_top_content = map_page_fraction_to_thumb_y(pages, visible_page_range.0);
         let box_bottom_content =
             map_page_fraction_to_thumb_y(pages, visible_page_range.1).max(box_top_content + 14.0);
-        let max_content_bottom = map_page_fraction_to_thumb_y(pages, pages.len() as f32);
+        let max_content_bottom =
+            map_page_fraction_to_thumb_y(pages, pages.len() as f32).max(PDF_NAV_PAD_Y);
         let clamped_top = box_top_content.clamp(PDF_NAV_PAD_Y, max_content_bottom);
         let clamped_bottom = box_bottom_content.clamp(clamped_top, max_content_bottom);
 

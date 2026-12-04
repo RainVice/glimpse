@@ -60,6 +60,11 @@ Name: "plugins\audio"; Description: "Audio Viewer (WAV/FLAC/MP3 metadata, album 
 Name: "autostart"; Description: "Start Glimpse automatically with Windows (recommended)"; GroupDescription: "Startup:"; Flags: checkedonce
 Name: "desktopicon"; Description: "Create a Desktop shortcut"; GroupDescription: "Shortcuts:"; Flags: unchecked
 
+[InstallDelete]
+; Clean up legacy `{app}\plugins` directory from older Glimpse installs so built-in plugins
+; live solely in the unified `{localappdata}\Glimpse\plugins` folder and remain uninstallable.
+Type: filesandordirs; Name: "{app}\plugins"
+
 [Files]
 ; Core microkernel binaries
 Source: "..\..\dist\app\Glimpse.exe"; DestDir: "{app}"; Components: core; Flags: ignoreversion
@@ -70,16 +75,17 @@ Source: "..\..\dist\app\README.md"; DestDir: "{app}"; Components: core; Flags: i
 Source: "..\..\dist\app\LICENSE-MIT"; DestDir: "{app}"; Components: core; Flags: ignoreversion
 Source: "..\..\dist\app\LICENSE-APACHE"; DestDir: "{app}"; Components: core; Flags: ignoreversion
 
-; Selectable Core Official Native Plugins (.dll + manifest.toml)
-Source: "..\..\dist\app\plugins\dev.glimpse.folder\*"; DestDir: "{app}\plugins\dev.glimpse.folder"; Components: plugins\folder; Flags: ignoreversion recursesubdirs
-Source: "..\..\dist\app\plugins\dev.glimpse.text\*"; DestDir: "{app}\plugins\dev.glimpse.text"; Components: plugins\text; Flags: ignoreversion recursesubdirs
-Source: "..\..\dist\app\plugins\dev.glimpse.image\*"; DestDir: "{app}\plugins\dev.glimpse.image"; Components: plugins\image; Flags: ignoreversion recursesubdirs
-Source: "..\..\dist\app\plugins\dev.glimpse.archive\*"; DestDir: "{app}\plugins\dev.glimpse.archive"; Components: plugins\archive; Flags: ignoreversion recursesubdirs
-Source: "..\..\dist\app\plugins\dev.glimpse.markdown\*"; DestDir: "{app}\plugins\dev.glimpse.markdown"; Components: plugins\markdown; Flags: ignoreversion recursesubdirs
-Source: "..\..\dist\app\plugins\dev.glimpse.html\*"; DestDir: "{app}\plugins\dev.glimpse.html"; Components: plugins\html; Flags: ignoreversion recursesubdirs
-Source: "..\..\dist\app\plugins\dev.glimpse.font\*"; DestDir: "{app}\plugins\dev.glimpse.font"; Components: plugins\font; Flags: ignoreversion recursesubdirs
-Source: "..\..\dist\app\plugins\dev.glimpse.pdf\*"; DestDir: "{app}\plugins\dev.glimpse.pdf"; Components: plugins\pdf; Flags: ignoreversion recursesubdirs
-Source: "..\..\dist\app\plugins\dev.glimpse.audio\*"; DestDir: "{app}\plugins\dev.glimpse.audio"; Components: plugins\audio; Flags: ignoreversion recursesubdirs
+; Selectable Core Official Native Plugins installed directly into the unified user plugins folder
+; so users can see, uninstall, or replace any built-in plugin directly via Tray -> Open Plugins Folder.
+Source: "..\..\dist\app\plugins\dev.glimpse.folder\*"; DestDir: "{localappdata}\Glimpse\plugins\dev.glimpse.folder"; Components: plugins\folder; Flags: ignoreversion recursesubdirs
+Source: "..\..\dist\app\plugins\dev.glimpse.text\*"; DestDir: "{localappdata}\Glimpse\plugins\dev.glimpse.text"; Components: plugins\text; Flags: ignoreversion recursesubdirs
+Source: "..\..\dist\app\plugins\dev.glimpse.image\*"; DestDir: "{localappdata}\Glimpse\plugins\dev.glimpse.image"; Components: plugins\image; Flags: ignoreversion recursesubdirs
+Source: "..\..\dist\app\plugins\dev.glimpse.archive\*"; DestDir: "{localappdata}\Glimpse\plugins\dev.glimpse.archive"; Components: plugins\archive; Flags: ignoreversion recursesubdirs
+Source: "..\..\dist\app\plugins\dev.glimpse.markdown\*"; DestDir: "{localappdata}\Glimpse\plugins\dev.glimpse.markdown"; Components: plugins\markdown; Flags: ignoreversion recursesubdirs
+Source: "..\..\dist\app\plugins\dev.glimpse.html\*"; DestDir: "{localappdata}\Glimpse\plugins\dev.glimpse.html"; Components: plugins\html; Flags: ignoreversion recursesubdirs
+Source: "..\..\dist\app\plugins\dev.glimpse.font\*"; DestDir: "{localappdata}\Glimpse\plugins\dev.glimpse.font"; Components: plugins\font; Flags: ignoreversion recursesubdirs
+Source: "..\..\dist\app\plugins\dev.glimpse.pdf\*"; DestDir: "{localappdata}\Glimpse\plugins\dev.glimpse.pdf"; Components: plugins\pdf; Flags: ignoreversion recursesubdirs
+Source: "..\..\dist\app\plugins\dev.glimpse.audio\*"; DestDir: "{localappdata}\Glimpse\plugins\dev.glimpse.audio"; Components: plugins\audio; Flags: ignoreversion recursesubdirs
 
 [Icons]
 Name: "{group}\Glimpse"; Filename: "{app}\Glimpse.exe"; IconFilename: "{app}\assets\glimpse.ico"; Comment: "Instant file previewer — press Space in File Explorer"

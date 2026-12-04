@@ -16,7 +16,8 @@ use glimpse_plugin_sdk::{PluginRequest, PluginResponse};
 use tracing::{debug, warn};
 
 pub use installer::{
-    bundled_plugins_dirs, default_plugins_dir, inspect_package, install_package, uninstall_plugin,
+    bundled_plugins_dirs, bundled_template_dirs, default_plugins_dir, inspect_package,
+    install_package, sync_bundled_plugins_default, sync_bundled_plugins_into, uninstall_plugin,
 };
 pub use runtime::{PluginHost, PluginLifecycleHook};
 
@@ -70,30 +71,45 @@ impl PluginRegistry {
         Self::default()
     }
 
-    /// Scans both official bundled plugin directories and the per-user plugins directory
-    /// (with user-installed plugins cleanly overriding bundled plugins of the same ID).
+    /// Seeds any unseeded bundled plugin templates (e.g. macOS `Resources/bundled-plugins`)
+    /// into the single unified plugins directory (`default_plugins_dir()`) while respecting
+    /// prior user deletions via `.bundled-state.json`, then scans ONLY `default_plugins_dir()`.
     pub fn load_default() -> Self {
         let mut reg = Self::new();
-        for dir in bundled_plugins_dirs() {
-            match reg.scan_dir(&dir) {
-                Ok(count) if count > 0 => {
-                    debug!(count, dir = %dir.display(), "loaded bundled plugin manifests");
+        let user_dir = default_plugins_dir();
+        let template_dirs = bundled_template_dirs();
+
+        let seed_err = if !template_dirs.is_empty() {
+            match sync_bundled_plugins_into(&template_dirs, &user_dir) {
+                Ok(synced) => {
+                    if synced > 0 {
+                        debug!(synced, dir = %user_dir.display(), "seeded bundled plugins into user plugins directory");
+                    }
+                    None
                 }
-                Ok(_) => {}
                 Err(err) => {
-                    warn!(error = %err, dir = %dir.display(), "failed to scan bundled plugins");
+                    warn!(error = %err, dir = %user_dir.display(), "failed to seed bundled plugins into user directory");
+                    Some(err)
                 }
             }
-        }
+        } else {
+            None
+        };
 
-        let user_dir = default_plugins_dir();
         match reg.scan_dir(&user_dir) {
             Ok(count) if count > 0 => {
-                debug!(count, dir = %user_dir.display(), "loaded user plugin manifests");
+                debug!(count, dir = %user_dir.display(), "loaded plugin manifests from unified plugins dir");
             }
             Ok(_) => {}
             Err(err) => {
-                warn!(error = %err, dir = %user_dir.display(), "failed to scan user plugins");
+                warn!(error = %err, dir = %user_dir.display(), "failed to scan unified plugins dir");
+            }
+        }
+
+        // Read-only filesystem fallback: only if seeding failed AND user_dir has zero plugins.
+        if reg.plugins.is_empty() && seed_err.is_some() {
+            for dir in &template_dirs {
+                let _ = reg.scan_dir(dir);
             }
         }
         reg

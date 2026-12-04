@@ -6,7 +6,9 @@ use std::{
     sync::Arc,
 };
 
-use glimpse_core::{InlineSpan, MarkdownBlock, Strings, StyledSpan, spans_plain_text};
+use glimpse_core::{
+    InlineSpan, MarkdownBlock, Strings, StyledSpan, TableAlignment, spans_plain_text,
+};
 use gpui_kit::{
     assets::IconName,
     base::{Scrollbar, TextSelectionHandle},
@@ -22,6 +24,10 @@ use super::{
     text_view::render_text_view,
 };
 use crate::selectable_text::SelectableText;
+
+/// Upper bound on `TextSelectionHandle` entities allocated for rich Markdown/HTML documents
+/// (reused safely via modulo indexing so giant multi-hundred-row tables never bloat memory).
+const MAX_MARKDOWN_SELECTION_HANDLES: usize = 512;
 
 /// Cached loaded inline image with its decoded natural dimensions for accurate GPUI layout & Lightbox.
 #[derive(Clone)]
@@ -43,19 +49,77 @@ pub fn wrappable_url(raw: &str) -> String {
     out
 }
 
-/// Counts the exact number of `TextSelectionHandle` instances required to render `blocks`
-/// (1 per standard text block, 1 per header/cell inside every `MarkdownBlock::Table`, 0 for images/rules).
+/// Counts the number of `TextSelectionHandle` instances required to render `blocks`
+/// (bounded by [`MAX_MARKDOWN_SELECTION_HANDLES`] for giant tables).
 pub fn count_markdown_selection_handles(blocks: &[MarkdownBlock]) -> usize {
-    blocks
+    let raw: usize = blocks
         .iter()
         .map(|b| match b {
-            MarkdownBlock::Table { headers, rows } => {
-                headers.len() + rows.iter().map(Vec::len).sum::<usize>()
+            MarkdownBlock::Table { headers, rows, .. } => {
+                let cols = headers
+                    .len()
+                    .max(rows.iter().map(Vec::len).max().unwrap_or(0));
+                cols.saturating_mul(rows.len().saturating_add(usize::from(!headers.is_empty())))
             }
             MarkdownBlock::Image { .. } | MarkdownBlock::Rule => 0,
             _ => 1,
         })
-        .sum()
+        .sum();
+    raw.min(MAX_MARKDOWN_SELECTION_HANDLES)
+}
+
+/// Computes visual character width of text (CJK/wide chars count as 2 columns).
+fn visual_text_width(text: &str) -> usize {
+    let mut cols = 0usize;
+    for ch in text.chars() {
+        cols += if ch as u32 > 0x2E7F { 2 } else { 1 };
+    }
+    cols
+}
+
+/// Computes content-proportional column `(flex_grow, min_width_px)` tuples for a Markdown/HTML
+/// table so compact columns (`编号`, `状态`) stay tight while rich evidence/code columns receive
+/// generous room instead of equal `1/N` squeezing.
+fn compute_table_column_layout(
+    col_count: usize,
+    headers: &[String],
+    rows: &[Vec<String>],
+) -> Vec<(f32, f32)> {
+    if col_count == 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(col_count);
+    for col in 0..col_count {
+        let mut max_w = headers.get(col).map_or(0, |h| visual_text_width(h.trim()));
+        let mut sum_w = max_w;
+        let mut count = usize::from(max_w > 0);
+
+        for row in rows.iter().take(64) {
+            if let Some(cell) = row.get(col) {
+                let w = visual_text_width(cell.trim());
+                if w > max_w {
+                    max_w = w;
+                }
+                sum_w += w;
+                count += 1;
+            }
+        }
+
+        let avg_w = sum_w.checked_div(count).unwrap_or(0);
+        // Blend max & average with square-root damping so a single long cell doesn't crush neighbors
+        // while narrow columns (e.g. `1`, `2`, `[ ] 未解决`) stay cleanly compact.
+        let blended = ((avg_w as f32) * 0.65 + (max_w.min(180) as f32) * 0.35).max(4.0);
+        let (weight, min_w) = if max_w <= 6 {
+            (0.45_f32, 44.0_f32)
+        } else if max_w <= 14 {
+            (0.85_f32, 76.0_f32)
+        } else {
+            let w = (blended.sqrt() * 0.42).clamp(1.0, 4.2);
+            (w, (blended * 4.5).clamp(92.0, 200.0))
+        };
+        out.push((weight, min_w));
+    }
+    out
 }
 
 /// Renders rich inline spans using [`SelectableText`] (native drag-select + clickable hyperlinks + inline search highlights).
@@ -71,9 +135,17 @@ fn render_rich_inline<FOpenUrl>(
 where
     FOpenUrl: Fn(String) + Clone + 'static,
 {
+    let is_dark = cx.theme().mode.is_dark();
     let primary = cx.theme().primary;
-    let code_bg = cx.theme().secondary.opacity(0.62);
-    let code_fg = Hsla::from(rgb(0xB42318));
+    let code_bg = cx
+        .theme()
+        .secondary
+        .opacity(if is_dark { 0.85 } else { 0.72 });
+    let code_fg = if is_dark {
+        Hsla::from(rgb(0xFCA5A5))
+    } else {
+        Hsla::from(rgb(0xB42318))
+    };
     let strike_fg = cx.theme().muted_foreground;
 
     let mut full_text = String::new();
@@ -160,6 +232,10 @@ where
         }
     }
 
+    if full_text.is_empty() {
+        full_text.push(' ');
+    }
+
     let match_ranges = search.find_ranges(&full_text);
     let has_match = !match_ranges.is_empty();
     let span_bg = if is_active_match {
@@ -219,7 +295,7 @@ where
         .iter()
         .enumerate()
         .filter_map(|(idx, b)| match b {
-            MarkdownBlock::Heading { level, text } if *level <= 4 => {
+            MarkdownBlock::Heading { level, text, .. } if *level <= 4 => {
                 Some((idx, *level, text.as_str()))
             }
             _ => None,
@@ -443,6 +519,13 @@ where
 
     let mut block_elements: Vec<AnyElement> = Vec::with_capacity(blocks.len() + 1);
     let mut handle_cursor = 0usize;
+    let pool_len = selection_handles.len();
+    let next_handle = |cursor: &mut usize| -> (Option<&TextSelectionHandle>, u64) {
+        let idx = *cursor;
+        *cursor += 1;
+        let handle = (pool_len > 0).then(|| &selection_handles[idx % pool_len]);
+        (handle, idx as u64)
+    };
 
     for (block_idx, block) in blocks.iter().enumerate() {
         let is_selected_heading = active_heading_block == Some(block_idx);
@@ -451,34 +534,42 @@ where
             MarkdownBlock::Table { .. } | MarkdownBlock::Image { .. } | MarkdownBlock::Rule => {
                 (None, handle_cursor as u64)
             }
-            _ => {
-                let idx = handle_cursor;
-                handle_cursor += 1;
-                (selection_handles.get(idx), idx as u64)
-            }
+            _ => next_handle(&mut handle_cursor),
         };
 
         let block_el: AnyElement = match block {
-            MarkdownBlock::Heading { level, text } => {
+            MarkdownBlock::Heading { level, text, spans } => {
                 let heading_matches = search.find_ranges(text);
-                let heading_hl = merge_search_highlights(
-                    Vec::new(),
-                    &heading_matches,
-                    if is_active_match {
-                        active_span_bg
-                    } else {
-                        span_match_bg
-                    },
-                );
-                let heading_child: AnyElement = if let Some(h) = sel_handle {
-                    SelectableText::new(h.clone(), text.clone(), heading_hl, order)
-                        .into_any_element()
-                } else if heading_hl.is_empty() {
-                    div().child(text.clone()).into_any_element()
+                let heading_child: AnyElement = if !spans.is_empty() {
+                    render_rich_inline(
+                        spans,
+                        search,
+                        is_active_match,
+                        sel_handle,
+                        order,
+                        &on_open_url,
+                        cx,
+                    )
                 } else {
-                    StyledText::new(text.clone())
-                        .with_highlights(heading_hl)
-                        .into_any_element()
+                    let heading_hl = merge_search_highlights(
+                        Vec::new(),
+                        &heading_matches,
+                        if is_active_match {
+                            active_span_bg
+                        } else {
+                            span_match_bg
+                        },
+                    );
+                    if let Some(h) = sel_handle {
+                        SelectableText::new(h.clone(), text.clone(), heading_hl, order)
+                            .into_any_element()
+                    } else if heading_hl.is_empty() {
+                        div().child(text.clone()).into_any_element()
+                    } else {
+                        StyledText::new(text.clone())
+                            .with_highlights(heading_hl)
+                            .into_any_element()
+                    }
                 };
                 let mut el = div()
                     .w_full()
@@ -645,28 +736,32 @@ where
                         .into_any_element();
                     (diagram_stage, false)
                 } else {
-                    // Build a single unified highlighted StyledText for the entire code block so users can
-                    // smoothly drag-select across multiple lines inside the code block!
+                    // Iterate ALL lines of `code` so lines beyond the syntax-highlight cap are
+                    // NEVER silently dropped; remaining lines render seamlessly in plain text.
                     let (full_code, code_highlights) = if let Some(hl_lines) = highlighted_lines {
-                        let mut text = String::new();
+                        let mut text = String::with_capacity(code.len());
                         let mut hls = Vec::new();
-                        for (line_idx, spans) in hl_lines.iter().enumerate() {
+                        for (line_idx, raw_line) in code.lines().enumerate() {
                             if line_idx > 0 {
                                 text.push('\n');
                             }
-                            for span in spans {
-                                let start = text.len();
-                                text.push_str(&span.text);
-                                let end = text.len();
-                                if start < end {
-                                    hls.push((
-                                        start..end,
-                                        HighlightStyle {
-                                            color: Some(Hsla::from(rgb(span.rgb))),
-                                            ..Default::default()
-                                        },
-                                    ));
+                            if let Some(spans) = hl_lines.get(line_idx) {
+                                for span in spans {
+                                    let start = text.len();
+                                    text.push_str(&span.text);
+                                    let end = text.len();
+                                    if start < end {
+                                        hls.push((
+                                            start..end,
+                                            HighlightStyle {
+                                                color: Some(Hsla::from(rgb(span.rgb))),
+                                                ..Default::default()
+                                            },
+                                        ));
+                                    }
                                 }
+                            } else {
+                                text.push_str(raw_line);
                             }
                         }
                         (text, hls)
@@ -750,6 +845,7 @@ where
                 ordered,
                 index,
                 checked,
+                depth,
                 spans,
             } => {
                 let marker_el: AnyElement = match (checked, ordered, index) {
@@ -785,16 +881,35 @@ where
                         .flex_shrink_0()
                         .child(format!("{n}."))
                         .into_any_element(),
-                    _ => div()
-                        .w(px(5.0))
-                        .h(px(5.0))
-                        .mt(px(7.0))
-                        .rounded_full()
-                        .bg(muted)
-                        .flex_shrink_0()
-                        .into_any_element(),
+                    _ => match depth % 3 {
+                        0 => div()
+                            .w(px(5.0))
+                            .h(px(5.0))
+                            .mt(px(7.0))
+                            .rounded_full()
+                            .bg(muted)
+                            .flex_shrink_0()
+                            .into_any_element(),
+                        1 => div()
+                            .w(px(5.0))
+                            .h(px(5.0))
+                            .mt(px(7.0))
+                            .rounded_full()
+                            .border_1()
+                            .border_color(muted)
+                            .flex_shrink_0()
+                            .into_any_element(),
+                        _ => div()
+                            .w(px(4.5))
+                            .h(px(4.5))
+                            .mt(px(7.5))
+                            .bg(muted)
+                            .flex_shrink_0()
+                            .into_any_element(),
+                    },
                 };
 
+                let indent_px = 12.0 + f32::from((*depth).min(6)) * 18.0;
                 div()
                     .flex()
                     .flex_row()
@@ -802,7 +917,7 @@ where
                     .w_full()
                     .min_w(px(0.0))
                     .flex_shrink_0()
-                    .pl_3()
+                    .pl(px(indent_px))
                     .gap_2()
                     .text_sm()
                     .child(marker_el)
@@ -840,11 +955,41 @@ where
                     cx,
                 ))
                 .into_any_element(),
-            MarkdownBlock::Table { headers, rows } => {
-                let match_bg = if is_active_match {
-                    active_span_bg
-                } else {
-                    span_match_bg
+            MarkdownBlock::Table {
+                headers,
+                rows,
+                alignments,
+                header_spans,
+                row_spans,
+            } => {
+                let col_count = headers
+                    .len()
+                    .max(rows.iter().map(Vec::len).max().unwrap_or(0))
+                    .max(1);
+                let col_layout = compute_table_column_layout(col_count, headers, rows);
+                let cell_border = border.opacity(0.42);
+
+                let style_cell = |col_idx: usize, is_last: bool, inner: AnyElement| -> Div {
+                    let (weight, min_w) = col_layout.get(col_idx).copied().unwrap_or((1.0, 80.0));
+                    let safe_min_w = min_w.min(96.0).min(420.0 / col_count as f32);
+                    let mut cell = div()
+                        .flex()
+                        .flex_col()
+                        .flex_grow(weight)
+                        .flex_basis(px(0.0))
+                        .min_w(px(safe_min_w))
+                        .px(px(10.0))
+                        .py(px(6.0))
+                        .overflow_hidden()
+                        .child(inner);
+                    if !is_last {
+                        cell = cell.border_r_1().border_color(cell_border.opacity(0.55));
+                    }
+                    match alignments.get(col_idx).copied().unwrap_or_default() {
+                        TableAlignment::Center => cell.text_center(),
+                        TableAlignment::Right => cell.text_right(),
+                        TableAlignment::None | TableAlignment::Left => cell.text_left(),
+                    }
                 };
 
                 let mut tbl = div()
@@ -863,73 +1008,64 @@ where
                         .flex()
                         .flex_row()
                         .w_full()
-                        .bg(cx.theme().table_head.opacity(0.7))
+                        .bg(cx.theme().table_head.opacity(0.75))
                         .border_b_1()
                         .border_color(border)
-                        .px_3()
-                        .py(px(6.0))
-                        .gap_2()
                         .text_xs()
                         .font_weight(FontWeight::SEMIBOLD);
-                    for h in headers {
-                        let cell_order = handle_cursor;
-                        handle_cursor += 1;
-                        let cell_handle = selection_handles.get(cell_order);
-                        let display = if h.is_empty() {
-                            " ".to_string()
-                        } else {
-                            h.clone()
-                        };
-                        let cell_matches = search.find_ranges(&display);
-                        let cell_hl = merge_search_highlights(Vec::new(), &cell_matches, match_bg);
-                        let cell_el: AnyElement = if let Some(handle) = cell_handle {
-                            SelectableText::new(handle.clone(), display, cell_hl, cell_order as u64)
-                                .into_any_element()
-                        } else if cell_hl.is_empty() {
-                            div().child(display).into_any_element()
-                        } else {
-                            StyledText::new(display)
-                                .with_highlights(cell_hl)
-                                .into_any_element()
-                        };
-                        hrow = hrow.child(div().flex_1().min_w(px(0.0)).child(cell_el));
+                    for col_idx in 0..col_count {
+                        let (cell_handle, cell_order) = next_handle(&mut handle_cursor);
+                        let fallback_plain = [InlineSpan::Plain {
+                            text: headers.get(col_idx).cloned().unwrap_or_default(),
+                        }];
+                        let cell_spans: &[InlineSpan] = header_spans
+                            .get(col_idx)
+                            .filter(|s| !s.is_empty())
+                            .map(Vec::as_slice)
+                            .unwrap_or(&fallback_plain);
+                        let cell_el = render_rich_inline(
+                            cell_spans,
+                            search,
+                            is_active_match,
+                            cell_handle,
+                            cell_order,
+                            &on_open_url,
+                            cx,
+                        );
+                        hrow = hrow.child(style_cell(col_idx, col_idx + 1 == col_count, cell_el));
                     }
                     tbl = tbl.child(hrow);
                 }
+
                 for (r_idx, row) in rows.iter().enumerate() {
-                    let mut r = div()
-                        .flex()
-                        .flex_row()
-                        .w_full()
-                        .px_3()
-                        .py(px(5.0))
-                        .gap_2()
-                        .text_xs();
-                    if r_idx % 2 == 1 {
-                        r = r.bg(cx.theme().table_even.opacity(0.45));
+                    let mut r = div().flex().flex_row().w_full().text_xs();
+                    if r_idx > 0 {
+                        r = r.border_t_1().border_color(cell_border);
                     }
-                    for cell in row {
-                        let cell_order = handle_cursor;
-                        handle_cursor += 1;
-                        let cell_handle = selection_handles.get(cell_order);
-                        let display = if cell.is_empty() {
-                            " ".to_string()
-                        } else {
-                            cell.clone()
-                        };
-                        let cell_matches = search.find_ranges(&display);
-                        let cell_hl = merge_search_highlights(Vec::new(), &cell_matches, match_bg);
-                        let cell_el: AnyElement = if let Some(handle) = cell_handle {
-                            SelectableText::new(handle.clone(), display, cell_hl, cell_order as u64)
-                                .into_any_element()
-                        } else if cell_hl.is_empty() {
-                            div().child(display).into_any_element()
-                        } else {
-                            StyledText::new(display)
-                                .with_highlights(cell_hl)
-                                .into_any_element()
-                        };
-                        r = r.child(div().flex_1().min_w(px(0.0)).child(cell_el));
+                    if r_idx % 2 == 1 {
+                        r = r.bg(cx.theme().table_even.opacity(0.42));
+                    }
+                    let rich_row = row_spans.get(r_idx);
+                    for col_idx in 0..col_count {
+                        let (cell_handle, cell_order) = next_handle(&mut handle_cursor);
+                        let fallback_plain = [InlineSpan::Plain {
+                            text: row.get(col_idx).cloned().unwrap_or_default(),
+                        }];
+                        let cell_spans: &[InlineSpan] = rich_row
+                            .and_then(|rr| rr.get(col_idx))
+                            .filter(|s| !s.is_empty())
+                            .map(Vec::as_slice)
+                            .unwrap_or(&fallback_plain);
+                        let cell_el = render_rich_inline(
+                            cell_spans,
+                            search,
+                            is_active_match,
+                            cell_handle,
+                            cell_order,
+                            &on_open_url,
+                            cx,
+                        );
+                        r = r.child(style_cell(col_idx, col_idx + 1 == col_count, cell_el));
                     }
                     tbl = tbl.child(r);
                 }
@@ -1084,4 +1220,51 @@ where
         )
         .child(Scrollbar::vertical(scroll_handle))
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        MAX_MARKDOWN_SELECTION_HANDLES, compute_table_column_layout,
+        count_markdown_selection_handles,
+    };
+    use glimpse_core::MarkdownBlock;
+
+    #[test]
+    fn proportional_table_layout_keeps_short_columns_compact_and_expands_rich_columns() {
+        let headers = vec![
+            "编号".to_string(),
+            "状态".to_string(),
+            "Native 实现位置与实际证据".to_string(),
+        ];
+        let rows = vec![vec![
+            "1".to_string(),
+            "[ ] 未解决".to_string(),
+            "EHiBase/src/main/java/cn/ydf/component/netextra/RequestMobileContext.java:14,93-95 经 Gson 输出含 Source=Android".to_string(),
+        ]];
+        let layout = compute_table_column_layout(3, &headers, &rows);
+        assert_eq!(layout.len(), 3);
+        assert!(layout[0].0 < layout[1].0);
+        assert!(layout[1].0 < layout[2].0);
+        assert!(layout[0].1 <= 50.0);
+        assert!(layout[2].1 >= 120.0);
+    }
+
+    #[test]
+    fn selection_handle_count_is_bounded_for_giant_tables() {
+        let rows: Vec<Vec<String>> = (0..300)
+            .map(|i| vec![i.to_string(), "a".into(), "b".into(), "c".into()])
+            .collect();
+        let blocks = vec![MarkdownBlock::Table {
+            headers: vec!["#".into(), "A".into(), "B".into(), "C".into()],
+            rows,
+            alignments: Vec::new(),
+            header_spans: Vec::new(),
+            row_spans: Vec::new(),
+        }];
+        assert_eq!(
+            count_markdown_selection_handles(&blocks),
+            MAX_MARKDOWN_SELECTION_HANDLES
+        );
+    }
 }

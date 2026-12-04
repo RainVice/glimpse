@@ -16,8 +16,8 @@ pub use decoder::{Decoder, DecoderRegistry, priority};
 pub use document::{
     ActionPlacement, ArchiveEntry, DirectoryEntry, ImageFormatKind, InlineSpan,
     MAX_HEX_PREVIEW_BYTES, MarkdownBlock, PdfOutlineItem, PdfPagePreview, PreviewAction,
-    PreviewBody, PreviewDocument, PropertyItem, StyledSpan, TableSheet, build_hex_preview_document,
-    format_bytes, spans_plain_text,
+    PreviewBody, PreviewDocument, PropertyItem, StyledSpan, TableAlignment, TableSheet,
+    build_hex_preview_document, format_bytes, spans_plain_text,
 };
 pub use error_report::{
     CORE_REPO_URL, ErrorSource, IssueTarget, OFFICIAL_PLUGIN_ID_PREFIX, OFFICIAL_PLUGIN_REPO_URL,
@@ -28,6 +28,6 @@ pub use plugin::{ManifestError, PluginKind, PluginManifest, PluginPermission, Pl
 pub use probe::{FileProbe, PROBE_HEADER_LEN, ProbeError};
 pub use util::{
     absolutize_path, configure_no_window, default_plugins_dir, extract_html_attr,
-    looks_like_mermaid, parse_svg_dimensions, parse_svg_viewbox, resolve_local_asset_path,
-    resolve_sibling_binary, svg_needs_browser_renderer,
+    looks_like_mermaid, parse_svg_dimensions, parse_svg_viewbox, portable_root_dir,
+    resolve_local_asset_path, resolve_sibling_binary, svg_needs_browser_renderer,
 };

@@ -86,6 +86,7 @@ jobs:
       - name: Package clean Portable zip
         shell: pwsh
         run: |
+          Set-Content -Path dist/app/portable.mode -Value "Presence of this file keeps Glimpse plugins self-contained in ./plugins." -Encoding ascii
           Compress-Archive -Path dist/app/* -DestinationPath dist/Glimpse-Portable-x64.zip -Force
           (Get-FileHash dist/Glimpse-Portable-x64.zip -Algorithm SHA256).Hash + "  Glimpse-Portable-x64.zip" | Out-File -Encoding ascii dist/Glimpse-Portable-x64.zip.sha256
 
@@ -135,13 +136,13 @@ jobs:
       - name: Bundle Glimpse.app and create DMG
         run: |
           APP_DIR="dist/dmg_root/Glimpse.app"
-          mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources/plugins"
+          mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources/bundled-plugins"
           cp target/release/glimpse-viewer "$APP_DIR/Contents/MacOS/glimpse-viewer"
           cp target/release/glimpse-daemon "$APP_DIR/Contents/MacOS/glimpse-daemon"
           cp target/release/glimpse-worker "$APP_DIR/Contents/MacOS/glimpse-worker"
 
           jq -r '.bundled[] | "\(.id)\t\(.dir)\t\(.lib)"' bundled-plugins.json | while IFS=$'\t' read -r pid pdir plib; do
-            DST="$APP_DIR/Contents/Resources/plugins/$pid"
+            DST="$APP_DIR/Contents/Resources/bundled-plugins/$pid"
             mkdir -p "$DST"
             cp "_plugins_src/$pdir/manifest.toml" "$DST/manifest.toml"
             cp "_plugins_src/target/release/lib${plib}.dylib" "$DST/lib${plib}.dylib"
