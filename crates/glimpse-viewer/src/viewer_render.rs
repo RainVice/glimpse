@@ -1,0 +1,2119 @@
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+    sync::Arc,
+};
+
+use glimpse_core::{
+    ContextMenuItem, EmbeddedTarget, EventTarget, FileProbe, HeaderItem, HostEffect,
+    InspectorField, InspectorSection, PluginView, StatusAlign, StatusItem, UiTone, cap,
+    format_bytes, format_epoch_utc,
+};
+use glimpse_platform::{PlatformBridge, native_platform};
+use gpui_kit::{
+    assets::IconName as LucideIcon,
+    base::{Disableable as _, Scrollbar, TextSelection},
+    component::{
+        ActiveTheme, Icon, IconName, Sizable,
+        button::{Button, ButtonVariant, ButtonVariants},
+        input::Input,
+        menu::{ContextMenuExt, PopupMenuItem},
+    },
+    prelude::FluentBuilder as _,
+    *,
+};
+
+use crate::{
+    SelectAllText, ToggleSearch,
+    islands::{ActivePaneResize, IslandPane, island_card, render_island_workspace},
+    navigation::GridCopyMode,
+    state::{GlimpseViewer, PANE_INSPECTOR, ViewSurfaceState},
+    ui_runtime::{
+        UiRenderCallbacks, UiRenderEnv, active_accent_colors, active_toggle_variant,
+        error_panel::{ErrorPanelProps, render_error_panel},
+        map_icon, map_tone,
+        media_stage::{MediaStageCallbacks, render_lightbox_overlay},
+        render_ui_node,
+        virtual_text::DEFAULT_TEXT_FONT_SIZE,
+    },
+    viewer_ops::{open_url_or_path, reveal_in_folder},
+    webview::NativeWebViewHost,
+};
+
+impl GlimpseViewer {
+    fn render_header(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let s = self.locale.strings();
+        let fg = cx.theme().foreground;
+        let muted = cx.theme().muted_foreground;
+        let border = cx.theme().border.opacity(0.5);
+        let is_embedded = self.embedded.as_ref().is_some_and(|e| e.view.is_some());
+        let active_view = self.active_view();
+
+        let (title_text, subtitle_text, title_icon) = if let Some(view) = active_view {
+            let title = if is_embedded {
+                self.embedded
+                    .as_ref()
+                    .and_then(|e| e.title_override.clone())
+                    .unwrap_or_else(|| view.title.clone())
+            } else {
+                view.title.clone()
+            };
+            (title, view.subtitle.clone(), view.title_icon)
+        } else if let Some((name, size, is_dir)) = &self.loading_target {
+            let sub = if *is_dir {
+                None
+            } else if *size > 0 {
+                Some(format_bytes(*size))
+            } else {
+                None
+            };
+            (name.clone(), sub, None)
+        } else {
+            ("Glimpse".to_string(), None, None)
+        };
+
+        let mut left_group = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .flex_1()
+            .min_w(px(0.0))
+            .overflow_hidden();
+
+        // Standard Left Sidebar toggle appears automatically whenever the active plugin provides one.
+        if let Some(view) = active_view
+            && let Some(sb) = &view.left_sidebar
+        {
+            let is_open = self
+                .active_surface()
+                .sidebar_open
+                .unwrap_or(sb.default_open);
+            left_group = left_group.child(
+                Button::new("hdr-toggle-sidebar")
+                    .with_variant(active_toggle_variant(is_open))
+                    .compact()
+                    .icon(LucideIcon::PanelLeft)
+                    .tooltip(sb.title.clone().unwrap_or_else(|| "Sidebar".to_string()))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let surf = this.active_surface_mut();
+                        surf.sidebar_open = Some(!is_open);
+                        cx.notify();
+                    })),
+            );
+        }
+
+        if is_embedded {
+            left_group = left_group.child(
+                Button::new("hdr-close-embedded")
+                    .with_variant(ButtonVariant::Ghost)
+                    .compact()
+                    .icon(IconName::ChevronLeft)
+                    .tooltip(s.tip_close_split)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.clear_embedded_slot(Some(window), cx);
+                        cx.notify();
+                    })),
+            );
+        }
+
+        if let Some(tok) = title_icon {
+            left_group = left_group.child(
+                Icon::new(map_icon(tok))
+                    .size(px(15.0))
+                    .text_color(active_accent_colors(cx).1),
+            );
+        }
+
+        left_group = left_group.child(
+            div()
+                .text_sm()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(fg)
+                .truncate()
+                .whitespace_nowrap()
+                .child(title_text),
+        );
+
+        if let Some(sub) = subtitle_text {
+            left_group = left_group.child(
+                div()
+                    .text_xs()
+                    .text_color(muted)
+                    .truncate()
+                    .whitespace_nowrap()
+                    .child(sub),
+            );
+        }
+
+        // Plugin & contributor standardized Header Slot
+        let mut plugin_zone = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_1()
+            .flex_shrink_0();
+
+        if let Some(view) = active_view {
+            for item in &view.header_items {
+                plugin_zone = plugin_zone.child(self.render_header_item(item, is_embedded, cx));
+            }
+        }
+
+        // Fixed host right-side controls
+        let mut right_group = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_1()
+            .flex_shrink_0();
+
+        if self.paths.len() > 1 {
+            right_group = right_group
+                .child(
+                    Button::new("hdr-prev-file")
+                        .with_variant(ButtonVariant::Ghost)
+                        .compact()
+                        .icon(IconName::ChevronLeft)
+                        .tooltip(s.tip_prev_file)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.navigate_delta(-1, window, cx);
+                        })),
+                )
+                .child(div().text_xs().text_color(muted).px_1().child(format!(
+                    "{}/{}",
+                    self.current_index + 1,
+                    self.paths.len()
+                )))
+                .child(
+                    Button::new("hdr-next-file")
+                        .with_variant(ButtonVariant::Ghost)
+                        .compact()
+                        .icon(IconName::ChevronRight)
+                        .tooltip(s.tip_next_file)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.navigate_delta(1, window, cx);
+                        })),
+                );
+        }
+
+        right_group = right_group
+            .child(
+                Button::new("hdr-search")
+                    .with_variant(active_toggle_variant(self.search.show))
+                    .compact()
+                    .icon(IconName::Search)
+                    .tooltip(s.tip_search)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.on_toggle_search(&ToggleSearch, window, cx);
+                    })),
+            )
+            .child(
+                Button::new("hdr-copy")
+                    .with_variant(ButtonVariant::Ghost)
+                    .compact()
+                    .icon(IconName::Copy)
+                    .tooltip(s.tip_copy)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.copy_current(Some(window), cx);
+                    })),
+            )
+            .child(
+                Button::new("hdr-inspector")
+                    .with_variant(active_toggle_variant(self.prefs.show_spotter))
+                    .compact()
+                    .icon(IconName::Info)
+                    .tooltip(s.tip_inspector)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.prefs.show_spotter = !this.prefs.show_spotter;
+                        cx.notify();
+                    })),
+            )
+            .child(
+                Button::new("hdr-topmost")
+                    .with_variant(active_toggle_variant(self.prefs.topmost))
+                    .compact()
+                    .icon(LucideIcon::ArrowUpToLine)
+                    .tooltip(if self.prefs.topmost {
+                        s.tip_topmost_on
+                    } else {
+                        s.tip_topmost_off
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.prefs.topmost = !this.prefs.topmost;
+                        native_platform().set_overlay_topmost(this.raw_hwnd, this.prefs.topmost);
+                        cx.notify();
+                    })),
+            )
+            .child(
+                Button::new("hdr-pin")
+                    .with_variant(active_toggle_variant(self.prefs.pinned))
+                    .compact()
+                    .icon(if self.prefs.pinned {
+                        LucideIcon::Pin
+                    } else {
+                        LucideIcon::PinOff
+                    })
+                    .tooltip(if self.prefs.pinned {
+                        s.tip_pin_on
+                    } else {
+                        s.tip_pin_off
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.prefs.pinned = !this.prefs.pinned;
+                        cx.notify();
+                    })),
+            )
+            .child(
+                Button::new("hdr-open-default")
+                    .with_variant(ButtonVariant::Ghost)
+                    .compact()
+                    .icon(IconName::ExternalLink)
+                    .tooltip(s.tip_open_default)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        if let Some(path) = this.active_display_path() {
+                            let _ = native_platform().open_with_default(&path);
+                            if !this.prefs.pinned {
+                                this.dismiss_or_hide(window, cx);
+                            }
+                        }
+                    })),
+            )
+            .child(
+                Button::new("hdr-fullscreen")
+                    .with_variant(ButtonVariant::Ghost)
+                    .compact()
+                    .icon(if window.is_fullscreen() {
+                        LucideIcon::Minimize2
+                    } else {
+                        LucideIcon::Maximize2
+                    })
+                    .tooltip(if window.is_fullscreen() {
+                        s.tip_exit_fullscreen
+                    } else {
+                        s.tip_fullscreen
+                    })
+                    .on_click(cx.listener(|_, _, window, cx| {
+                        window.toggle_fullscreen();
+                        cx.notify();
+                    })),
+            )
+            .child(
+                Button::new("hdr-close")
+                    .with_variant(ButtonVariant::Ghost)
+                    .compact()
+                    .icon(IconName::Close)
+                    .tooltip(s.tip_close)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.dismiss_or_hide(window, cx);
+                    })),
+            );
+
+        let mut header = island_card(cx)
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .px_3()
+            .h(px(44.0))
+            .flex_shrink_0()
+            .on_mouse_down(MouseButton::Left, |ev, window, _| {
+                if ev.click_count == 2 {
+                    window.toggle_fullscreen();
+                } else {
+                    window.start_window_move();
+                }
+            })
+            .child(left_group);
+
+        if active_view.is_some_and(|v| !v.header_items.is_empty()) {
+            header = header
+                .child(plugin_zone)
+                .child(div().w(px(1.0)).h(px(18.0)).bg(border).flex_shrink_0());
+        }
+
+        header.child(right_group).into_any_element()
+    }
+
+    fn render_header_item(
+        &self,
+        item: &HeaderItem,
+        is_embedded: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let border = cx.theme().border.opacity(0.5);
+        match item {
+            HeaderItem::Button {
+                id,
+                icon,
+                label,
+                tooltip,
+                active,
+                primary,
+                disabled,
+                action,
+            } => {
+                // Dynamically hydrate live host toggle states with zero plugin hardcoding!
+                let live_active = *active || self.is_action_live_active(action, is_embedded);
+                let variant = if *primary || live_active {
+                    ButtonVariant::Primary
+                } else {
+                    ButtonVariant::Ghost
+                };
+                let mut btn = Button::new(ElementId::Name(format!("hdr-item-{id}").into()))
+                    .with_variant(variant)
+                    .compact();
+                if let Some(tok) = icon {
+                    btn = btn.icon(map_icon(*tok));
+                }
+                if let Some(lbl) = label {
+                    btn = btn.label(lbl.clone());
+                }
+                if let Some(tip) = tooltip {
+                    btn = btn.tooltip(tip.clone());
+                }
+                if *disabled {
+                    btn = btn.disabled(true);
+                } else {
+                    let target = action.clone();
+                    btn = btn.on_click(cx.listener(move |this, _, window, cx| {
+                        this.dispatch_event(target.clone(), is_embedded, window, cx);
+                    }));
+                }
+                btn.into_any_element()
+            }
+
+            HeaderItem::Segmented {
+                id,
+                selected,
+                options,
+            } => {
+                let (_, accent_fg, accent_bg) = active_accent_colors(cx);
+                let muted = cx.theme().muted_foreground;
+                let hover_bg = cx.theme().secondary.opacity(0.65);
+
+                let mut seg = div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .p(px(2.0))
+                    .gap(px(2.0))
+                    .rounded_md()
+                    .bg(cx.theme().secondary.opacity(0.5))
+                    .border_1()
+                    .border_color(border);
+
+                for opt in options {
+                    let is_sel = opt.value == *selected;
+                    let target = opt.action.clone();
+                    let mut btn = div()
+                        .id(ElementId::Name(
+                            format!("hdr-seg-{id}-{}", opt.value).into(),
+                        ))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_1()
+                        .px_2()
+                        .py(px(2.5))
+                        .rounded(px(4.0))
+                        .text_xs()
+                        .cursor_pointer()
+                        .font_weight(if is_sel {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .text_color(if is_sel { accent_fg } else { muted })
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.dispatch_event(target.clone(), is_embedded, window, cx);
+                        }));
+                    if is_sel {
+                        btn = btn.bg(accent_bg);
+                    } else {
+                        btn = btn.hover(move |s| s.bg(hover_bg));
+                    }
+                    if let Some(tok) = opt.icon {
+                        btn = btn.child(
+                            Icon::new(map_icon(tok))
+                                .size(px(12.0))
+                                .text_color(if is_sel { accent_fg } else { muted }),
+                        );
+                    }
+                    btn = btn.child(opt.label.clone());
+                    seg = seg.child(btn);
+                }
+                seg.into_any_element()
+            }
+
+            HeaderItem::Stepper {
+                id,
+                label,
+                tooltip,
+                dec_icon,
+                inc_icon,
+                on_dec,
+                on_reset,
+                on_inc,
+            } => {
+                // Live zoom percentage reflection when stepper drives a `MediaZoom` host effect.
+                let live_label = match on_dec {
+                    EventTarget::Host {
+                        effect: HostEffect::MediaZoom { media_id, .. },
+                    } => self
+                        .active_surface()
+                        .media_stages
+                        .get(media_id)
+                        .and_then(|st| st.zoom_percent())
+                        .map(|p| format!("{p}%"))
+                        .unwrap_or_else(|| label.clone()),
+                    _ => label.clone(),
+                };
+
+                let dec_target = on_dec.clone();
+                let inc_target = on_inc.clone();
+                let mut row = div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(2.0))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        Button::new(ElementId::Name(format!("hdr-step-dec-{id}").into()))
+                            .with_variant(ButtonVariant::Ghost)
+                            .compact()
+                            .icon(map_icon(*dec_icon))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.dispatch_event(dec_target.clone(), is_embedded, window, cx);
+                            })),
+                    );
+
+                if let Some(reset_target) = on_reset.clone() {
+                    let mut reset_btn =
+                        Button::new(ElementId::Name(format!("hdr-step-rst-{id}").into()))
+                            .with_variant(ButtonVariant::Ghost)
+                            .compact()
+                            .label(live_label);
+                    if let Some(tip) = tooltip {
+                        reset_btn = reset_btn.tooltip(tip.clone());
+                    }
+                    row = row.child(reset_btn.on_click(cx.listener(move |this, _, window, cx| {
+                        this.dispatch_event(reset_target.clone(), is_embedded, window, cx);
+                    })));
+                } else {
+                    row = row.child(
+                        div()
+                            .px_1()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(live_label),
+                    );
+                }
+
+                row.child(
+                    Button::new(ElementId::Name(format!("hdr-step-inc-{id}").into()))
+                        .with_variant(ButtonVariant::Ghost)
+                        .compact()
+                        .icon(map_icon(*inc_icon))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.dispatch_event(inc_target.clone(), is_embedded, window, cx);
+                        })),
+                )
+                .into_any_element()
+            }
+
+            HeaderItem::Badge { text, tone } => {
+                let color = map_tone(*tone, cx);
+                div()
+                    .px_2()
+                    .py(px(2.0))
+                    .rounded_full()
+                    .bg(color.opacity(0.14))
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(color)
+                    .child(text.clone())
+                    .into_any_element()
+            }
+
+            HeaderItem::Divider => div()
+                .w(px(1.0))
+                .h(px(18.0))
+                .mx_1()
+                .bg(border)
+                .flex_shrink_0()
+                .into_any_element(),
+        }
+    }
+
+    fn is_action_live_active(&self, action: &EventTarget, is_embedded: bool) -> bool {
+        match action {
+            EventTarget::Host {
+                effect: HostEffect::ToggleWordWrap,
+            } => self.prefs.word_wrap,
+            EventTarget::Host {
+                effect: HostEffect::ToggleMinimap,
+            } => self.prefs.show_minimap,
+            EventTarget::Host {
+                effect: HostEffect::MediaToggleCheckerboard { media_id },
+            } => self
+                .surface_for(is_embedded)
+                .media_checkerboards
+                .get(media_id)
+                .copied()
+                .unwrap_or(false),
+            EventTarget::Contributor {
+                plugin_id,
+                capability,
+                action_id,
+                ..
+            } if capability == cap::TEXT_TRANSFORM => self
+                .surface_for(is_embedded)
+                .virtual_texts
+                .values()
+                .any(|vt| {
+                    vt.transform.as_ref().is_some_and(|tf| {
+                        tf.plugin_id == *plugin_id && tf.action_id == *action_id && tf.enabled
+                    })
+                }),
+            _ => false,
+        }
+    }
+
+    fn surface_for(&self, is_embedded: bool) -> &ViewSurfaceState {
+        if is_embedded && let Some(emb) = &self.embedded {
+            return &emb.surface;
+        }
+        &self.surface
+    }
+
+    /// Standardized Bottom Status Bar aggregating plugin + contributor `StatusItem`s plus live
+    /// generic `VirtualText` metrics (line count Go-to-Line, transform status, search matches, zoom).
+    fn render_status_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let view = self.active_view()?;
+        let is_embedded = self.embedded.as_ref().is_some_and(|e| e.view.is_some());
+        let surface = self.active_surface();
+        let s = self.locale.strings();
+        let muted = cx.theme().muted_foreground;
+        let border = cx.theme().border.opacity(0.45);
+        let hover_bg = cx.theme().accent.opacity(0.16);
+        let (_, accent_fg, accent_bg) = active_accent_colors(cx);
+
+        let vt_info = view.body.find_virtual_text().map(|(vt_id, _, _, _)| {
+            let vt = surface.virtual_texts.get(vt_id);
+            let lines = vt
+                .and_then(|v| v.prepared.as_ref())
+                .map(|p| p.line_count())
+                .unwrap_or(0);
+            let matches = vt
+                .and_then(|v| v.prepared.as_ref())
+                .map(|p| p.match_count)
+                .unwrap_or(0);
+            let tf_in_progress = vt
+                .and_then(|v| v.transform.as_ref())
+                .is_some_and(|tf| tf.in_progress);
+            let tf_active_label = vt.and_then(|v| v.transform.as_ref()).and_then(|tf| {
+                if tf.enabled {
+                    Some((
+                        tf.plugin_id.clone(),
+                        tf.action_id.clone(),
+                        tf.status_label
+                            .clone()
+                            .unwrap_or_else(|| s.text_formatted_badge.to_string()),
+                    ))
+                } else {
+                    None
+                }
+            });
+            (lines, matches, tf_in_progress, tf_active_label)
+        });
+
+        let has_plugin_status = !view.status_items.is_empty();
+        if !has_plugin_status && vt_info.is_none() && !self.search.matcher.is_active() {
+            return None;
+        }
+
+        let mut left_items: Vec<&StatusItem> = view
+            .status_items
+            .iter()
+            .filter(|it| it.align == StatusAlign::Left)
+            .collect();
+        let mut right_items: Vec<&StatusItem> = view
+            .status_items
+            .iter()
+            .filter(|it| it.align == StatusAlign::Right)
+            .collect();
+        left_items.sort_by_key(|it| it.priority);
+        right_items.sort_by_key(|it| it.priority);
+
+        let mut left_els: Vec<AnyElement> = Vec::new();
+        let mut right_els: Vec<AnyElement> = Vec::new();
+
+        let push_sep = |list: &mut Vec<AnyElement>| {
+            if !list.is_empty() {
+                list.push(
+                    div()
+                        .text_color(muted.opacity(0.5))
+                        .child("·")
+                        .into_any_element(),
+                );
+            }
+        };
+
+        let tf_is_active = vt_info
+            .as_ref()
+            .is_some_and(|(_, _, in_prog, active)| *in_prog || active.is_some());
+
+        for item in left_items {
+            // Suppress redundant contributor CTA pill while the transform is already active/running.
+            if tf_is_active
+                && matches!(
+                    &item.action,
+                    Some(EventTarget::Contributor { capability, .. }) if capability == cap::TEXT_TRANSFORM
+                )
+            {
+                continue;
+            }
+            push_sep(&mut left_els);
+            left_els.push(self.render_status_item(item, is_embedded, cx));
+        }
+
+        if let Some((total_lines, match_count, tf_in_progress, tf_active)) = vt_info {
+            push_sep(&mut left_els);
+            let line_lbl = format!("{total_lines} {}", s.unit_lines);
+            left_els.push(
+                div()
+                    .id("status-goto-line")
+                    .px(px(5.0))
+                    .py(px(1.0))
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .hover(move |st| st.bg(hover_bg))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.open_goto_line_bar(window, cx);
+                    }))
+                    .child(line_lbl)
+                    .into_any_element(),
+            );
+
+            if tf_in_progress {
+                push_sep(&mut left_els);
+                left_els.push(
+                    div()
+                        .px(px(7.0))
+                        .py(px(1.0))
+                        .rounded_full()
+                        .bg(accent_bg)
+                        .text_color(accent_fg)
+                        .child(s.text_formatting)
+                        .into_any_element(),
+                );
+            } else if let Some((pid, aid, label)) = tf_active {
+                push_sep(&mut left_els);
+                left_els.push(
+                    div()
+                        .id("status-active-transform")
+                        .px(px(7.0))
+                        .py(px(1.0))
+                        .rounded_full()
+                        .bg(accent_bg)
+                        .text_color(accent_fg)
+                        .font_weight(FontWeight::MEDIUM)
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.dispatch_event(
+                                EventTarget::contributor(
+                                    pid.clone(),
+                                    cap::TEXT_TRANSFORM,
+                                    aid.clone(),
+                                ),
+                                is_embedded,
+                                window,
+                                cx,
+                            );
+                        }))
+                        .child(label)
+                        .into_any_element(),
+                );
+            }
+
+            if self.search.matcher.error().is_some() {
+                push_sep(&mut left_els);
+                left_els.push(
+                    div()
+                        .text_color(Hsla::from(rgb(0xDC2626)))
+                        .child(s.search_invalid_regex)
+                        .into_any_element(),
+                );
+            } else if self.search.matcher.is_active() {
+                push_sep(&mut left_els);
+                left_els.push(
+                    div()
+                        .child(format!(
+                            "{match_count} {} (\"{}\")",
+                            s.unit_matches,
+                            self.search.matcher.query()
+                        ))
+                        .into_any_element(),
+                );
+            }
+
+            // Right-side font size zoom control for `VirtualText`
+            let fs = self.prefs.text_font_size;
+            let is_custom_fs = (fs - DEFAULT_TEXT_FONT_SIZE).abs() > 0.1;
+            right_els.push(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(2.0))
+                    .child(
+                        div()
+                            .id("status-vt-zoom-out")
+                            .px(px(5.0))
+                            .py(px(1.0))
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .hover(move |st| st.bg(hover_bg))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.adjust_text_font_size(-1, cx);
+                            }))
+                            .child("−"),
+                    )
+                    .child(
+                        div()
+                            .id("status-vt-zoom-reset")
+                            .px(px(5.0))
+                            .py(px(1.0))
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .text_color(if is_custom_fs { accent_fg } else { muted })
+                            .hover(move |st| st.bg(hover_bg))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.adjust_text_font_size(0, cx);
+                            }))
+                            .child(format!("{}px", fs.round() as u32)),
+                    )
+                    .child(
+                        div()
+                            .id("status-vt-zoom-in")
+                            .px(px(5.0))
+                            .py(px(1.0))
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .hover(move |st| st.bg(hover_bg))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.adjust_text_font_size(1, cx);
+                            }))
+                            .child("+"),
+                    )
+                    .into_any_element(),
+            );
+        }
+
+        for item in right_items {
+            push_sep(&mut right_els);
+            right_els.push(self.render_status_item(item, is_embedded, cx));
+        }
+
+        Some(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .px_3()
+                .py(px(4.0))
+                .flex_shrink_0()
+                .border_t_1()
+                .border_color(border)
+                .text_xs()
+                .text_color(muted)
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .gap(px(5.0))
+                        .overflow_hidden()
+                        .children(left_els),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .flex_shrink_0()
+                        .gap(px(5.0))
+                        .children(right_els),
+                )
+                .into_any_element(),
+        )
+    }
+
+    fn render_status_item(
+        &self,
+        item: &StatusItem,
+        is_embedded: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let color = map_tone(item.tone, cx);
+        let hover_bg = cx.theme().accent.opacity(0.16);
+        let is_accent = matches!(item.tone, UiTone::Accent | UiTone::Warning | UiTone::Danger);
+
+        let mut el = div()
+            .id(ElementId::Name(format!("status-item-{}", item.id).into()))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_1()
+            .text_color(color)
+            .whitespace_nowrap();
+
+        if is_accent && item.action.is_some() {
+            el = el
+                .px(px(7.0))
+                .py(px(1.0))
+                .rounded_full()
+                .bg(color.opacity(0.15))
+                .border_1()
+                .border_color(color.opacity(0.4))
+                .font_weight(FontWeight::MEDIUM);
+        } else if item.action.is_some() {
+            el = el.px(px(5.0)).py(px(1.0)).rounded_sm();
+        }
+
+        if let Some(tok) = item.icon {
+            el = el.child(Icon::new(map_icon(tok)).size(px(11.0)).text_color(color));
+        }
+        el = el.child(item.text.clone());
+
+        if let Some(target) = item.action.clone() {
+            el = el
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover_bg))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.dispatch_event(target.clone(), is_embedded, window, cx);
+                }));
+        }
+
+        el.into_any_element()
+    }
+
+    /// Standardized Right Inspector Sidebar (`I` key): fixed Host Basic Info + sorted plugin sections.
+    fn render_inspector(&self, cx: &mut Context<Self>) -> AnyElement {
+        let s = self.locale.strings();
+        let fg = cx.theme().foreground;
+        let muted = cx.theme().muted_foreground;
+        let border = cx.theme().border.opacity(0.45);
+        let hover_bg = cx.theme().secondary.opacity(0.6);
+
+        let mut sections: Vec<InspectorSection> = Vec::new();
+
+        // 1. Fixed Host Basic Info Section (always present for any file/folder)
+        if let Some(path) = self.active_display_path() {
+            let mut fields = Vec::new();
+            if let Ok(probe) = FileProbe::from_path(&path) {
+                fields.push(InspectorField::kv("Name", probe.file_name.clone()));
+                if !probe.is_dir {
+                    fields.push(InspectorField::kv("Size", format_bytes(probe.file_size)));
+                }
+                if let Some(mime) = probe.mime {
+                    fields.push(InspectorField::kv("Type", mime));
+                }
+                if let Some(mtime) = probe.modified
+                    && let Ok(dur) = mtime.duration_since(std::time::UNIX_EPOCH)
+                {
+                    fields.push(InspectorField::kv(
+                        "Modified",
+                        format_epoch_utc(dur.as_secs()),
+                    ));
+                }
+            }
+            fields.push(InspectorField::copyable(
+                "Path",
+                path.to_string_lossy().into_owned(),
+            ));
+            sections.push(InspectorSection {
+                id: "host.basic".into(),
+                title: s.inspector_title.into(),
+                priority: 0,
+                fields,
+            });
+        }
+
+        // 2. Aggregated plugin + `inspector.extract` sections
+        if let Some(view) = self.active_view() {
+            sections.extend(view.inspector_sections.iter().cloned());
+        }
+        sections.sort_by_key(|sec| sec.priority);
+
+        let mut content = div().flex().flex_col().gap_3().p_3().w_full();
+
+        for sec in sections {
+            if sec.fields.is_empty() {
+                continue;
+            }
+            let mut sec_box = div().flex().flex_col().gap_2().child(
+                div()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(muted)
+                    .child(sec.title),
+            );
+
+            for (f_idx, field) in sec.fields.into_iter().enumerate() {
+                match field {
+                    InspectorField::KeyValue { label, value } => {
+                        let tr_label = s.translate_property_label(&label).to_string();
+                        sec_box = sec_box.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(1.0))
+                                .child(div().text_xs().text_color(muted).child(tr_label))
+                                .child(div().text_xs().text_color(fg).child(value)),
+                        );
+                    }
+                    InspectorField::Copyable { label, value } => {
+                        let tr_label = s.translate_property_label(&label).to_string();
+                        let val_copy = value.clone();
+                        sec_box = sec_box.child(
+                            div()
+                                .id(ElementId::Name(
+                                    format!("insp-copy-{}-{f_idx}", sec.id).into(),
+                                ))
+                                .flex()
+                                .flex_col()
+                                .gap(px(1.0))
+                                .p_1()
+                                .rounded_md()
+                                .cursor_pointer()
+                                .hover(move |st| st.bg(hover_bg))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        val_copy.clone(),
+                                    ));
+                                    this.status_notice =
+                                        Some(this.locale.strings().toast_text_copied.into());
+                                    cx.notify();
+                                }))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(div().text_xs().text_color(muted).child(tr_label))
+                                        .child(
+                                            Icon::new(IconName::Copy)
+                                                .size(px(11.0))
+                                                .text_color(muted),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_family(cx.theme().mono_font_family.clone())
+                                        .text_color(fg)
+                                        .child(value),
+                                ),
+                        );
+                    }
+                    InspectorField::BadgeList { label, badges } => {
+                        let tr_label = s.translate_property_label(&label).to_string();
+                        let mut badge_row = div().flex().flex_row().flex_wrap().gap_1();
+                        for (txt, tone) in badges {
+                            let col = map_tone(tone, cx);
+                            badge_row = badge_row.child(
+                                div()
+                                    .px_2()
+                                    .py(px(1.0))
+                                    .rounded_full()
+                                    .bg(col.opacity(0.14))
+                                    .text_xs()
+                                    .text_color(col)
+                                    .child(txt),
+                            );
+                        }
+                        sec_box = sec_box.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(div().text_xs().text_color(muted).child(tr_label))
+                                .child(badge_row),
+                        );
+                    }
+                    InspectorField::Link { label, text, url } => {
+                        let tr_label = s.translate_property_label(&label).to_string();
+                        sec_box = sec_box.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(1.0))
+                                .child(div().text_xs().text_color(muted).child(tr_label))
+                                .child(
+                                    div()
+                                        .id(ElementId::Name(
+                                            format!("insp-link-{}-{f_idx}", sec.id).into(),
+                                        ))
+                                        .text_xs()
+                                        .text_color(Hsla::from(rgb(0x2563EB)))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |_, _, _, _| {
+                                            open_url_or_path(&url);
+                                        }))
+                                        .child(text),
+                                ),
+                        );
+                    }
+                }
+            }
+
+            content = content
+                .child(sec_box)
+                .child(div().w_full().h(px(1.0)).bg(border));
+        }
+
+        div()
+            .relative()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .size_full()
+            .min_h(px(0.0))
+            .overflow_hidden()
+            .child(
+                div()
+                    .id("inspector-scroll")
+                    .flex_1()
+                    .size_full()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.inspector_scroll_handle)
+                    .child(content),
+            )
+            .child(Scrollbar::vertical(&self.inspector_scroll_handle))
+            .into_any_element()
+    }
+
+    fn render_search_bar(&self, cx: &mut Context<Self>) -> AnyElement {
+        let s = self.locale.strings();
+        let muted = cx.theme().muted_foreground;
+        let total = self.search.match_positions.len();
+        let counter = if self.search.matcher.error().is_some() {
+            s.search_invalid_regex.to_string()
+        } else if !self.search.query.is_empty() {
+            if total == 0 {
+                s.search_no_matches.to_string()
+            } else {
+                format!("{}/{}", self.search.active_match + 1, total)
+            }
+        } else {
+            String::new()
+        };
+
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_1()
+            .px_2()
+            .py_1()
+            .rounded_lg()
+            .bg(cx.theme().background)
+            .border_1()
+            .border_color(cx.theme().border)
+            .shadow_md()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .w(px(210.0))
+                    .child(Input::new(&self.search.input).small()),
+            )
+            .child(
+                Button::new("search-case")
+                    .with_variant(active_toggle_variant(self.search.options.case_sensitive))
+                    .compact()
+                    .label("Aa")
+                    .tooltip(s.tip_search_case)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.search.options.case_sensitive = !this.search.options.case_sensitive;
+                        this.rebuild_search(cx);
+                    })),
+            )
+            .child(
+                Button::new("search-word")
+                    .with_variant(active_toggle_variant(self.search.options.whole_word))
+                    .compact()
+                    .label("Ab")
+                    .tooltip(s.tip_search_whole_word)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.search.options.whole_word = !this.search.options.whole_word;
+                        this.rebuild_search(cx);
+                    })),
+            )
+            .child(
+                Button::new("search-regex")
+                    .with_variant(active_toggle_variant(self.search.options.use_regex))
+                    .compact()
+                    .label(".*")
+                    .tooltip(s.tip_search_regex)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.search.options.use_regex = !this.search.options.use_regex;
+                        this.rebuild_search(cx);
+                    })),
+            )
+            .when(!counter.is_empty(), |d| {
+                d.child(div().px_1().text_xs().text_color(muted).child(counter))
+            })
+            .child(
+                Button::new("search-prev")
+                    .with_variant(ButtonVariant::Ghost)
+                    .compact()
+                    .icon(IconName::ChevronUp)
+                    .tooltip(s.tip_search_prev)
+                    .on_click(cx.listener(|this, _, _, cx| this.step_search_match(-1, cx))),
+            )
+            .child(
+                Button::new("search-next")
+                    .with_variant(ButtonVariant::Ghost)
+                    .compact()
+                    .icon(IconName::ChevronDown)
+                    .tooltip(s.tip_search_next)
+                    .on_click(cx.listener(|this, _, _, cx| this.step_search_match(1, cx))),
+            )
+            .child(
+                Button::new("search-close")
+                    .with_variant(ButtonVariant::Ghost)
+                    .compact()
+                    .icon(IconName::Close)
+                    .tooltip(s.tip_close_search)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.close_search_bar(window, cx);
+                    })),
+            )
+            .into_any_element()
+    }
+
+    fn render_goto_line_bar(&self, cx: &mut Context<Self>) -> AnyElement {
+        let s = self.locale.strings();
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .px_3()
+            .py_1()
+            .rounded_lg()
+            .bg(cx.theme().background)
+            .border_1()
+            .border_color(cx.theme().border)
+            .shadow_md()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(cx.theme().muted_foreground)
+                    .child(s.goto_line_label),
+            )
+            .child(
+                div()
+                    .w(px(140.0))
+                    .child(Input::new(&self.goto_line.input).small()),
+            )
+            .child(
+                Button::new("goto-close")
+                    .with_variant(ButtonVariant::Ghost)
+                    .compact()
+                    .icon(IconName::Close)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.close_goto_line_bar(window, cx);
+                    })),
+            )
+            .into_any_element()
+    }
+
+    fn build_render_callbacks(
+        &self,
+        is_embedded: bool,
+        cx: &mut Context<Self>,
+    ) -> UiRenderCallbacks {
+        let entity = cx.entity().clone();
+        let e_disp = entity.clone();
+        let e_url = entity.clone();
+        let e_cell = entity.clone();
+        let e_res = entity.clone();
+        let e_mw = entity.clone();
+        let e_md = entity.clone();
+        let e_mm = entity.clone();
+        let e_mu = entity.clone();
+        let e_emb = entity;
+
+        UiRenderCallbacks {
+            on_dispatch: Rc::new(move |target, window, cx| {
+                e_disp.update(cx, |this, cx| {
+                    this.dispatch_event(target, is_embedded, window, cx);
+                });
+            }),
+            on_open_url: Rc::new(move |url, _window, cx| {
+                let _ = e_url;
+                let _ = cx;
+                open_url_or_path(&url);
+            }),
+            on_select_cell: Rc::new(move |grid_id, r, c, _window, cx| {
+                e_cell.update(cx, |this, cx| {
+                    let surf = if is_embedded {
+                        this.embedded.as_mut().map(|e| &mut e.surface)
+                    } else {
+                        Some(&mut this.surface)
+                    };
+                    if let Some(sf) = surf {
+                        sf.grid_selections.insert(grid_id, (r, c));
+                    }
+                    cx.notify();
+                });
+            }),
+            on_start_resize: Rc::new(
+                move |pane_id, start_w, min_w, max_w, side, start_x, _, cx| {
+                    e_res.update(cx, |this, cx| {
+                        this.active_resize = Some(ActivePaneResize {
+                            pane_id,
+                            start_x,
+                            start_width: start_w,
+                            min_width: min_w,
+                            max_width: max_w,
+                            side,
+                        });
+                        cx.notify();
+                    });
+                },
+            ),
+            on_media_wheel: Rc::new(move |media_id, dir, pos, _window, cx| {
+                e_mw.update(cx, |this, cx| {
+                    let (w, h) = this.media_dims_for(is_embedded, &media_id);
+                    let surf = if is_embedded {
+                        this.embedded.as_mut().map(|e| &mut e.surface)
+                    } else {
+                        Some(&mut this.surface)
+                    };
+                    if let Some(sf) = surf {
+                        sf.media_stages
+                            .entry(media_id)
+                            .or_default()
+                            .zoom_at(w, h, dir, Some(pos));
+                    }
+                    cx.notify();
+                });
+            }),
+            on_media_down: Rc::new(move |media_id, pos, clicks, _window, cx| {
+                e_md.update(cx, |this, cx| {
+                    let surf = if is_embedded {
+                        this.embedded.as_mut().map(|e| &mut e.surface)
+                    } else {
+                        Some(&mut this.surface)
+                    };
+                    if let Some(sf) = surf {
+                        let st = sf.media_stages.entry(media_id).or_default();
+                        if clicks >= 2 {
+                            st.reset();
+                        } else {
+                            st.begin_drag(pos);
+                        }
+                    }
+                    cx.notify();
+                });
+            }),
+            on_media_move: Rc::new(move |media_id, pos, _window, cx| {
+                e_mm.update(cx, |this, cx| {
+                    let surf = if is_embedded {
+                        this.embedded.as_mut().map(|e| &mut e.surface)
+                    } else {
+                        Some(&mut this.surface)
+                    };
+                    if let Some(sf) = surf
+                        && sf
+                            .media_stages
+                            .get_mut(&media_id)
+                            .is_some_and(|st| st.update_drag(pos))
+                    {
+                        cx.notify();
+                    }
+                });
+            }),
+            on_media_up: Rc::new(move |media_id, _window, cx| {
+                e_mu.update(cx, |this, cx| {
+                    let surf = if is_embedded {
+                        this.embedded.as_mut().map(|e| &mut e.surface)
+                    } else {
+                        Some(&mut this.surface)
+                    };
+                    if let Some(sf) = surf
+                        && sf
+                            .media_stages
+                            .get_mut(&media_id)
+                            .is_some_and(|st| st.end_drag())
+                    {
+                        cx.notify();
+                    }
+                });
+            }),
+            render_embedded: Rc::new(move |slot_id, target, title_override, cx| {
+                render_embedded_slot_view(&e_emb, slot_id, target, title_override, cx)
+            }),
+        }
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn render_plugin_view_body(
+        &self,
+        view: &PluginView,
+        is_embedded: bool,
+        cx: &mut Context<Self>,
+    ) -> (AnyElement, Vec<(String, String, (usize, usize, usize))>) {
+        let callbacks = self.build_render_callbacks(is_embedded, cx);
+        let surface = self.surface_for(is_embedded);
+        let env = UiRenderEnv {
+            surface,
+            pane_widths: &self.pane_widths,
+            active_resize: self.active_resize.as_ref(),
+            search: &self.search.matcher,
+            active_match_index: self.active_search_target_index(),
+            word_wrap: self.prefs.word_wrap,
+            show_minimap: self.prefs.show_minimap,
+            text_font_size: self.prefs.text_font_size,
+            strings: self.locale.strings(),
+            webview_supported: NativeWebViewHost::is_supported(),
+            webview_error: self.webview.last_error(),
+            webview_visible: self.webview.is_visible(),
+            callbacks: &callbacks,
+            pending_hl_slices: RefCell::new(Vec::new()),
+            doc_order_counter: Cell::new(0),
+            selection_cursor: Cell::new(0),
+        };
+
+        let body_el = render_ui_node(&view.body, &env, cx);
+        let pending_hl = env.pending_hl_slices.into_inner();
+        (body_el, pending_hl)
+    }
+
+    fn render_main_workspace(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let s = self.locale.strings();
+        let muted = cx.theme().muted_foreground;
+
+        if let Some(info) = &self.error_info {
+            let info_clone = info.clone();
+            let can_hex = info.can_fallback_hex;
+            let has_issue_url = info.issue_url().is_some();
+            let entity = cx.entity().clone();
+            let e_copy = entity.clone();
+            let e_issue = entity.clone();
+            let e_hex = entity.clone();
+            let e_retry = entity;
+
+            let err_el = render_error_panel(
+                ErrorPanelProps {
+                    info: &info_clone,
+                    scroll_handle: &self.error_scroll_handle,
+                    strings: s,
+                    on_copy_log: Box::new(move |_, cx| {
+                        e_copy.update(cx, |this, cx| this.copy_error_log(cx));
+                    }),
+                    on_open_issue: has_issue_url.then(|| {
+                        Box::new(move |_w: &mut Window, cx: &mut App| {
+                            e_issue.update(cx, |this, cx| this.open_error_issue_page(cx));
+                        }) as Box<dyn Fn(&mut Window, &mut App) + 'static>
+                    }),
+                    on_view_hex: can_hex.then(|| {
+                        Box::new(move |window: &mut Window, cx: &mut App| {
+                            e_hex.update(cx, |this, cx| this.open_current_as_hex(window, cx));
+                        }) as Box<dyn Fn(&mut Window, &mut App) + 'static>
+                    }),
+                    on_retry: Box::new(move |window, cx| {
+                        e_retry.update(cx, |this, cx| this.load_current(window, cx));
+                    }),
+                },
+                cx,
+            );
+            return island_card(cx)
+                .flex_1()
+                .size_full()
+                .min_h(px(0.0))
+                .child(err_el)
+                .into_any_element();
+        }
+
+        let Some(primary_view) = self.view.clone() else {
+            let msg = if let Some((name, _, _)) = &self.loading_target {
+                format!("{} {name}", s.loading_preview)
+            } else {
+                s.empty_prompt.to_string()
+            };
+            return island_card(cx)
+                .flex_1()
+                .size_full()
+                .items_center()
+                .justify_center()
+                .child(div().text_sm().text_color(muted).child(msg))
+                .into_any_element();
+        };
+
+        let mut panes: Vec<IslandPane> = Vec::new();
+
+        // 1. Optional standardized Left Sidebar contributed by the primary plugin
+        if let Some(sb) = &primary_view.left_sidebar {
+            let is_open = self.surface.sidebar_open.unwrap_or(sb.default_open);
+            if is_open {
+                let callbacks = self.build_render_callbacks(false, cx);
+                let env = UiRenderEnv {
+                    surface: &self.surface,
+                    pane_widths: &self.pane_widths,
+                    active_resize: self.active_resize.as_ref(),
+                    search: &self.search.matcher,
+                    active_match_index: self.active_search_target_index(),
+                    word_wrap: self.prefs.word_wrap,
+                    show_minimap: self.prefs.show_minimap,
+                    text_font_size: self.prefs.text_font_size,
+                    strings: s,
+                    webview_supported: NativeWebViewHost::is_supported(),
+                    webview_error: self.webview.last_error(),
+                    webview_visible: self.webview.is_visible(),
+                    callbacks: &callbacks,
+                    pending_hl_slices: RefCell::new(Vec::new()),
+                    doc_order_counter: Cell::new(10_000),
+                    selection_cursor: Cell::new(0),
+                };
+                let sb_body = render_ui_node(&sb.body, &env, cx);
+                let mut sb_col = div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .size_full()
+                    .min_h(px(0.0))
+                    .overflow_hidden();
+                if let Some(title) = &sb.title {
+                    sb_col = sb_col.child(
+                        div()
+                            .px_3()
+                            .py_2()
+                            .border_b_1()
+                            .border_color(cx.theme().border.opacity(0.45))
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(muted)
+                            .child(title.clone()),
+                    );
+                }
+                sb_col = sb_col.child(sb_body);
+                let width = self.pane_width(&sb.id, sb.default_width);
+                panes.push(IslandPane::left_sidebar(
+                    sb.id.clone(),
+                    width,
+                    sb.min_width,
+                    sb.max_width,
+                    sb_col.into_any_element(),
+                ));
+            }
+        }
+
+        // 2. Center preview island (Body + standardized StatusBar)
+        let (body_el, pending_hl) = self.render_plugin_view_body(&primary_view, false, cx);
+        if !pending_hl.is_empty() {
+            self.request_viewport_highlights(false, pending_hl);
+        }
+
+        let mut center_col = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .size_full()
+            .min_w(px(0.0))
+            .min_h(px(0.0))
+            .overflow_hidden()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .size_full()
+                    .min_w(px(0.0))
+                    .min_h(px(0.0))
+                    .overflow_hidden()
+                    .child(body_el),
+            );
+
+        if let Some(status_bar) = self.render_status_bar(cx) {
+            center_col = center_col.child(status_bar);
+        }
+
+        // Attach standardized context menu (universal host items + plugin context_menu items)
+        let entity_ctx = cx.entity().clone();
+        let active_ctx_items = self
+            .active_view()
+            .map(|v| v.context_menu.clone())
+            .unwrap_or_default();
+        let is_embedded_ctx = self.embedded.as_ref().is_some_and(|e| e.view.is_some());
+        let has_grid_sel = !self.active_surface().grid_selections.is_empty();
+        let has_vt = self
+            .active_view()
+            .is_some_and(|v| v.body.find_virtual_text().is_some());
+        let active_path = self.active_display_path();
+
+        let center_with_menu = center_col.context_menu(move |mut menu, window, cx| {
+            let s = entity_ctx.read(cx).locale.strings();
+            let has_sel = TextSelection::has_selection(window, cx);
+
+            if has_sel {
+                let e = entity_ctx.clone();
+                menu = menu.item(PopupMenuItem::new(s.ctx_copy_selection).on_click(
+                    move |_, window, cx| {
+                        e.update(cx, |this, cx| {
+                            this.copy_selected_text(window, cx);
+                        });
+                    },
+                ));
+            }
+            if has_vt {
+                let e = entity_ctx.clone();
+                menu = menu.item(PopupMenuItem::new(s.ctx_select_all).on_click(
+                    move |_, window, cx| {
+                        e.update(cx, |this, cx| {
+                            this.on_select_all_text(&SelectAllText, window, cx);
+                        });
+                    },
+                ));
+            }
+            {
+                let e = entity_ctx.clone();
+                menu = menu.item(PopupMenuItem::new(s.ctx_copy_all).on_click(
+                    move |_, window, cx| {
+                        e.update(cx, |this, cx| this.copy_current(Some(window), cx));
+                    },
+                ));
+            }
+            if has_grid_sel {
+                let e1 = entity_ctx.clone();
+                let e2 = entity_ctx.clone();
+                let e3 = entity_ctx.clone();
+                menu = menu
+                    .separator()
+                    .item(
+                        PopupMenuItem::new(s.ctx_copy_cell).on_click(move |_, _, cx| {
+                            e1.update(cx, |this, cx| {
+                                this.copy_grid_selection(GridCopyMode::Cell, cx);
+                            });
+                        }),
+                    )
+                    .item(
+                        PopupMenuItem::new(s.ctx_copy_row).on_click(move |_, _, cx| {
+                            e2.update(cx, |this, cx| {
+                                this.copy_grid_selection(GridCopyMode::Row, cx);
+                            });
+                        }),
+                    )
+                    .item(
+                        PopupMenuItem::new(s.ctx_copy_table).on_click(move |_, _, cx| {
+                            e3.update(cx, |this, cx| {
+                                this.copy_grid_selection(GridCopyMode::All, cx);
+                            });
+                        }),
+                    );
+            }
+
+            if !active_ctx_items.is_empty() {
+                menu = menu.separator();
+                for item in &active_ctx_items {
+                    match item {
+                        ContextMenuItem::Separator => {
+                            menu = menu.separator();
+                        }
+                        ContextMenuItem::Action { label, action, .. } => {
+                            let target = action.clone();
+                            let e = entity_ctx.clone();
+                            menu = menu.item(PopupMenuItem::new(label.clone()).on_click(
+                                move |_, window, cx| {
+                                    e.update(cx, |this, cx| {
+                                        this.dispatch_event(
+                                            target.clone(),
+                                            is_embedded_ctx,
+                                            window,
+                                            cx,
+                                        );
+                                    });
+                                },
+                            ));
+                        }
+                    }
+                }
+            }
+
+            if let Some(path) = active_path.clone() {
+                let p1 = path.clone();
+                let p2 = path.clone();
+                let p3 = path;
+                let e1 = entity_ctx.clone();
+                let e2 = entity_ctx.clone();
+                menu = menu
+                    .separator()
+                    .item(
+                        PopupMenuItem::new(s.ctx_copy_path).on_click(move |_, _, cx| {
+                            e1.update(cx, |this, cx| this.copy_path_to_clipboard(&p1, cx));
+                        }),
+                    )
+                    .item(
+                        PopupMenuItem::new(s.ctx_open_default).on_click(move |_, window, cx| {
+                            let _ = native_platform().open_with_default(&p2);
+                            e2.update(cx, |this, cx| {
+                                if !this.prefs.pinned {
+                                    this.dismiss_or_hide(window, cx);
+                                }
+                            });
+                        }),
+                    )
+                    .item(
+                        PopupMenuItem::new(s.ctx_reveal_folder).on_click(move |_, _, _| {
+                            reveal_in_folder(&p3);
+                        }),
+                    );
+            }
+            menu
+        });
+
+        panes.push(IslandPane::center(
+            "center",
+            center_with_menu.into_any_element(),
+        ));
+
+        // 3. Optional standardized Right Inspector sidebar
+        if self.prefs.show_spotter {
+            let insp_w = self.pane_width(PANE_INSPECTOR, 260.0);
+            panes.push(IslandPane::right_sidebar(
+                PANE_INSPECTOR,
+                insp_w,
+                210.0,
+                420.0,
+                self.render_inspector(cx),
+            ));
+        }
+
+        let entity_res = cx.entity().clone();
+        render_island_workspace(
+            panes,
+            self.active_resize.as_ref().map(|r| r.pane_id.as_str()),
+            move |pane_id, start_w, min_w, max_w, side, start_x, _, cx| {
+                entity_res.update(cx, |this, cx| {
+                    this.active_resize = Some(ActivePaneResize {
+                        pane_id,
+                        start_x,
+                        start_width: start_w,
+                        min_width: min_w,
+                        max_width: max_w,
+                        side,
+                    });
+                    cx.notify();
+                });
+            },
+            cx,
+        )
+    }
+}
+
+fn render_embedded_slot_view(
+    viewer_entity: &Entity<GlimpseViewer>,
+    slot_id: &str,
+    _target: &EmbeddedTarget,
+    title_override: Option<&str>,
+    cx: &App,
+) -> AnyElement {
+    let viewer = viewer_entity.read(cx);
+    let s = viewer.locale.strings();
+    let muted = cx.theme().muted_foreground;
+
+    let Some(emb) = &viewer.embedded else {
+        return div()
+            .flex()
+            .flex_1()
+            .size_full()
+            .items_center()
+            .justify_center()
+            .text_sm()
+            .text_color(muted)
+            .child(s.loading_preview)
+            .into_any_element();
+    };
+
+    if emb.slot_id != slot_id || emb.loading {
+        let name = title_override.unwrap_or("…");
+        return div()
+            .flex()
+            .flex_1()
+            .size_full()
+            .items_center()
+            .justify_center()
+            .text_sm()
+            .text_color(muted)
+            .child(format!("{} {name}", s.loading_preview))
+            .into_any_element();
+    }
+
+    if let Some(err) = &emb.error {
+        return div()
+            .flex()
+            .flex_1()
+            .size_full()
+            .items_center()
+            .justify_center()
+            .p_4()
+            .text_xs()
+            .text_color(Hsla::from(rgb(0xDC2626)))
+            .child(err.summary.clone())
+            .into_any_element();
+    }
+
+    let Some(child_view) = emb.view.as_ref() else {
+        return div().into_any_element();
+    };
+
+    let e_disp = viewer_entity.clone();
+    let e_cell = viewer_entity.clone();
+    let e_res = viewer_entity.clone();
+    let e_mw = viewer_entity.clone();
+    let e_md = viewer_entity.clone();
+    let e_mm = viewer_entity.clone();
+    let e_mu = viewer_entity.clone();
+
+    let callbacks = UiRenderCallbacks {
+        on_dispatch: Rc::new(move |target, window, cx| {
+            e_disp.update(cx, |this, cx| {
+                this.dispatch_event(target, true, window, cx);
+            });
+        }),
+        on_open_url: Rc::new(|url, _, _| {
+            open_url_or_path(&url);
+        }),
+        on_select_cell: Rc::new(move |grid_id, r, c, _, cx| {
+            e_cell.update(cx, |this, cx| {
+                if let Some(emb) = &mut this.embedded {
+                    emb.surface.grid_selections.insert(grid_id, (r, c));
+                }
+                cx.notify();
+            });
+        }),
+        on_start_resize: Rc::new(
+            move |pane_id, start_w, min_w, max_w, side, start_x, _, cx| {
+                e_res.update(cx, |this, cx| {
+                    this.active_resize = Some(ActivePaneResize {
+                        pane_id,
+                        start_x,
+                        start_width: start_w,
+                        min_width: min_w,
+                        max_width: max_w,
+                        side,
+                    });
+                    cx.notify();
+                });
+            },
+        ),
+        on_media_wheel: Rc::new(move |media_id, dir, pos, _, cx| {
+            e_mw.update(cx, |this, cx| {
+                let (w, h) = this.media_dims_for(true, &media_id);
+                if let Some(emb) = &mut this.embedded {
+                    emb.surface
+                        .media_stages
+                        .entry(media_id)
+                        .or_default()
+                        .zoom_at(w, h, dir, Some(pos));
+                }
+                cx.notify();
+            });
+        }),
+        on_media_down: Rc::new(move |media_id, pos, clicks, _, cx| {
+            e_md.update(cx, |this, cx| {
+                if let Some(emb) = &mut this.embedded {
+                    let st = emb.surface.media_stages.entry(media_id).or_default();
+                    if clicks >= 2 {
+                        st.reset();
+                    } else {
+                        st.begin_drag(pos);
+                    }
+                }
+                cx.notify();
+            });
+        }),
+        on_media_move: Rc::new(move |media_id, pos, _, cx| {
+            e_mm.update(cx, |this, cx| {
+                if let Some(emb) = &mut this.embedded
+                    && emb
+                        .surface
+                        .media_stages
+                        .get_mut(&media_id)
+                        .is_some_and(|st| st.update_drag(pos))
+                {
+                    cx.notify();
+                }
+            });
+        }),
+        on_media_up: Rc::new(move |media_id, _, cx| {
+            e_mu.update(cx, |this, cx| {
+                if let Some(emb) = &mut this.embedded
+                    && emb
+                        .surface
+                        .media_stages
+                        .get_mut(&media_id)
+                        .is_some_and(|st| st.end_drag())
+                {
+                    cx.notify();
+                }
+            });
+        }),
+        // Prevent recursive nesting inside an already embedded preview slot.
+        render_embedded: Rc::new(|_, _, _, _| div().into_any_element()),
+    };
+
+    let env = UiRenderEnv {
+        surface: &emb.surface,
+        pane_widths: &viewer.pane_widths,
+        active_resize: viewer.active_resize.as_ref(),
+        search: &viewer.search.matcher,
+        active_match_index: viewer.active_search_target_index(),
+        word_wrap: viewer.prefs.word_wrap,
+        show_minimap: viewer.prefs.show_minimap,
+        text_font_size: viewer.prefs.text_font_size,
+        strings: s,
+        webview_supported: NativeWebViewHost::is_supported(),
+        webview_error: viewer.webview.last_error(),
+        webview_visible: viewer.webview.is_visible(),
+        callbacks: &callbacks,
+        pending_hl_slices: RefCell::new(Vec::new()),
+        doc_order_counter: Cell::new(50_000),
+        selection_cursor: Cell::new(0),
+    };
+
+    render_ui_node(&child_view.body, &env, cx)
+}
+
+impl Render for GlimpseViewer {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(paint_err) = crate::crash_guard::take_pending_ui_error() {
+            self.error_info = Some(paint_err);
+            self.error_scroll_handle.set_offset(point(px(0.0), px(0.0)));
+        }
+
+        // Hidden standby frame: render spotless empty transparent surface and finalize hide right
+        // after present so DWM holds zero stale pixels and zero idle resources.
+        if !self.visible {
+            if let Some(hide_gen) = self.pending_hide_gen.take() {
+                let raw_hwnd = self.raw_hwnd;
+                let entity = cx.entity().clone();
+                window.on_next_frame(move |_, cx| {
+                    let still_same =
+                        entity.read(cx).reveal_generation == hide_gen && !entity.read(cx).visible;
+                    if still_same {
+                        native_platform().hide_overlay(raw_hwnd);
+                        native_platform().trim_working_set();
+                    }
+                });
+            }
+            return div().size_full().into_any_element();
+        }
+
+        // Rasterize any pure-Rust SVGs at exact zoom × DPI before layout/paint.
+        self.ensure_svgs_rasterized(window, cx);
+
+        // Zero-flash post-present reveal on Windows (alpha=0 -> Frame 1 presented -> alpha=255).
+        if let Some(reveal_gen) = self.pending_reveal_gen.take() {
+            let raw_hwnd = self.raw_hwnd;
+            let entity = cx.entity().clone();
+            window.on_next_frame(move |_, cx| {
+                let still_same =
+                    entity.read(cx).reveal_generation == reveal_gen && entity.read(cx).visible;
+                if still_same {
+                    native_platform().reveal_overlay_opaque(raw_hwnd);
+                }
+            });
+        }
+
+        let header = self.render_header(window, cx);
+        let workspace = match crate::crash_guard::run_error_boundary(
+            "glimpse-viewer::render",
+            self.active_display_path().as_deref(),
+            || self.render_main_workspace(cx),
+        ) {
+            Ok(el) => el,
+            Err(err) => {
+                self.error_info = Some(*err);
+                self.render_main_workspace(cx)
+            }
+        };
+
+        let mut root = div()
+            .id("glimpse-viewer-root")
+            .key_context("GlimpseViewer")
+            .track_focus(&self.focus_handle)
+            .relative()
+            .flex()
+            .flex_col()
+            .size_full()
+            .p_2()
+            .gap_2()
+            .bg(cx.theme().secondary.opacity(0.68))
+            .on_action(cx.listener(Self::on_input_escape))
+            .on_action(cx.listener(Self::on_dismiss))
+            .on_action(cx.listener(Self::on_space_dismiss))
+            .on_action(cx.listener(Self::on_open_current))
+            .on_action(cx.listener(Self::on_prev_file))
+            .on_action(cx.listener(Self::on_next_file))
+            .on_action(cx.listener(Self::on_toggle_search))
+            .on_action(cx.listener(Self::on_goto_line))
+            .on_action(cx.listener(Self::on_copy_current))
+            .on_action(cx.listener(Self::on_select_all_text))
+            .on_action(cx.listener(Self::on_toggle_spotter))
+            .on_action(cx.listener(Self::on_toggle_pin))
+            .on_action(cx.listener(Self::on_toggle_word_wrap))
+            .on_action(cx.listener(Self::on_zoom_in))
+            .on_action(cx.listener(Self::on_zoom_out))
+            .on_action(cx.listener(Self::on_zoom_reset))
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+                if let Some(resize) = &this.active_resize {
+                    if ev.pressed_button == Some(MouseButton::Left) {
+                        let next_w = resize.compute_width(ev.position.x.into());
+                        this.pane_widths.insert(resize.pane_id.clone(), next_w);
+                        cx.notify();
+                    } else {
+                        this.active_resize = None;
+                        cx.notify();
+                    }
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if this.active_resize.take().is_some() {
+                        cx.notify();
+                    }
+                }),
+            )
+            .child(header)
+            .child(workspace);
+
+        if self.search.show {
+            root = root.child(
+                div()
+                    .absolute()
+                    .top(px(58.0))
+                    .right(px(18.0))
+                    .child(self.render_search_bar(cx)),
+            );
+        }
+
+        if self.goto_line.show {
+            root = root.child(
+                div()
+                    .absolute()
+                    .top(px(58.0))
+                    .left(px(18.0))
+                    .child(self.render_goto_line_bar(cx)),
+            );
+        }
+
+        if let Some(notice) = &self.status_notice {
+            let notice_str = notice.clone();
+            root = root.child(
+                div()
+                    .id("glimpse-status-toast")
+                    .absolute()
+                    .bottom(px(18.0))
+                    .right(px(18.0))
+                    .px_3()
+                    .py_1()
+                    .rounded_full()
+                    .bg(cx.theme().foreground.opacity(0.88))
+                    .text_xs()
+                    .text_color(cx.theme().background)
+                    .shadow_md()
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.status_notice = None;
+                        cx.notify();
+                    }))
+                    .child(notice_str),
+            );
+        }
+
+        if let Some(lb) = &self.surface.lightbox {
+            let img = Arc::clone(&lb.image);
+            let caption = lb.caption.clone();
+            let width = lb.width;
+            let height = lb.height;
+            let stage = lb.stage.clone();
+            let e_w = cx.entity().clone();
+            let e_d = cx.entity().clone();
+            let e_m = cx.entity().clone();
+            let e_u = cx.entity().clone();
+            let e_c = cx.entity().clone();
+            let lb_el = render_lightbox_overlay(
+                &img,
+                &caption,
+                width,
+                height,
+                &stage,
+                MediaStageCallbacks {
+                    on_wheel_zoom: Box::new(move |dir, pos, _, cx| {
+                        e_w.update(cx, |this, cx| {
+                            if let Some(lb) = &mut this.surface.lightbox {
+                                lb.stage.zoom_at(lb.width, lb.height, dir, Some(pos));
+                                cx.notify();
+                            }
+                        });
+                    }),
+                    on_mouse_down: Box::new(move |pos, clicks, _, cx| {
+                        e_d.update(cx, |this, cx| {
+                            if let Some(lb) = &mut this.surface.lightbox {
+                                if clicks >= 2 {
+                                    lb.stage.reset();
+                                } else {
+                                    lb.stage.begin_drag(pos);
+                                }
+                                cx.notify();
+                            }
+                        });
+                    }),
+                    on_mouse_move: Box::new(move |pos, _, cx| {
+                        e_m.update(cx, |this, cx| {
+                            if let Some(lb) = &mut this.surface.lightbox
+                                && lb.stage.update_drag(pos)
+                            {
+                                cx.notify();
+                            }
+                        });
+                    }),
+                    on_mouse_up: Box::new(move |_, cx| {
+                        e_u.update(cx, |this, cx| {
+                            if let Some(lb) = &mut this.surface.lightbox
+                                && lb.stage.end_drag()
+                            {
+                                cx.notify();
+                            }
+                        });
+                    }),
+                },
+                Box::new(move |_, cx| {
+                    e_c.update(cx, |this, cx| {
+                        this.surface.lightbox = None;
+                        cx.notify();
+                    });
+                }),
+                self.locale.strings(),
+                cx,
+            );
+            root = root.child(lb_el);
+        }
+
+        root.into_any_element()
+    }
+}

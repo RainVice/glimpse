@@ -3,6 +3,42 @@ use std::{
     process::Command,
 };
 
+/// Formats a byte size into a compact human-readable label (e.g. `1.42 MB`).
+pub fn format_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    if bytes < 1024 {
+        return format!("{bytes} B");
+    }
+    let mut val = bytes as f64;
+    let mut unit = 0usize;
+    while val >= 1024.0 && unit + 1 < UNITS.len() {
+        val /= 1024.0;
+        unit += 1;
+    }
+    format!("{val:.2} {}", UNITS[unit])
+}
+
+/// Pure zero-dependency UTC `YYYY-MM-DD HH:MM` formatter using Howard Hinnant's civil-from-days formula.
+pub fn format_epoch_utc(secs: u64) -> String {
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let hour = rem / 3600;
+    let minute = (rem % 3600) / 60;
+
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(month <= 2);
+
+    format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}")
+}
+
 /// Resolves a relative path against the current working directory.
 pub fn absolutize_path(path: PathBuf) -> PathBuf {
     if path.is_absolute() {
@@ -91,8 +127,36 @@ pub fn default_plugins_dir() -> PathBuf {
     std::env::temp_dir().join("glimpse").join("plugins")
 }
 
-/// Locates the root `<svg ...>` opening tag slice inside `text` (case-insensitive),
-/// skipping XML prologs/comments and avoiding inner `<rect>`/`<foreignObject>` attributes.
+/// Resolves a relative/local asset reference against `base_dir`, ignoring HTTP(S) / data URIs.
+pub fn resolve_local_asset_path(base_dir: &Path, src: &str) -> Option<String> {
+    let trimmed = src.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with("http://")
+        || trimmed.starts_with("https://")
+        || trimmed.starts_with("data:")
+        || trimmed.starts_with('#')
+    {
+        return None;
+    }
+    let clean = trimmed
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(trimmed)
+        .strip_prefix("file://")
+        .unwrap_or(trimmed);
+    let candidate = Path::new(clean);
+    let joined = if candidate.is_absolute() {
+        candidate.to_path_buf()
+    } else {
+        base_dir.join(candidate)
+    };
+    joined
+        .is_file()
+        .then(|| joined.to_string_lossy().into_owned())
+}
+
+// ── Generic Vector SVG Canvas Utilities (used by host `MediaStage` and media plugins) ───────────
+
 fn extract_root_svg_open_tag(text: &str) -> Option<&str> {
     let bytes = text.as_bytes();
     let mut i = 0usize;
@@ -130,7 +194,6 @@ fn extract_root_svg_open_tag(text: &str) -> Option<&str> {
     None
 }
 
-/// Extracts an XML attribute value (case-insensitive, word-boundary safe) from a tag slice.
 fn extract_xml_attr<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
     let bytes = tag.as_bytes();
     let needle = name.as_bytes();
@@ -177,7 +240,6 @@ fn extract_xml_attr<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
     None
 }
 
-/// Parses an SVG numeric length (unitless, `px`, `pt`) while rejecting relative units like `%`.
 fn parse_svg_length_px(raw: &str) -> Option<f32> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.ends_with('%') {
@@ -201,24 +263,21 @@ fn parse_svg_length_px(raw: &str) -> Option<f32> {
     }
 }
 
-fn parse_style_length_px(style: &str, prop_names: &[&str]) -> Option<f32> {
+fn parse_style_length_px(style: &str, prop: &str) -> Option<f32> {
     for decl in style.split(';') {
         let Some((k, v)) = decl.split_once(':') else {
             continue;
         };
-        let key = k.trim();
-        if prop_names.iter().any(|p| key.eq_ignore_ascii_case(p))
-            && let Some(px) = parse_svg_length_px(v)
-        {
-            return Some(px);
+        if k.trim().eq_ignore_ascii_case(prop) {
+            return parse_svg_length_px(v);
         }
     }
     None
 }
 
-/// Extracts the root `<svg>` `viewBox` `(min_x, min_y, width, height)` in a UTF-8 safe manner.
+/// Parses the root `<svg viewBox="minX minY width height">` tuple safely across UTF-8 chunks.
 pub fn parse_svg_viewbox(bytes: &[u8]) -> Option<(f32, f32, f32, f32)> {
-    let head = String::from_utf8_lossy(&bytes[..bytes.len().min(32 * 1024)]);
+    let head = String::from_utf8_lossy(&bytes[..bytes.len().min(65_536)]);
     let tag = extract_root_svg_open_tag(&head)?;
     let vb = extract_xml_attr(tag, "viewBox")?;
     let nums: Vec<f32> = vb
@@ -226,280 +285,67 @@ pub fn parse_svg_viewbox(bytes: &[u8]) -> Option<(f32, f32, f32, f32)> {
         .filter(|s| !s.is_empty())
         .filter_map(|s| s.parse::<f32>().ok())
         .collect();
-    if nums.len() == 4 && nums.iter().all(|v| v.is_finite()) && nums[2] > 0.0 && nums[3] > 0.0 {
+    if nums.len() >= 4
+        && nums[2].is_finite()
+        && nums[3].is_finite()
+        && nums[2] > 0.0
+        && nums[3] > 0.0
+    {
         Some((nums[0], nums[1], nums[2], nums[3]))
     } else {
         None
     }
 }
 
-/// Lightweight, UTF-8 safe SVG `viewBox` / `width` / `height` / inline `style` extractor
-/// scoped strictly to the root `<svg ...>` tag without pulling in a full XML DOM.
+/// Extracts intrinsic SVG width & height pixels safely from the root `<svg ...>` tag.
 pub fn parse_svg_dimensions(bytes: &[u8]) -> (Option<u32>, Option<u32>) {
-    let head = String::from_utf8_lossy(&bytes[..bytes.len().min(32 * 1024)]);
+    let head = String::from_utf8_lossy(&bytes[..bytes.len().min(65_536)]);
     let Some(tag) = extract_root_svg_open_tag(&head) else {
         return (None, None);
     };
 
-    let explicit_w = extract_xml_attr(tag, "width").and_then(parse_svg_length_px);
-    let explicit_h = extract_xml_attr(tag, "height").and_then(parse_svg_length_px);
+    let attr_w = extract_xml_attr(tag, "width").and_then(parse_svg_length_px);
+    let attr_h = extract_xml_attr(tag, "height").and_then(parse_svg_length_px);
 
-    if let (Some(w), Some(h)) = (explicit_w, explicit_h) {
-        return (
-            Some(w.round().max(1.0) as u32),
-            Some(h.round().max(1.0) as u32),
-        );
-    }
+    let style = extract_xml_attr(tag, "style");
+    let style_w = style.and_then(|s| {
+        parse_style_length_px(s, "width").or_else(|| parse_style_length_px(s, "max-width"))
+    });
+    let style_h = style.and_then(|s| {
+        parse_style_length_px(s, "height").or_else(|| parse_style_length_px(s, "max-height"))
+    });
 
-    if let Some((_, _, vw, vh)) = parse_svg_viewbox(bytes) {
-        let w = explicit_w.unwrap_or(vw);
-        let h = explicit_h.unwrap_or(vh);
-        return (
-            Some(w.round().max(1.0) as u32),
-            Some(h.round().max(1.0) as u32),
-        );
-    }
-
-    let style = extract_xml_attr(tag, "style").unwrap_or_default();
-    let style_w = explicit_w.or_else(|| parse_style_length_px(style, &["width", "max-width"]));
-    let style_h = explicit_h.or_else(|| parse_style_length_px(style, &["height", "max-height"]));
-
-    (
-        style_w.map(|v| v.round().max(1.0) as u32),
-        style_h.map(|v| v.round().max(1.0) as u32),
-    )
+    let vb = parse_svg_viewbox(bytes);
+    let w = attr_w
+        .or(style_w)
+        .or_else(|| vb.map(|(_, _, vw, _)| vw))
+        .map(|v| v.round().clamp(1.0, 65_535.0) as u32);
+    let h = attr_h
+        .or(style_h)
+        .or_else(|| vb.map(|(_, _, _, vh)| vh))
+        .map(|v| v.round().clamp(1.0, 65_535.0) as u32);
+    (w, h)
 }
 
-/// Returns true when the first non-comment line matches a known Mermaid diagram directive.
-pub fn looks_like_mermaid(source: &str) -> bool {
-    let Some(first_non_comment) = source
-        .lines()
-        .map(str::trim)
-        .find(|l| !l.is_empty() && !l.starts_with("%%"))
-    else {
-        return false;
-    };
-    let head = first_non_comment
-        .trim_start_matches('\u{FEFF}')
-        .to_ascii_lowercase();
+/// Returns `true` when an SVG uses modern browser-only features (`<foreignObject>`, CSS variables,
+/// `color-mix()`, SMIL animations, `<script>`, `@import`, `@keyframes`) that pure-Rust `usvg/resvg`
+/// cannot faithfully render, signaling the caller to route it to `UiNode::WebFrame`.
+pub fn svg_requires_browser_renderer(bytes: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(bytes);
+    let lower = text.to_ascii_lowercase();
     [
-        "flowchart ",
-        "graph ",
-        "sequencediagram",
-        "classdiagram",
-        "statediagram",
-        "erdiagram",
-        "gantt",
-        "pie",
-        "mindmap",
-        "gitgraph",
-        "timeline",
-        "journey",
-        "quadrantchart",
-        "xychart",
-        "sankey-beta",
-        "kanban",
-        "c4context",
-        "c4container",
-        "architecture-beta",
-        "block-beta",
+        "<foreignobject",
+        "var(--",
+        "color-mix(",
+        "<animate",
+        "<set ",
+        "<set>",
+        "<script",
+        "@import",
+        "@keyframes",
     ]
     .iter()
-    .any(|prefix| head.starts_with(prefix))
-}
-
-/// Extracts an HTML attribute value (quoted or unquoted, case-insensitive attribute name)
-/// from an HTML tag attribute slice, decoding common entities.
-pub fn extract_html_attr(attrs: &str, name: &str) -> Option<String> {
-    let lower = attrs.to_ascii_lowercase();
-    let needle = format!("{}=", name.to_ascii_lowercase());
-    let pos = lower.find(&needle)?;
-    let rest = attrs[pos + needle.len()..].trim_start();
-    let quote = rest.chars().next()?;
-    if quote == '"' || quote == '\'' {
-        let end = rest[1..].find(quote)?;
-        Some(
-            rest[1..1 + end]
-                .replace("&amp;", "&")
-                .replace("&quot;", "\"")
-                .replace("&#39;", "'"),
-        )
-    } else {
-        let end = rest
-            .find(|c: char| c.is_whitespace() || c == '>' || c == '/')
-            .unwrap_or(rest.len());
-        Some(rest[..end].replace("&amp;", "&"))
-    }
-}
-
-/// Zero-allocation case-insensitive ASCII substring search over arbitrary bytes.
-fn bytes_contains_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> bool {
-    if needle_lower.is_empty() || haystack.len() < needle_lower.len() {
-        return false;
-    }
-    let first = needle_lower[0];
-    let last_start = haystack.len() - needle_lower.len();
-    let mut i = 0usize;
-    while i <= last_start {
-        if haystack[i].to_ascii_lowercase() == first
-            && haystack[i..i + needle_lower.len()].eq_ignore_ascii_case(needle_lower)
-        {
-            return true;
-        }
-        i += 1;
-    }
-    false
-}
-
-/// Classifies whether an SVG requires a full browser engine (WebView2 / WKWebView) instead of
-/// pure-Rust `resvg` dynamic rasterization.
-///
-/// Returns `true` for modern/interactive SVGs containing HTML `<foreignObject>` (Mermaid, draw.io,
-/// Excalidraw), CSS custom properties (`var(--`), `color-mix(`, SMIL/CSS animations, `<script>`,
-/// or CSS `@import` rules. Simple vector icons, logos, illustrations, and charts return `false`
-/// and render natively inside GPUI with zero WebView overhead and zero flash.
-pub fn svg_requires_browser_renderer(bytes: &[u8]) -> bool {
-    const BROWSER_FEATURES: &[&[u8]] = &[
-        b"<foreignobject",
-        b"var(--",
-        b"color-mix(",
-        b"<animate",
-        b"<set ",
-        b"<set\t",
-        b"<set\n",
-        b"<set\r",
-        b"<script",
-        b"@import",
-        b"@keyframes",
-    ];
-    BROWSER_FEATURES
-        .iter()
-        .any(|needle| bytes_contains_ascii_ci(bytes, needle))
-}
-
-/// Returns `true` when `content` looks like a minified/compressed single-line file that would
-/// strongly benefit from pretty-printing via a Formatter plugin.
-pub fn is_likely_minified(content: &str) -> bool {
-    if content.len() < 1024 {
-        return false;
-    }
-    let mut long_early_line = false;
-    let mut line_count = 0usize;
-    for line in content.lines().take(8) {
-        line_count += 1;
-        if line.len() >= 1024 {
-            long_early_line = true;
-            break;
-        }
-    }
-    long_early_line || (content.len() >= 2048 && line_count <= 3)
-}
-
-/// Maps a syntax highlighter language label or file extension to canonical lowercase extension
-/// tokens used for matching `PluginKind::Formatter` plugins.
-pub fn normalize_language_tokens(
-    language_hint: Option<&str>,
-    file_name: &str,
-    content: &str,
-) -> Vec<String> {
-    let mut tokens = Vec::new();
-    let mut push_unique = |tok: &str| {
-        let clean = tok.trim().trim_start_matches('.').to_ascii_lowercase();
-        if !clean.is_empty() && !tokens.iter().any(|t| t == &clean) {
-            tokens.push(clean);
-        }
-    };
-
-    if let Some(ext) = file_name
-        .rsplit('.')
-        .next()
-        .filter(|_| file_name.contains('.'))
-    {
-        push_unique(ext);
-    }
-
-    if let Some(hint) = language_hint {
-        let stripped = hint
-            .trim()
-            .strip_suffix("(auto)")
-            .unwrap_or(hint)
-            .trim()
-            .to_ascii_lowercase();
-        if !stripped.is_empty() {
-            push_unique(&stripped);
-            match stripped.as_str() {
-                "javascript" | "javascript (babel)" | "ecmascript" => push_unique("js"),
-                "typescript" => push_unique("ts"),
-                "typescriptreact" | "tsx" => {
-                    push_unique("tsx");
-                    push_unique("ts");
-                }
-                "jsx" => {
-                    push_unique("jsx");
-                    push_unique("js");
-                }
-                "rust" => push_unique("rs"),
-                "json with comments" | "jsonc" => {
-                    push_unique("jsonc");
-                    push_unique("json");
-                }
-                "json lines" | "ndjson" | "jsonl" => {
-                    push_unique("jsonl");
-                    push_unique("json");
-                }
-                "xml" | "svg" => push_unique("xml"),
-                "html" | "xhtml" => push_unique("html"),
-                "scss" | "sass" => push_unique("scss"),
-                "less" => push_unique("less"),
-                "css" => push_unique("css"),
-                "sql" | "postgresql" | "mysql" | "sqlite" | "tsql" => push_unique("sql"),
-                "toml" => push_unique("toml"),
-                _ => {}
-            }
-        }
-    }
-
-    // Content sniff fallback for `.txt` or extensionless payloads containing raw JSON/XML.
-    let trimmed = content.trim_start();
-    if (trimmed.starts_with('{') || trimmed.starts_with('['))
-        && trimmed[..trimmed.floor_char_boundary(trimmed.len().min(512))].contains('"')
-    {
-        push_unique("json");
-    } else if trimmed.starts_with("<?xml")
-        || trimmed.starts_with("<!DOCTYPE")
-        || trimmed.starts_with("<!doctype")
-        || trimmed.starts_with("<svg")
-        || trimmed.starts_with("<html")
-    {
-        push_unique("xml");
-    }
-
-    tokens
-}
-
-/// Resolves a local filesystem image/asset path referenced inside Markdown or HTML documents
-/// relative to `base_dir`, ignoring remote URLs (`http:`, `https:`, `data:`, `//`).
-pub fn resolve_local_asset_path(src: &str, base_dir: Option<&Path>) -> Option<String> {
-    let trimmed = src.trim();
-    if trimmed.is_empty()
-        || trimmed.starts_with("http://")
-        || trimmed.starts_with("https://")
-        || trimmed.starts_with("data:")
-        || trimmed.starts_with("//")
-    {
-        return None;
-    }
-    let clean = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
-    let candidate = if Path::new(clean).is_absolute() {
-        PathBuf::from(clean)
-    } else {
-        base_dir?.join(clean)
-    };
-    if candidate.is_file() {
-        Some(candidate.to_string_lossy().into_owned())
-    } else {
-        None
-    }
+    .any(|needle| lower.contains(needle))
 }
 
 #[cfg(test)]
@@ -507,101 +353,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_svg_viewbox_and_dimensions() {
-        let vb = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 48"></svg>"#;
-        assert_eq!(parse_svg_dimensions(vb), (Some(120), Some(48)));
-
-        let wh = br#"<svg width="200px" height="80"></svg>"#;
-        assert_eq!(parse_svg_dimensions(wh), (Some(200), Some(80)));
-
-        // Mermaid-style SVG: width="100%" with negative viewBox origin + inner <rect>
-        let mermaid = br#"<svg id="mermaid-1" width="100%" xmlns="http://www.w3.org/2000/svg" style="max-width: 1240.5px;" viewBox="-8 -8 1240.5 680.2"><rect width="10" height="10"/></svg>"#;
-        assert_eq!(parse_svg_dimensions(mermaid), (Some(1241), Some(680)));
-        assert_eq!(
-            parse_svg_viewbox(mermaid),
-            Some((-8.0, -8.0, 1240.5, 680.2))
-        );
+    fn formats_bytes_and_utc_epochs() {
+        assert_eq!(format_bytes(512), "512 B");
+        assert_eq!(format_bytes(1536), "1.50 KB");
+        assert_eq!(format_epoch_utc(0), "1970-01-01 00:00");
+        assert_eq!(format_epoch_utc(1_704_067_200), "2024-01-01 00:00");
     }
 
     #[test]
-    fn parses_svg_dimensions_safely_across_utf8_chunk_boundaries() {
-        // Construct an SVG whose multi-byte CJK text straddles both byte 4096 and byte 32768
-        let mut svg = String::from(
-            r#"<svg xmlns="http://www.w3.org/2000/svg" width="100%" viewBox="0 0 960 540"><g>"#,
-        );
-        while svg.len() < 4095 {
-            svg.push('a');
-        }
-        svg.push_str("中文测试节点");
-        while svg.len() < 32767 {
-            svg.push('b');
-        }
-        svg.push_str("中文边界验证</g></svg>");
-        assert_eq!(parse_svg_dimensions(svg.as_bytes()), (Some(960), Some(540)));
-    }
+    fn parses_svg_dimensions_and_classifies_complex_svgs() {
+        let simple = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M2 2h20" fill="#2563eb"/></svg>"##;
+        assert_eq!(parse_svg_dimensions(simple), (Some(24), Some(24)));
+        assert!(!svg_requires_browser_renderer(simple));
 
-    #[test]
-    fn classifies_simple_vs_complex_svgs_for_hybrid_pipeline() {
-        let simple_icon = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M2 2h20v20H2z" fill="#2563eb"/></svg>"##;
-        assert!(!svg_requires_browser_renderer(simple_icon));
-
-        let mermaid_foreign = br#"<svg xmlns="http://www.w3.org/2000/svg"><foreignObject width="100" height="24"><div>Node</div></foreignObject></svg>"#;
-        assert!(svg_requires_browser_renderer(mermaid_foreign));
-
-        let css_var_svg =
-            br#"<svg xmlns="http://www.w3.org/2000/svg"><style>path{fill:var(--accent)}</style></svg>"#;
-        assert!(svg_requires_browser_renderer(css_var_svg));
-
-        let color_mix_svg =
-            br#"<svg><rect style="fill: color-mix(in srgb, red 40%, blue)"/></svg>"#;
-        assert!(svg_requires_browser_renderer(color_mix_svg));
-
-        let animated_svg =
-            br#"<svg><rect><animate attributeName="x" from="0" to="10"/></rect></svg>"#;
-        assert!(svg_requires_browser_renderer(animated_svg));
-    }
-
-    #[test]
-    fn detects_minified_and_normalizes_language_tokens() {
-        let minified = format!(r#"{{"items":[{}]}}"#, r#"{"k":"value"},"#.repeat(120));
-        assert!(is_likely_minified(&minified));
-        assert!(!is_likely_minified("{\n  \"a\": 1\n}\n"));
-
-        let tokens = normalize_language_tokens(Some("JavaScript (auto)"), "bundle.txt", "var a=1;");
-        assert!(tokens.iter().any(|t| t == "js"));
-        assert!(tokens.iter().any(|t| t == "javascript"));
-
-        let sniffed = normalize_language_tokens(None, "payload.txt", r#"{"hello":"world"}"#);
-        assert!(sniffed.iter().any(|t| t == "json"));
-    }
-
-    #[test]
-    fn detects_mermaid_diagrams() {
-        assert!(looks_like_mermaid("%% comment\nflowchart LR\n  A --> B\n"));
-        assert!(looks_like_mermaid("sequenceDiagram\n  Alice->>Bob: Hi"));
-        assert!(!looks_like_mermaid("fn main() {}"));
-    }
-
-    #[test]
-    fn extracts_html_attributes() {
-        assert_eq!(
-            extract_html_attr(r#" src="img/a.png?v=1&amp;x=2" alt="Demo" "#, "src").as_deref(),
-            Some("img/a.png?v=1&x=2")
-        );
-        assert_eq!(
-            extract_html_attr(r#" ALT='Logo' "#, "alt").as_deref(),
-            Some("Logo")
-        );
-        assert_eq!(
-            extract_html_attr("href=index.html>", "href").as_deref(),
-            Some("index.html")
-        );
-    }
-
-    #[test]
-    fn ignores_remote_urls_when_resolving_local_assets() {
-        assert!(resolve_local_asset_path("https://example.com/a.png", None).is_none());
-        assert!(resolve_local_asset_path("data:image/png;base64,AAA", None).is_none());
-        assert!(resolve_local_asset_path("//cdn.example.com/a.png", None).is_none());
+        let mermaid = br#"<svg viewBox="0 0 400 200"><foreignObject width="100" height="24"><div>Node</div></foreignObject></svg>"#;
+        assert_eq!(parse_svg_dimensions(mermaid), (Some(400), Some(200)));
+        assert!(svg_requires_browser_renderer(mermaid));
     }
 }

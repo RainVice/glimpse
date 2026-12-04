@@ -1,0 +1,1086 @@
+use std::{collections::HashMap, fs::File, io::Read, path::PathBuf};
+
+use anyhow::Result;
+use serde::{Deserialize, Serialize};
+
+use crate::{CancelToken, FileProbe, format_bytes};
+
+/// Maximum bytes read by the built-in Hex fallback view.
+pub const MAX_HEX_PREVIEW_BYTES: usize = 64 * 1024;
+
+/// Semantic tone token mapped by the host UI engine to active Light/Dark theme colors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UiTone {
+    #[default]
+    Default,
+    Muted,
+    Accent,
+    Warning,
+    Danger,
+}
+
+/// Semantic icon vocabulary rendered natively by the host GPUI icon library.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IconToken {
+    File,
+    Folder,
+    FolderOpen,
+    Code,
+    Eye,
+    Globe,
+    Image,
+    Archive,
+    Table,
+    TextWrap,
+    Map,
+    LayoutGrid,
+    TableOfContents,
+    ZoomIn,
+    ZoomOut,
+    RotateCw,
+    Grid2x2,
+    Copy,
+    Search,
+    Info,
+    ExternalLink,
+    ChevronLeft,
+    ChevronRight,
+    ChevronUp,
+    ChevronDown,
+    Close,
+    Sparkles,
+    Music,
+    Type,
+    Package,
+    Refresh,
+    Download,
+    Check,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Direction {
+    #[default]
+    Column,
+    Row,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Align {
+    #[default]
+    Stretch,
+    Start,
+    Center,
+    End,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Justify {
+    #[default]
+    Start,
+    Center,
+    End,
+    Between,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SurfaceStyle {
+    #[default]
+    None,
+    Secondary,
+    Card,
+    AccentSoft,
+    WarningSoft,
+    DangerSoft,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TextSize {
+    Xs,
+    #[default]
+    Sm,
+    Md,
+    Lg,
+    Xl,
+    H1,
+    H2,
+    H3,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TextWeight {
+    #[default]
+    Normal,
+    Medium,
+    Semibold,
+    Bold,
+}
+
+/// Encoded image format understood by the host GPUI `MediaStage` widget.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImageFormatKind {
+    Png,
+    Jpeg,
+    Webp,
+    Gif,
+    Svg,
+    Bmp,
+    Tiff,
+    Ico,
+    Pnm,
+}
+
+impl ImageFormatKind {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Png => "PNG",
+            Self::Jpeg => "JPEG",
+            Self::Webp => "WebP",
+            Self::Gif => "GIF",
+            Self::Svg => "SVG",
+            Self::Bmp => "BMP",
+            Self::Tiff => "TIFF",
+            Self::Ico => "ICO",
+            Self::Pnm => "PNM",
+        }
+    }
+}
+
+/// A syntax-highlighted text fragment carrying a 24-bit RGB foreground color (`0xRRGGBB`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StyledSpan {
+    pub text: String,
+    pub rgb: u32,
+}
+
+/// Rich inline text fragment rendered by the host `RichText` and `DataGrid` widgets.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "style", rename_all = "snake_case")]
+pub enum InlineSpan {
+    Plain { text: String },
+    Bold { text: String },
+    Italic { text: String },
+    BoldItalic { text: String },
+    Code { text: String },
+    Strike { text: String },
+    Link { text: String, url: String },
+    Colored { text: String, rgb: u32 },
+}
+
+impl InlineSpan {
+    pub fn text(&self) -> &str {
+        match self {
+            Self::Plain { text }
+            | Self::Bold { text }
+            | Self::Italic { text }
+            | Self::BoldItalic { text }
+            | Self::Code { text }
+            | Self::Strike { text }
+            | Self::Link { text, .. }
+            | Self::Colored { text, .. } => text,
+        }
+    }
+}
+
+/// Concatenates plain text from a slice of [`InlineSpan`] items.
+pub fn spans_plain_text(spans: &[InlineSpan]) -> String {
+    let mut out = String::new();
+    for s in spans {
+        out.push_str(s.text());
+    }
+    out
+}
+
+/// Column alignment inside the host `DataGrid` widget.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TableAlignment {
+    #[default]
+    None,
+    Left,
+    Center,
+    Right,
+}
+
+/// Target for an [`UiNode::EmbeddedPreview`] nested preview slot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum EmbeddedTarget {
+    /// Preview an existing filesystem path via standard host plugin routing.
+    Path { path: PathBuf },
+    /// Preview an extracted temporary file (automatically removed when the slot closes).
+    TempFile { path: PathBuf, display_name: String },
+}
+
+/// Built-in format-blind host actions executed directly inside `glimpse-viewer` without a
+/// worker round-trip.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum HostEffect {
+    CopyText {
+        text: String,
+        toast: Option<String>,
+    },
+    CopyBlobImage {
+        blob_id: String,
+        format: ImageFormatKind,
+    },
+    OpenUrl {
+        url: String,
+    },
+    OpenPath {
+        path: String,
+    },
+    RevealPath {
+        path: String,
+    },
+    OpenLightbox {
+        blob_id: String,
+        format: ImageFormatKind,
+        width: u32,
+        height: u32,
+        caption: String,
+    },
+    InstallPluginPackage {
+        path: String,
+    },
+    OpenEmbeddedPreview {
+        slot_id: String,
+        target: EmbeddedTarget,
+    },
+    CloseEmbeddedPreview {
+        slot_id: String,
+    },
+    ScrollListTo {
+        list_id: String,
+        index: usize,
+    },
+    MediaZoom {
+        media_id: String,
+        delta: i8,
+    },
+    MediaReset {
+        media_id: String,
+    },
+    MediaRotateCw {
+        media_id: String,
+    },
+    MediaToggleCheckerboard {
+        media_id: String,
+    },
+    WebEval {
+        frame_id: String,
+        script: String,
+    },
+    ToggleWordWrap,
+    ToggleMinimap,
+    OpenGoToLine,
+    AdjustTextZoom {
+        delta: i8,
+    },
+    Toast {
+        message: String,
+    },
+}
+
+/// Universal event target attached to any interactive widget, header item, status pill, or menu entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum EventTarget {
+    /// Dispatch an interaction event to the active document's own plugin.
+    Plugin {
+        event_id: String,
+        payload: Option<String>,
+    },
+    /// Dispatch a contributed action (e.g. text transform) to an external capability plugin.
+    Contributor {
+        plugin_id: String,
+        capability: String,
+        action_id: String,
+        payload: Option<String>,
+    },
+    /// Execute a host UI/OS effect directly.
+    Host { effect: HostEffect },
+}
+
+impl EventTarget {
+    pub fn plugin(event_id: impl Into<String>) -> Self {
+        Self::Plugin {
+            event_id: event_id.into(),
+            payload: None,
+        }
+    }
+
+    pub fn plugin_with(event_id: impl Into<String>, payload: impl Into<String>) -> Self {
+        Self::Plugin {
+            event_id: event_id.into(),
+            payload: Some(payload.into()),
+        }
+    }
+
+    pub fn contributor(
+        plugin_id: impl Into<String>,
+        capability: impl Into<String>,
+        action_id: impl Into<String>,
+    ) -> Self {
+        Self::Contributor {
+            plugin_id: plugin_id.into(),
+            capability: capability.into(),
+            action_id: action_id.into(),
+            payload: None,
+        }
+    }
+
+    pub fn host(effect: HostEffect) -> Self {
+        Self::Host { effect }
+    }
+}
+
+// ── Standardized Chrome Slots (Header / StatusBar / Sidebar / Inspector / ContextMenu) ──────────
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SegmentOption {
+    pub value: String,
+    pub icon: Option<IconToken>,
+    pub label: String,
+    pub tooltip: Option<String>,
+    pub action: EventTarget,
+}
+
+/// Strictly constrained item types plugins may contribute to the standardized Header Bar.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum HeaderItem {
+    Button {
+        id: String,
+        icon: Option<IconToken>,
+        label: Option<String>,
+        tooltip: Option<String>,
+        active: bool,
+        primary: bool,
+        disabled: bool,
+        action: EventTarget,
+    },
+    Segmented {
+        id: String,
+        selected: String,
+        options: Vec<SegmentOption>,
+    },
+    Stepper {
+        id: String,
+        label: String,
+        tooltip: Option<String>,
+        dec_icon: IconToken,
+        inc_icon: IconToken,
+        on_dec: EventTarget,
+        on_reset: Option<EventTarget>,
+        on_inc: EventTarget,
+    },
+    Badge {
+        text: String,
+        tone: UiTone,
+    },
+    Divider,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StatusAlign {
+    #[default]
+    Left,
+    Right,
+}
+
+/// Standardized Status Bar item contributed by the main plugin or any enhancing plugin.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StatusItem {
+    pub id: String,
+    pub align: StatusAlign,
+    pub icon: Option<IconToken>,
+    pub text: String,
+    pub tooltip: Option<String>,
+    pub tone: UiTone,
+    pub action: Option<EventTarget>,
+    pub priority: i32,
+}
+
+impl StatusItem {
+    pub fn left(id: impl Into<String>, text: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            align: StatusAlign::Left,
+            icon: None,
+            text: text.into(),
+            tooltip: None,
+            tone: UiTone::Muted,
+            action: None,
+            priority: 50,
+        }
+    }
+
+    pub fn right(id: impl Into<String>, text: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            align: StatusAlign::Right,
+            icon: None,
+            text: text.into(),
+            tooltip: None,
+            tone: UiTone::Muted,
+            action: None,
+            priority: 50,
+        }
+    }
+}
+
+/// Standardized context menu entry contributed by plugins.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ContextMenuItem {
+    Action {
+        label: String,
+        icon: Option<IconToken>,
+        action: EventTarget,
+    },
+    Separator,
+}
+
+/// Standardized collapsible/resizable Left Sidebar contributed by any plugin.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SidebarSlot {
+    pub id: String,
+    pub title: Option<String>,
+    pub default_width: f32,
+    pub min_width: f32,
+    pub max_width: f32,
+    pub default_open: bool,
+    pub body: Box<UiNode>,
+}
+
+/// Field inside a right-hand Inspector sidebar section.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum InspectorField {
+    KeyValue {
+        label: String,
+        value: String,
+    },
+    Copyable {
+        label: String,
+        value: String,
+    },
+    BadgeList {
+        label: String,
+        badges: Vec<(String, UiTone)>,
+    },
+    Link {
+        label: String,
+        text: String,
+        url: String,
+    },
+}
+
+impl InspectorField {
+    pub fn kv(label: impl Into<String>, value: impl Into<String>) -> Self {
+        Self::KeyValue {
+            label: label.into(),
+            value: value.into(),
+        }
+    }
+
+    pub fn copyable(label: impl Into<String>, value: impl Into<String>) -> Self {
+        Self::Copyable {
+            label: label.into(),
+            value: value.into(),
+        }
+    }
+}
+
+/// Aggregated section shown in the right-hand Inspector sidebar (`I` key).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InspectorSection {
+    pub id: String,
+    pub title: String,
+    pub priority: i32,
+    pub fields: Vec<InspectorField>,
+}
+
+/// Font blob registered transiently into GPUI's text system for the active view.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FontAsset {
+    pub family: String,
+    pub blob_id: String,
+}
+
+/// Default clipboard payload copied when pressing `Ctrl+C` without an active text selection.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum DefaultCopy {
+    Text {
+        text: String,
+        toast: Option<String>,
+    },
+    BlobImage {
+        blob_id: String,
+        format: ImageFormatKind,
+    },
+}
+
+// ── Frozen Generic GPUI Widget Tree (`UiNode`) ──────────────────────────────────────────────────
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TabItem {
+    pub id: String,
+    pub label: String,
+    pub icon: Option<IconToken>,
+    pub on_select: Option<EventTarget>,
+    pub body: UiNode,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ListItem {
+    pub id: String,
+    pub depth: u8,
+    pub selected: bool,
+    pub searchable_text: String,
+    pub on_click: Option<EventTarget>,
+    pub content: UiNode,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GridColumn {
+    pub id: String,
+    pub label: String,
+    pub width_weight: f32,
+    pub min_width: f32,
+    pub max_width: Option<f32>,
+    pub align: TableAlignment,
+    pub sortable: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum GridCell {
+    Text { text: String },
+    Rich { spans: Vec<InlineSpan> },
+    Node { node: Box<UiNode> },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GridRow {
+    pub id: String,
+    pub depth: u8,
+    pub selected: bool,
+    pub searchable_text: String,
+    pub cells: Vec<GridCell>,
+    pub on_click: Option<EventTarget>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum MediaSource {
+    Blob {
+        blob_id: String,
+        format: ImageFormatKind,
+    },
+    FilePath {
+        path: String,
+    },
+    RemoteUrl {
+        url: String,
+    },
+    SvgMarkup {
+        xml: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "shape", rename_all = "snake_case")]
+pub enum VectorShape {
+    /// Rectangle in normalized `0.0..=1.0` coordinates (when `normalized = true`) or logical pixels.
+    Rect {
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        radius: f32,
+        tone: UiTone,
+        opacity: f32,
+        normalized: bool,
+    },
+    Line {
+        x1: f32,
+        y1: f32,
+        x2: f32,
+        y2: f32,
+        stroke_width: f32,
+        tone: UiTone,
+        opacity: f32,
+        normalized: bool,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum WebFrameSource {
+    Url { url: String },
+    LocalFile { path: String },
+    Html { html: String },
+}
+
+/// Format-blind, declarative GPUI UI primitive tree rendered natively by `glimpse-viewer`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "node", rename_all = "snake_case")]
+pub enum UiNode {
+    Stack {
+        direction: Direction,
+        gap: f32,
+        padding: f32,
+        align: Align,
+        justify: Justify,
+        surface: SurfaceStyle,
+        border: bool,
+        rounded: bool,
+        fill: bool,
+        max_width: Option<f32>,
+        children: Vec<UiNode>,
+    },
+    Scroll {
+        id: String,
+        child: Box<UiNode>,
+    },
+    Split {
+        id: String,
+        left_width: f32,
+        min_left_width: f32,
+        max_left_width: f32,
+        left: Box<UiNode>,
+        right: Box<UiNode>,
+    },
+    Tabs {
+        id: String,
+        active: String,
+        tabs: Vec<TabItem>,
+    },
+    Text {
+        text: String,
+        size: TextSize,
+        weight: TextWeight,
+        tone: UiTone,
+        monospace: bool,
+        font_family: Option<String>,
+        selectable: bool,
+        truncate: bool,
+    },
+    RichText {
+        spans: Vec<InlineSpan>,
+        size: TextSize,
+        quote_bar: bool,
+        indent_level: u8,
+        prefix: Option<String>,
+        checked: Option<bool>,
+    },
+    VirtualText {
+        id: String,
+        content: String,
+        language: Option<String>,
+        file_name: String,
+        highlighted_lines: Option<Vec<Vec<StyledSpan>>>,
+        show_line_numbers: bool,
+        allow_word_wrap: bool,
+        allow_minimap: bool,
+        /// Shared capability queried on demand for visible viewport slices (`Some("text.highlight")`).
+        highlight_capability: Option<String>,
+    },
+    VirtualList {
+        id: String,
+        items: Vec<ListItem>,
+        fixed_item_height: Option<f32>,
+        empty_message: Option<String>,
+    },
+    DataGrid {
+        id: String,
+        columns: Vec<GridColumn>,
+        rows: Vec<GridRow>,
+        sort_col: Option<usize>,
+        sort_asc: bool,
+        striped: bool,
+        compact: bool,
+        empty_message: Option<String>,
+        on_sort: Option<EventTarget>,
+    },
+    MediaStage {
+        id: String,
+        source: MediaSource,
+        width: Option<u32>,
+        height: Option<u32>,
+        interactive: bool,
+        max_height: Option<f32>,
+        caption: Option<String>,
+        on_click: Option<EventTarget>,
+    },
+    VectorCanvas {
+        width: Option<f32>,
+        height: f32,
+        shapes: Vec<VectorShape>,
+    },
+    Button {
+        id: String,
+        label: Option<String>,
+        icon: Option<IconToken>,
+        tooltip: Option<String>,
+        primary: bool,
+        active: bool,
+        disabled: bool,
+        action: EventTarget,
+    },
+    Input {
+        id: String,
+        value: String,
+        placeholder: String,
+        on_change: Option<EventTarget>,
+        on_submit: Option<EventTarget>,
+    },
+    Badge {
+        text: String,
+        tone: UiTone,
+    },
+    Icon {
+        icon: IconToken,
+        size: f32,
+        tone: UiTone,
+    },
+    Divider,
+    EmbeddedPreview {
+        slot_id: String,
+        target: EmbeddedTarget,
+        title_override: Option<String>,
+    },
+    WebFrame {
+        id: String,
+        source: WebFrameSource,
+        checkerboard_bg: bool,
+        wait_ipc_ready: bool,
+    },
+}
+
+impl UiNode {
+    pub fn column(children: Vec<UiNode>) -> Self {
+        Self::Stack {
+            direction: Direction::Column,
+            gap: 8.0,
+            padding: 0.0,
+            align: Align::Stretch,
+            justify: Justify::Start,
+            surface: SurfaceStyle::None,
+            border: false,
+            rounded: false,
+            fill: false,
+            max_width: None,
+            children,
+        }
+    }
+
+    pub fn row(children: Vec<UiNode>) -> Self {
+        Self::Stack {
+            direction: Direction::Row,
+            gap: 8.0,
+            padding: 0.0,
+            align: Align::Center,
+            justify: Justify::Start,
+            surface: SurfaceStyle::None,
+            border: false,
+            rounded: false,
+            fill: false,
+            max_width: None,
+            children,
+        }
+    }
+
+    pub fn text(text: impl Into<String>) -> Self {
+        Self::Text {
+            text: text.into(),
+            size: TextSize::Sm,
+            weight: TextWeight::Normal,
+            tone: UiTone::Default,
+            monospace: false,
+            font_family: None,
+            selectable: false,
+            truncate: false,
+        }
+    }
+
+    pub fn muted_text(text: impl Into<String>) -> Self {
+        Self::Text {
+            text: text.into(),
+            size: TextSize::Xs,
+            weight: TextWeight::Normal,
+            tone: UiTone::Muted,
+            monospace: false,
+            font_family: None,
+            selectable: false,
+            truncate: true,
+        }
+    }
+
+    /// Finds the primary `VirtualText` node in this UI tree (if any), used generically by host
+    /// chrome/search/transform/GoToLine utilities without knowing any plugin format.
+    pub fn find_virtual_text(&self) -> Option<(&str, &str, Option<&str>, &str)> {
+        match self {
+            Self::VirtualText {
+                id,
+                content,
+                language,
+                file_name,
+                ..
+            } => Some((
+                id.as_str(),
+                content.as_str(),
+                language.as_deref(),
+                file_name.as_str(),
+            )),
+            Self::Stack { children, .. } => children.iter().find_map(Self::find_virtual_text),
+            Self::Scroll { child, .. } => child.find_virtual_text(),
+            Self::Split { left, right, .. } => right
+                .find_virtual_text()
+                .or_else(|| left.find_virtual_text()),
+            Self::Tabs { active, tabs, .. } => tabs
+                .iter()
+                .find(|t| &t.id == active)
+                .or_else(|| tabs.first())
+                .and_then(|t| t.body.find_virtual_text()),
+            _ => None,
+        }
+    }
+}
+
+/// Unified, format-blind UI document returned by any Glimpse v2 plugin (`Open` / `Dispatch`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PluginView {
+    pub title: String,
+    pub subtitle: Option<String>,
+    pub plugin_id: String,
+    pub title_icon: Option<IconToken>,
+    /// Opaque plugin-owned state string echoed back on `Dispatch` events so plugins stay stateless
+    /// across worker restarts and WASM invocations.
+    pub session_state: Option<String>,
+    pub header_items: Vec<HeaderItem>,
+    pub status_items: Vec<StatusItem>,
+    pub context_menu: Vec<ContextMenuItem>,
+    pub left_sidebar: Option<SidebarSlot>,
+    pub inspector_sections: Vec<InspectorSection>,
+    pub font_assets: Vec<FontAsset>,
+    pub body: UiNode,
+    /// Optional redirect path (e.g. `.lnk` shortcut transparently opening its target).
+    pub redirect_path: Option<PathBuf>,
+    pub default_copy: Option<DefaultCopy>,
+    /// Binary attachments keyed by `blob_id`; detached into zero-copy sidecar frames over C-ABI/IPC.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub blobs: HashMap<String, Vec<u8>>,
+}
+
+impl PluginView {
+    pub fn new(plugin_id: impl Into<String>, title: impl Into<String>, body: UiNode) -> Self {
+        Self {
+            title: title.into(),
+            subtitle: None,
+            plugin_id: plugin_id.into(),
+            title_icon: None,
+            session_state: None,
+            header_items: Vec::new(),
+            status_items: Vec::new(),
+            context_menu: Vec::new(),
+            left_sidebar: None,
+            inspector_sections: Vec::new(),
+            font_assets: Vec::new(),
+            body,
+            redirect_path: None,
+            default_copy: None,
+            blobs: HashMap::new(),
+        }
+    }
+
+    /// Detaches all binary attachments from [`Self::blobs`] in deterministic key order for
+    /// zero-copy sidecar framing over C-ABI v2 and Worker IPC.
+    pub fn detach_blobs(&mut self) -> Vec<(String, Vec<u8>)> {
+        if self.blobs.is_empty() {
+            return Vec::new();
+        }
+        let mut pairs: Vec<(String, Vec<u8>)> = self.blobs.drain().collect();
+        pairs.sort_by(|a, b| a.0.cmp(&b.0));
+        pairs
+    }
+
+    /// Reattaches raw binary sidecar attachments into [`Self::blobs`].
+    pub fn reattach_blobs(&mut self, blobs: Vec<(String, Vec<u8>)>) {
+        self.blobs.clear();
+        self.blobs.reserve(blobs.len());
+        for (key, bytes) in blobs {
+            self.blobs.insert(key, bytes);
+        }
+    }
+}
+
+/// Builds the built-in universal Hex / info fallback [`PluginView`] for unknown binary files or
+/// directories when no format plugin is installed.
+pub fn build_hex_fallback_view(probe: &FileProbe, cancel: &CancelToken) -> Result<PluginView> {
+    if probe.is_dir {
+        let mut card_children = vec![
+            UiNode::Text {
+                text: probe.file_name.clone(),
+                size: TextSize::Lg,
+                weight: TextWeight::Semibold,
+                tone: UiTone::Default,
+                monospace: false,
+                font_family: None,
+                selectable: false,
+                truncate: true,
+            },
+            UiNode::Text {
+                text: "Install a folder preview plugin to browse directory trees.".to_string(),
+                size: TextSize::Sm,
+                weight: TextWeight::Normal,
+                tone: UiTone::Muted,
+                monospace: false,
+                font_family: None,
+                selectable: false,
+                truncate: false,
+            },
+        ];
+        card_children.push(UiNode::Divider);
+        card_children.push(UiNode::Text {
+            text: probe.path.to_string_lossy().into_owned(),
+            size: TextSize::Xs,
+            weight: TextWeight::Normal,
+            tone: UiTone::Muted,
+            monospace: true,
+            font_family: None,
+            selectable: true,
+            truncate: false,
+        });
+
+        let body = UiNode::Stack {
+            direction: Direction::Column,
+            gap: 0.0,
+            padding: 24.0,
+            align: Align::Center,
+            justify: Justify::Center,
+            surface: SurfaceStyle::None,
+            border: false,
+            rounded: false,
+            fill: true,
+            max_width: None,
+            children: vec![UiNode::Stack {
+                direction: Direction::Column,
+                gap: 10.0,
+                padding: 20.0,
+                align: Align::Stretch,
+                justify: Justify::Start,
+                surface: SurfaceStyle::Card,
+                border: true,
+                rounded: true,
+                fill: false,
+                max_width: Some(500.0),
+                children: card_children,
+            }],
+        };
+
+        let mut view = PluginView::new("builtin.hex_fallback", probe.file_name.clone(), body);
+        view.subtitle = Some("Folder".to_string());
+        view.title_icon = Some(IconToken::Folder);
+        return Ok(view);
+    }
+
+    let mut file = File::open(&probe.path)?;
+    let mut buf = vec![0u8; MAX_HEX_PREVIEW_BYTES.min(probe.file_size as usize)];
+    let n = file.read(&mut buf)?;
+    buf.truncate(n);
+
+    let mut content = String::with_capacity((n / 16 + 1) * 78);
+    for (row_idx, chunk) in buf.chunks(16).enumerate() {
+        if cancel.is_cancelled() {
+            anyhow::bail!("hex preview cancelled");
+        }
+        let offset = row_idx * 16;
+        let mut hex_col = String::with_capacity(48);
+        let mut ascii_col = String::with_capacity(16);
+        for (i, byte) in chunk.iter().enumerate() {
+            if i == 8 {
+                hex_col.push(' ');
+            }
+            use std::fmt::Write as _;
+            let _ = write!(&mut hex_col, "{byte:02X} ");
+            ascii_col.push(if byte.is_ascii_graphic() || *byte == b' ' {
+                *byte as char
+            } else {
+                '.'
+            });
+        }
+        if !content.is_empty() {
+            content.push('\n');
+        }
+        use std::fmt::Write as _;
+        let _ = write!(&mut content, "{offset:08X}  {hex_col:<49}  |{ascii_col}|");
+    }
+
+    let body = UiNode::VirtualText {
+        id: "hex-dump".to_string(),
+        content: content.clone(),
+        language: None,
+        file_name: probe.file_name.clone(),
+        highlighted_lines: None,
+        show_line_numbers: false,
+        allow_word_wrap: false,
+        allow_minimap: false,
+        highlight_capability: None,
+    };
+
+    let mut view = PluginView::new("builtin.hex_fallback", probe.file_name.clone(), body);
+    view.subtitle = Some(format!(
+        "{} · {}",
+        probe.mime.as_deref().unwrap_or("Binary / Unknown"),
+        format_bytes(probe.file_size)
+    ));
+    view.status_items.push(StatusItem::left(
+        "hex-summary",
+        format!(
+            "Hex · {} / {}",
+            format_bytes(n as u64),
+            format_bytes(probe.file_size)
+        ),
+    ));
+    view.default_copy = Some(DefaultCopy::Text {
+        text: content,
+        toast: None,
+    });
+    Ok(view)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detaches_and_reattaches_blobs_cleanly() {
+        let mut view = PluginView::new("test.plugin", "demo.png", UiNode::text("ok"));
+        view.blobs.insert("b2".into(), vec![4, 5, 6]);
+        view.blobs.insert("b1".into(), vec![1, 2, 3]);
+
+        let detached = view.detach_blobs();
+        assert!(view.blobs.is_empty());
+        assert_eq!(detached.len(), 2);
+        assert_eq!(detached[0].0, "b1");
+        assert_eq!(detached[1].0, "b2");
+
+        view.reattach_blobs(detached);
+        assert_eq!(view.blobs.get("b1").unwrap(), &vec![1, 2, 3]);
+        assert_eq!(view.blobs.get("b2").unwrap(), &vec![4, 5, 6]);
+    }
+}

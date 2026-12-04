@@ -4,7 +4,6 @@ members = [
     "crates/glimpse-core",
     "crates/glimpse-ipc",
     "crates/glimpse-decoders",
-    "crates/glimpse-highlight",
     "crates/glimpse-plugin",
     "crates/glimpse-plugin-sdk",
     "crates/glimpse-platform",
@@ -32,7 +31,6 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 infer = "0.19"
 clap = { version = "4.5", features = ["derive"] }
 regex = "1"
-two-face = { version = "0.5", default-features = false, features = ["syntect-default-fancy"] }
 gpui-kit = { version = "0.12.0", default-features = false, features = ["gpui-fast", "component", "assets", "x11", "web-threads"] }
 
 # Microkernel plugin host & packaging
@@ -71,7 +69,6 @@ windows-core = "0.61"
 glimpse-core = { path = "crates/glimpse-core" }
 glimpse-ipc = { path = "crates/glimpse-ipc" }
 glimpse-decoders = { path = "crates/glimpse-decoders" }
-glimpse-highlight = { path = "crates/glimpse-highlight" }
 glimpse-plugin = { path = "crates/glimpse-plugin" }
 glimpse-plugin-sdk = { path = "crates/glimpse-plugin-sdk" }
 glimpse-platform = { path = "crates/glimpse-platform" }

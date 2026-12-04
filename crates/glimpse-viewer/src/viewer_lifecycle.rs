@@ -1,6 +1,5 @@
 use std::{
     collections::HashMap,
-    fs,
     path::PathBuf,
     sync::{
         Arc,
@@ -10,7 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use glimpse_core::{AppConfig, Locale, PreviewBody, PreviewCache};
+use glimpse_core::{AppConfig, Locale, PreviewCache, WebFrameSource};
 use glimpse_ipc::DaemonCommand;
 use glimpse_platform::{PlatformBridge, native_platform};
 use gpui_kit::{
@@ -28,16 +27,11 @@ use crate::{
         AsyncIpcQueue, AsyncWakeSignal, extract_raw_window_handle, resolve_navigation_list,
     },
     state::{
-        ContainerTreeState, DocumentSurfaceState, GlimpseViewer, GoToLineState, PANE_ARCHIVE_TREE,
-        PANE_FOLDER_TREE, PANE_INSPECTOR, PANE_MD_TOC, PANE_PDF_NAV, PRELOADER_WORKER_IDLE_SECS,
-        PRIMARY_WORKER_IDLE_SECS, SearchState, SplitPreviewState, ViewerPreferences,
+        GlimpseViewer, GoToLineState, PANE_INSPECTOR, PRELOADER_WORKER_IDLE_SECS,
+        PRIMARY_WORKER_IDLE_SECS, SearchState, ViewSurfaceState, ViewerPreferences,
     },
-    views::{
-        SearchMatcher, SearchOptions,
-        html_view::HtmlViewMode,
-        pdf_view::{PDF_CARD_GAP_Y, PDF_VIEWPORT_PAD_Y, PdfNavTab, pdf_page_card_height},
-    },
-    webview::{NativeWebViewHost, WebViewTarget},
+    ui_runtime::{SearchMatcher, SearchOptions},
+    webview::{CHECKERBOARD_BG_RGBA, NativeWebViewHost, WebViewTarget, hsla_to_bg_rgba_and_hex},
     worker_client::WorkerClient,
 };
 
@@ -52,8 +46,6 @@ impl GlimpseViewer {
         cx: &mut Context<Self>,
     ) -> Self {
         let _ = glimpse_plugin::sync_bundled_plugins_default();
-        let formatter_caps =
-            glimpse_plugin::scan_formatter_capabilities(&glimpse_plugin::default_plugins_dir());
         let config = AppConfig::load();
         let locale = Locale::from_config_or_system(&config);
         let s = locale.strings();
@@ -80,15 +72,11 @@ impl GlimpseViewer {
 
         #[cfg(target_os = "windows")]
         {
-            // Always start hidden at alpha=0 with exact centered bounds; cold visible launches
-            // reveal atomically right after Frame 1 presents (eliminating the Mica flash).
             native_platform().configure_floating_overlay_hidden(
                 raw_hwnd,
                 prefs.topmost,
                 initial_rect,
             );
-            // Synchronize GPUI's cached viewport_size immediately after Win32 SetWindowPos /
-            // SWP_FRAMECHANGED so Frame 1 lays out to exact client bounds (zero right-edge clipping).
             window.bounds_changed(cx);
         }
         #[cfg(not(target_os = "windows"))]
@@ -142,27 +130,12 @@ impl GlimpseViewer {
             },
         );
 
-        let font_sample_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder(s.font_sample_placeholder));
-        let font_sub = cx.subscribe(&font_sample_input, |this, input, event: &InputEvent, cx| {
-            if input.read(cx).is_composing() {
-                this.last_ime_composing_at = Some(Instant::now());
-            }
-            if matches!(event, InputEvent::Change) {
-                this.font_custom_sample = input.read(cx).value().to_string();
-                cx.notify();
-            }
-        });
-
         let (remote_img_tx, remote_img_rx) = mpsc::channel();
+        let (hl_tx, hl_rx) = mpsc::channel();
         let (paths, current_index) = resolve_navigation_list(initial_paths);
 
         let mut pane_widths = HashMap::new();
-        pane_widths.insert(PANE_FOLDER_TREE, 248.0);
-        pane_widths.insert(PANE_ARCHIVE_TREE, 256.0);
-        pane_widths.insert(PANE_MD_TOC, 214.0);
-        pane_widths.insert(PANE_PDF_NAV, 188.0);
-        pane_widths.insert(PANE_INSPECTOR, 260.0);
+        pane_widths.insert(PANE_INSPECTOR.to_string(), 260.0);
 
         let mut viewer = Self {
             focus_handle,
@@ -171,7 +144,6 @@ impl GlimpseViewer {
             worker,
             preloader_worker,
             cache,
-            formatter_caps,
             serve_mode,
             visible: !hidden_mode,
             in_file_manager,
@@ -191,12 +163,11 @@ impl GlimpseViewer {
             maintenance_wake: maintenance_wake.clone(),
             paths,
             current_index,
-            document: None,
+            view: None,
             loading_target: None,
             fast_preview_path: None,
-            surface: DocumentSurfaceState::default(),
-            split: SplitPreviewState::default(),
-            container: ContainerTreeState::default(),
+            surface: ViewSurfaceState::default(),
+            embedded: None,
             search: SearchState {
                 show: false,
                 input: search_input,
@@ -214,17 +185,17 @@ impl GlimpseViewer {
             webview: NativeWebViewHost::new(),
             remote_img_tx,
             remote_img_rx,
+            hl_tx,
+            hl_rx,
             pane_widths,
             active_resize: None,
             inspector_scroll_handle: ScrollHandle::new(),
             registered_fonts: Default::default(),
-            font_sample_input,
-            font_custom_sample: String::new(),
             last_ime_composing_at: None,
             status_notice: None,
             error_info: None,
             error_scroll_handle: ScrollHandle::new(),
-            _subscriptions: vec![search_sub, goto_line_sub, font_sub],
+            _subscriptions: vec![search_sub, goto_line_sub],
         };
 
         if !hidden_mode {
@@ -242,7 +213,6 @@ impl GlimpseViewer {
             }
         }
 
-        // Trim cold initialization working set right after hidden pre-warm settles.
         if hidden_mode {
             cx.spawn_in(window, async move |weak_self, cx| {
                 cx.background_executor()
@@ -275,9 +245,9 @@ impl GlimpseViewer {
         }
 
         // 2. Adaptive UI maintenance loop:
-        //    - 16ms during active scrolling, WebView layout sync, or in-flight remote images
-        //    - 50ms when stationary on virtualized text/PDF views (snaps back to 16ms on scroll delta)
-        //    - 250ms on static visible views (Image, Font, Audio, Table, Hex, Folder, Archive)
+        //    - 16ms during active scrolling, WebFrame layout sync, or pending remote/highlight tasks
+        //    - 50ms when stationary on virtualized views (snaps back to 16ms on scroll delta)
+        //    - 250ms on static visible views
         //    - 500ms while hidden ONLY when awaiting WebView idle reap or optional idle_exit_secs
         //    - PARKED INDEFINITELY (0 timers, 0% CPU) while hidden in resident standby!
         cx.spawn_in(window, async move |weak_self, cx| {
@@ -295,12 +265,9 @@ impl GlimpseViewer {
 
                 let tick = weak_self
                     .update_in(cx, |this, window, cx| {
-                        this.poll_remote_images(cx);
+                        this.poll_background_results(cx);
                         this.sync_scroll_visuals(cx);
                         this.sync_native_webview(window, cx);
-                        if this.webview.take_svg_zoom_dirty() {
-                            cx.notify();
-                        }
                         if this.webview.reap_if_idle(Duration::from_secs(60)) {
                             native_platform().trim_working_set();
                         }
@@ -320,29 +287,47 @@ impl GlimpseViewer {
         viewer
     }
 
-    /// Computes the optimal UI maintenance timer cadence for the current view state so static
-    /// views avoid wasteful 60Hz wakeups while hidden resident standby sleeps with 0 timers / 0% CPU.
     fn maintenance_interval(&self) -> Option<Duration> {
         if !self.visible {
             let needs_hidden_timer = self.webview.has_instance()
                 || (self.serve_mode && self.idle_exit_secs > 0 && !self.prefs.pinned);
             return needs_hidden_timer.then_some(Duration::from_millis(500));
         }
-        if self.surface.rich.pending_remote_images > 0
+
+        let has_inflight_hl = self
+            .surface
+            .virtual_texts
+            .values()
+            .any(|v| !v.viewport_hl_inflight.is_empty())
+            || self.embedded.as_ref().is_some_and(|e| {
+                e.surface
+                    .virtual_texts
+                    .values()
+                    .any(|v| !v.viewport_hl_inflight.is_empty())
+            });
+        let has_pending_remote = self.surface.pending_remote_images > 0
+            || self
+                .embedded
+                .as_ref()
+                .is_some_and(|e| e.surface.pending_remote_images > 0);
+        let has_webframe = self.active_surface().active_webframe.is_some();
+
+        if has_inflight_hl
+            || has_pending_remote
+            || has_webframe
             || self.webview.is_visible()
             || self.webview.is_pending_reveal()
-            || self.surface.image.use_webview_svg
         {
             return Some(Duration::from_millis(16));
         }
-        let active_doc = self.active_doc();
-        let needs_scroll_sync = active_doc.is_some_and(|doc| {
-            self.active_source_text(doc).is_some()
-                || matches!(doc.body, PreviewBody::Pdf { .. })
-                || (matches!(doc.body, PreviewBody::Html { .. })
-                    && self.surface.rich.html_mode == HtmlViewMode::WebView)
-        });
-        if needs_scroll_sync {
+
+        let has_virtual_scroll = !self.surface.virtual_texts.is_empty()
+            || !self.surface.scroll_handles.is_empty()
+            || self.embedded.as_ref().is_some_and(|e| {
+                !e.surface.virtual_texts.is_empty() || !e.surface.scroll_handles.is_empty()
+            });
+
+        if has_virtual_scroll {
             let recently_scrolled = self
                 .last_scroll_activity
                 .is_some_and(|t| t.elapsed() < Duration::from_millis(450));
@@ -356,10 +341,12 @@ impl GlimpseViewer {
         }
     }
 
-    pub fn pane_width(&self, id: &'static str, default_w: f32) -> f32 {
+    pub fn pane_width(&self, id: &str, default_w: f32) -> f32 {
         self.pane_widths.get(id).copied().unwrap_or(default_w)
     }
 
+    /// Synchronizes the optional on-demand child WebView strictly when the active surface contains
+    /// a `UiNode::WebFrame`. Zero WebView process is ever launched for pure GPUI views.
     pub fn sync_native_webview(&mut self, window: &Window, cx: &App) {
         if !self.visible || self.surface.lightbox.is_some() {
             if self.webview.is_visible() || self.webview.is_pending_reveal() {
@@ -368,63 +355,35 @@ impl GlimpseViewer {
             return;
         }
 
-        let (theme_bg_rgba, _) = crate::webview::hsla_to_bg_rgba_and_hex(cx.theme().background);
-
-        // 1. Lossless vector SVG interactive browser stage (all standalone `.svg` previews)
-        if self.surface.image.use_webview_svg
-            && matches!(
-                self.active_doc().map(|d| &d.body),
-                Some(PreviewBody::Image { .. })
-            )
-        {
-            if let (Some(bounds), Some(html)) = (
-                self.surface.image.stage.bounds.get(),
-                self.surface.image.webview_svg_html.as_ref(),
-            ) {
-                let target = WebViewTarget::SvgHtml(html.clone());
-                let bg_rgba = if self.prefs.image_checkerboard {
-                    crate::webview::CHECKERBOARD_BG_RGBA
-                } else {
-                    theme_bg_rgba
-                };
-                self.webview.sync(window, Some(&target), bounds, bg_rgba);
-            }
-            return;
-        }
-
-        // 2. HTML / MHTML / .url WebView mode
-        let should_show_html = self.surface.rich.html_mode == HtmlViewMode::WebView
-            && matches!(
-                self.active_doc().map(|d| &d.body),
-                Some(PreviewBody::Html { .. })
-            );
-
-        if !should_show_html {
+        let active_surf = self.active_surface();
+        let Some(frame) = active_surf.active_webframe.clone() else {
             if self.webview.is_visible() || self.webview.is_pending_reveal() {
                 self.webview.hide();
             }
             return;
-        }
+        };
 
-        let Some(bounds) = self.surface.rich.webview_bounds.get() else {
+        let Some(bounds) = active_surf.webview_bounds.get() else {
             return;
         };
 
-        let target = match self.active_doc().map(|d| &d.body) {
-            Some(PreviewBody::Html {
-                link_url: Some(url),
-                ..
-            }) => Some(WebViewTarget::Url(url.clone())),
-            Some(PreviewBody::Html {
-                source_path: Some(path),
-                ..
-            }) => Some(WebViewTarget::LocalFile(path.clone())),
-            Some(PreviewBody::Html { raw_html, .. }) => Some(WebViewTarget::Html(raw_html.clone())),
-            _ => None,
+        let (theme_bg_rgba, _) = hsla_to_bg_rgba_and_hex(cx.theme().background);
+        let bg_rgba = if frame.checkerboard_bg {
+            CHECKERBOARD_BG_RGBA
+        } else {
+            theme_bg_rgba
         };
 
-        self.webview
-            .sync(window, target.as_ref(), bounds, theme_bg_rgba);
+        let target = match frame.source {
+            WebFrameSource::Url { url } => WebViewTarget::Url(url),
+            WebFrameSource::LocalFile { path } => WebViewTarget::LocalFile(path),
+            WebFrameSource::Html { html } => WebViewTarget::Html {
+                html,
+                wait_ipc_ready: frame.wait_ipc_ready,
+            },
+        };
+
+        self.webview.sync(window, Some(&target), bounds, bg_rgba);
     }
 
     pub fn handle_daemon_command(
@@ -508,9 +467,6 @@ impl GlimpseViewer {
                 self.goto_line.input.update(cx, |input, cx| {
                     input.set_placeholder(s.goto_line_placeholder, window, cx);
                 });
-                self.font_sample_input.update(cx, |input, cx| {
-                    input.set_placeholder(s.font_sample_placeholder, window, cx);
-                });
                 self.status_notice = Some(format!(
                     "{} {}",
                     s.toast_language_switched,
@@ -537,7 +493,7 @@ impl GlimpseViewer {
                 self.worker.shutdown();
                 self.preloader_worker.shutdown();
                 self.webview.destroy();
-                self.clear_split_preview();
+                self.clear_embedded_slot(Some(window), cx);
                 self.maintenance_wake.notify();
                 cx.quit();
                 false
@@ -549,8 +505,6 @@ impl GlimpseViewer {
         if !self.serve_mode || self.visible || self.prefs.pinned || self.idle_exit_secs == 0 {
             return true;
         }
-        // Self-healing check while hidden (once per 500ms, zero-COM): if focus already left
-        // Explorer/Desktop without a daemon transition, begin the idle reclaim countdown.
         if self.in_file_manager && !native_platform().is_foreground_file_manager() {
             self.in_file_manager = false;
             self.idle_since = Some(Instant::now());
@@ -568,7 +522,7 @@ impl GlimpseViewer {
             self.worker.shutdown();
             self.preloader_worker.shutdown();
             self.webview.destroy();
-            self.clear_split_preview();
+            self.clear_embedded_slot(None, cx);
             self.cache.clear();
             cx.quit();
             return false;
@@ -583,16 +537,12 @@ impl GlimpseViewer {
         cx: &mut Context<Self>,
     ) {
         let was_hidden = !self.visible;
-        if was_hidden {
-            self.formatter_caps =
-                glimpse_plugin::scan_formatter_capabilities(&glimpse_plugin::default_plugins_dir());
-        }
         self.reveal_generation = self.reveal_generation.wrapping_add(1);
         let reveal_gen = self.reveal_generation;
         self.pending_hide_gen = None;
 
         self.webview.hide();
-        self.clear_split_preview();
+        self.clear_embedded_slot(Some(window), cx);
         let (paths, current_index) = resolve_navigation_list(incoming_paths);
         self.paths = paths;
         self.current_index = current_index;
@@ -615,8 +565,6 @@ impl GlimpseViewer {
         self.maintenance_wake.notify();
 
         if was_hidden {
-            // Show window at alpha=0 first; `Render::render` arms a single post-present reveal
-            // callback so frame 1 of the new document is guaranteed drawn before alpha=255.
             self.pending_reveal_gen = Some(reveal_gen);
             native_platform().show_overlay_prepare_transparent(self.raw_hwnd, self.prefs.topmost);
             window.bounds_changed(cx);
@@ -641,11 +589,10 @@ impl GlimpseViewer {
         self.webview.hide();
         self.loading_target = None;
         self.fast_preview_path = None;
-        self.clear_split_preview();
-        self.container = ContainerTreeState::default();
+        self.clear_embedded_slot(Some(window), cx);
         self.cache.clear();
         self.release_surface_images(window, cx);
-        self.surface = DocumentSurfaceState::default();
+        self.surface = ViewSurfaceState::default();
         self.paths = Vec::new();
         self.current_index = 0;
         self.search.show = false;
@@ -661,7 +608,7 @@ impl GlimpseViewer {
         TextSelection::clear(window, cx);
 
         if self.serve_mode {
-            self.document = None;
+            self.view = None;
             self.error_info = None;
             self.status_notice = None;
             self.visible = false;
@@ -671,8 +618,6 @@ impl GlimpseViewer {
                 Some(Instant::now())
             };
             self.pending_hide_gen = Some(reveal_gen);
-            // Hide pixels immediately (alpha=0); `Render::render` paints 1 spotless blank frame
-            // and arms `hide_overlay` right after present so DWM holds zero stale pixels.
             native_platform().hide_overlay_prepare(self.raw_hwnd);
             if self.webview.has_instance() || self.idle_exit_secs > 0 {
                 self.maintenance_wake.notify();
@@ -687,122 +632,54 @@ impl GlimpseViewer {
         }
     }
 
-    pub fn clear_split_preview(&mut self) {
-        self.split.decode_generation = self.split.decode_generation.wrapping_add(1);
-        self.webview.hide();
-        self.surface.lightbox = None;
-        self.split.doc = None;
-        self.split.selected_file = None;
-        self.split.selected_archive_entry = None;
-        if let Some(tmp) = self.split.temp_file.take() {
-            let _ = fs::remove_file(tmp);
-        }
-    }
-
-    pub fn close_split_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.split.doc.is_none() {
-            return;
-        }
-        self.clear_split_preview();
-        self.split.show_tree_sidebar = true;
-        if let Some(doc) = self.document.clone() {
-            window.set_window_title(&format!("Glimpse — {}", doc.title));
-            self.prepare_document_surfaces(
-                &doc,
-                self.current_path().cloned().as_deref(),
-                window,
-                cx,
-            );
-        }
-        cx.notify();
-    }
-
-    /// Synchronizes virtualized text window, Code Minimap slider, and PDF proportional thumbnail
-    /// viewport frame whenever the user scrolls, resizes, or drags a native scrollbar.
+    /// Synchronizes all virtualized `VirtualText` / `VirtualList` / `DataGrid` viewports whenever
+    /// scrolling or window resize changes their scroll offsets or bounds.
     pub fn sync_scroll_visuals(&mut self, cx: &mut Context<Self>) {
         if !self.visible {
             return;
         }
-        let Some(doc) = self.active_doc().cloned() else {
-            return;
-        };
-
-        if self.active_source_text(&doc).is_some() {
-            let cur_x: f32 = (-self.surface.text.scroll_handle.offset().x).into();
-            let max_x: f32 = self.surface.text.scroll_handle.max_offset().x.into();
-            let cur_y: f32 = (-self.surface.text.scroll_handle.offset().y).into();
-            let max_y: f32 = self.surface.text.scroll_handle.max_offset().y.into();
-            let bounds = self.surface.text.scroll_handle.bounds();
-            let vp_h: f32 = bounds.size.height.into();
-            let vp_w: f32 = bounds.size.width.into();
-            if (cur_x - self.surface.text.last_scroll_x).abs() > 0.5
-                || (max_x - self.surface.text.last_max_scroll_x).abs() > 0.5
-                || (cur_y - self.surface.text.last_scroll_y).abs() > 0.5
-                || (max_y - self.surface.text.last_max_scroll_y).abs() > 0.5
-                || (vp_h - self.surface.text.last_viewport_h).abs() > 0.5
-                || (vp_w - self.surface.text.last_viewport_w).abs() > 0.5
-            {
-                self.surface.text.last_scroll_x = cur_x;
-                self.surface.text.last_max_scroll_x = max_x;
-                self.surface.text.last_scroll_y = cur_y;
-                self.surface.text.last_max_scroll_y = max_y;
-                self.surface.text.last_viewport_h = vp_h;
-                self.surface.text.last_viewport_w = vp_w;
-                self.last_scroll_activity = Some(Instant::now());
-                cx.notify();
-            }
-            return;
+        let mut changed = sync_surface_virtual_texts(&mut self.surface);
+        if let Some(emb) = &mut self.embedded {
+            changed |= sync_surface_virtual_texts(&mut emb.surface);
         }
-
-        let PreviewBody::Pdf { pages, .. } = &doc.body else {
-            return;
-        };
-        if pages.is_empty() {
-            return;
+        if changed {
+            self.last_scroll_activity = Some(Instant::now());
+            cx.notify();
         }
-
-        let scroll_y: f32 = (-self.surface.pdf.scroll_handle.offset().y).into();
-        let nav_scroll_y: f32 = (-self.surface.pdf.nav_scroll_handle.offset().y).into();
-        let scroll_moved = (scroll_y - self.surface.pdf.last_scroll_y).abs() > 0.5;
-        let nav_moved = (nav_scroll_y - self.surface.pdf.last_nav_scroll_y).abs() > 0.5;
-        if !scroll_moved && !nav_moved {
-            return;
-        }
-        self.surface.pdf.last_scroll_y = scroll_y;
-        self.surface.pdf.last_nav_scroll_y = nav_scroll_y;
-        self.last_scroll_activity = Some(Instant::now());
-
-        if scroll_moved
-            && pages.len() > 1
-            && !self
-                .surface
-                .pdf
-                .programmatic_scroll_until
-                .is_some_and(|until| Instant::now() < until)
-        {
-            let vp_h: f32 = self.surface.pdf.scroll_handle.bounds().size.height.into();
-            let anchor_y = scroll_y.max(0.0) + (vp_h * 0.35).max(80.0);
-
-            let mut cursor_y = PDF_VIEWPORT_PAD_Y;
-            let mut detected = pages.len().saturating_sub(1);
-            for (idx, meta) in pages.iter().enumerate() {
-                let card_h = pdf_page_card_height(meta, self.surface.pdf.zoom_percent);
-                let card_bottom = cursor_y + card_h;
-                if anchor_y <= card_bottom + PDF_CARD_GAP_Y * 0.5 {
-                    detected = idx;
-                    break;
-                }
-                cursor_y = card_bottom + PDF_CARD_GAP_Y;
-            }
-
-            if detected != self.surface.pdf.active_page {
-                self.surface.pdf.active_page = detected;
-                if self.surface.pdf.show_nav && self.surface.pdf.nav_tab == PdfNavTab::Thumbnails {
-                    self.surface.pdf.nav_scroll_handle.scroll_to_item(detected);
-                }
-            }
-        }
-
-        cx.notify();
     }
+}
+
+fn sync_surface_virtual_texts(surface: &mut ViewSurfaceState) -> bool {
+    let mut changed = false;
+    let vt_ids: Vec<String> = surface.virtual_texts.keys().cloned().collect();
+    for id in vt_ids {
+        let Some(handle) = surface.scroll_handles.get(&id) else {
+            continue;
+        };
+        let cur_x: f32 = (-handle.offset().x).into();
+        let max_x: f32 = handle.max_offset().x.into();
+        let cur_y: f32 = (-handle.offset().y).into();
+        let max_y: f32 = handle.max_offset().y.into();
+        let bounds = handle.bounds();
+        let vp_h: f32 = bounds.size.height.into();
+        let vp_w: f32 = bounds.size.width.into();
+
+        if let Some(vt) = surface.virtual_texts.get_mut(&id)
+            && ((cur_x - vt.last_scroll_x).abs() > 0.5
+                || (max_x - vt.last_max_scroll_x).abs() > 0.5
+                || (cur_y - vt.last_scroll_y).abs() > 0.5
+                || (max_y - vt.last_max_scroll_y).abs() > 0.5
+                || (vp_h - vt.last_viewport_h).abs() > 0.5
+                || (vp_w - vt.last_viewport_w).abs() > 0.5)
+        {
+            vt.last_scroll_x = cur_x;
+            vt.last_max_scroll_x = max_x;
+            vt.last_scroll_y = cur_y;
+            vt.last_max_scroll_y = max_y;
+            vt.last_viewport_h = vp_h;
+            vt.last_viewport_w = vp_w;
+            changed = true;
+        }
+    }
+    changed
 }

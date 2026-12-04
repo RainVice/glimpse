@@ -9,12 +9,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::{FileProbe, PluginManifest, PluginRuntime, format_bytes};
 
-/// Official Glimpse core application repository URL.
+/// Core application repository URL used for host/viewer/worker bug reports.
 pub const CORE_REPO_URL: &str = "https://github.com/RainVice/glimpse";
-/// Official bundled plugins repository URL.
-pub const OFFICIAL_PLUGIN_REPO_URL: &str = "https://github.com/RainVice/glimpse-plugin";
-/// Manifest ID prefix reserved for official Glimpse plugins.
-pub const OFFICIAL_PLUGIN_ID_PREFIX: &str = "dev.glimpse.";
 
 /// Maximum characters placed inside a pre-filled GitHub New Issue URL body so
 /// OS URL launchers (Win32 `ShellExecuteW` / macOS `open`) and browsers never reject it.
@@ -54,37 +50,21 @@ impl ErrorSource {
     pub fn is_core(&self) -> bool {
         matches!(self, Self::Core { .. })
     }
-
-    pub fn is_official_plugin(&self) -> bool {
-        match self {
-            Self::Plugin { id, repository, .. } => {
-                if let Some(repo) = repository.as_deref().and_then(normalize_http_url) {
-                    return repo
-                        .trim_end_matches('/')
-                        .eq_ignore_ascii_case(OFFICIAL_PLUGIN_REPO_URL);
-                }
-                id.starts_with(OFFICIAL_PLUGIN_ID_PREFIX)
-            }
-            Self::Core { .. } => false,
-        }
-    }
 }
 
 /// Resolved destination repository for filing an issue about a [`PreviewErrorInfo`].
+/// Official and third-party plugins are treated identically via their declared `manifest.repository`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IssueTarget {
     CoreRepo {
         url: String,
     },
-    OfficialPluginRepo {
+    PluginRepo {
         url: String,
         plugin_id: String,
-    },
-    ThirdPartyRepo {
-        url: String,
         plugin_name: String,
     },
-    ThirdPartyNoRepo {
+    PluginNoRepo {
         plugin_id: String,
         plugin_name: String,
     },
@@ -93,10 +73,8 @@ pub enum IssueTarget {
 impl IssueTarget {
     pub fn repo_url(&self) -> Option<&str> {
         match self {
-            Self::CoreRepo { url }
-            | Self::OfficialPluginRepo { url, .. }
-            | Self::ThirdPartyRepo { url, .. } => Some(url.as_str()),
-            Self::ThirdPartyNoRepo { .. } => None,
+            Self::CoreRepo { url } | Self::PluginRepo { url, .. } => Some(url.as_str()),
+            Self::PluginNoRepo { .. } => None,
         }
     }
 }
@@ -245,24 +223,13 @@ impl PreviewErrorInfo {
                 ..
             } => {
                 if let Some(repo) = repository.as_deref().and_then(normalize_http_url) {
-                    if repo.eq_ignore_ascii_case(OFFICIAL_PLUGIN_REPO_URL) {
-                        return IssueTarget::OfficialPluginRepo {
-                            url: repo,
-                            plugin_id: id.clone(),
-                        };
-                    }
-                    return IssueTarget::ThirdPartyRepo {
+                    IssueTarget::PluginRepo {
                         url: repo,
-                        plugin_name: name.clone(),
-                    };
-                }
-                if id.starts_with(OFFICIAL_PLUGIN_ID_PREFIX) {
-                    IssueTarget::OfficialPluginRepo {
-                        url: OFFICIAL_PLUGIN_REPO_URL.to_string(),
                         plugin_id: id.clone(),
+                        plugin_name: name.clone(),
                     }
                 } else {
-                    IssueTarget::ThirdPartyNoRepo {
+                    IssueTarget::PluginNoRepo {
                         plugin_id: id.clone(),
                         plugin_name: name.clone(),
                     }
@@ -542,23 +509,24 @@ mod tests {
             version: "0.2.0".into(),
             description: String::new(),
             repository: repository.map(str::to_string),
-            kind: crate::PluginKind::Format,
-            priority: 60,
             runtime: PluginRuntime::Native,
             entry: "plugin.dll".into(),
             entry_windows: None,
             entry_macos: None,
-            extensions: vec!["demo".into()],
-            mime_prefixes: Vec::new(),
-            match_directories: false,
-            match_extensionless: false,
-            supports_archive_extract: false,
+            capabilities: vec![crate::CapabilityDecl {
+                name: crate::cap::PREVIEW_OPEN.into(),
+                priority: 60,
+                target: crate::TargetMatchKind::File,
+                extensions: vec!["demo".into()],
+                mime_prefixes: Vec::new(),
+                fallback: false,
+            }],
             permissions: Vec::new(),
         }
     }
 
     #[test]
-    fn routes_issues_to_core_official_plugin_and_third_party_repos() {
+    fn routes_issues_uniformly_via_declared_repository() {
         let core_err = PreviewErrorInfo::core("glimpse-viewer", "minimap panic", "stack trace");
         assert_eq!(
             core_err.issue_target(),
@@ -570,35 +538,17 @@ mod tests {
         assert!(core_url.starts_with("https://github.com/RainVice/glimpse/issues/new?title="));
         assert!(core_url.contains("&body="));
 
-        let official_manifest = sample_manifest("dev.glimpse.pdf", "PDF Viewer", None);
-        let official_err = PreviewErrorInfo::from_plugin(
-            &official_manifest,
-            "corrupt xref",
-            "pdfium error code 4",
-        );
-        assert_eq!(
-            official_err.issue_target(),
-            IssueTarget::OfficialPluginRepo {
-                url: OFFICIAL_PLUGIN_REPO_URL.to_string(),
-                plugin_id: "dev.glimpse.pdf".into(),
-            }
-        );
-        let official_url = official_err.issue_url().unwrap();
-        assert!(
-            official_url
-                .starts_with("https://github.com/RainVice/glimpse-plugin/issues/new?title=")
-        );
-
-        let third_party_with_repo = sample_manifest(
+        let plugin_with_repo = sample_manifest(
             "com.acme.cad",
             "Acme CAD",
             Some("https://github.com/acme/glimpse-cad.git/"),
         );
-        let tp_err = PreviewErrorInfo::from_plugin(&third_party_with_repo, "bad mesh", "eof");
+        let tp_err = PreviewErrorInfo::from_plugin(&plugin_with_repo, "bad mesh", "eof");
         assert_eq!(
             tp_err.issue_target(),
-            IssueTarget::ThirdPartyRepo {
+            IssueTarget::PluginRepo {
                 url: "https://github.com/acme/glimpse-cad".into(),
+                plugin_id: "com.acme.cad".into(),
                 plugin_name: "Acme CAD".into(),
             }
         );
@@ -609,11 +559,11 @@ mod tests {
                 .starts_with("https://github.com/acme/glimpse-cad/issues/new?title=")
         );
 
-        let third_party_no_repo = sample_manifest("com.acme.secret", "Secret Viewer", None);
-        let no_repo_err = PreviewErrorInfo::from_plugin(&third_party_no_repo, "boom", "trace");
+        let plugin_no_repo = sample_manifest("com.acme.secret", "Secret Viewer", None);
+        let no_repo_err = PreviewErrorInfo::from_plugin(&plugin_no_repo, "boom", "trace");
         assert_eq!(
             no_repo_err.issue_target(),
-            IssueTarget::ThirdPartyNoRepo {
+            IssueTarget::PluginNoRepo {
                 plugin_id: "com.acme.secret".into(),
                 plugin_name: "Secret Viewer".into(),
             }

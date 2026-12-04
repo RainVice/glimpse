@@ -1,105 +1,202 @@
 use std::{
+    ffi::c_void,
     io::{self, BufRead, Write},
     path::PathBuf,
     slice,
 };
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 pub use glimpse_core::{
-    ActionPlacement, ArchiveEntry, CancelToken, Decoder, DirectoryEntry, FileProbe,
-    ImageFormatKind, InlineSpan, MarkdownBlock, PdfOutlineItem, PdfPagePreview, PluginKind,
-    PluginManifest, PluginPermission, PluginRuntime, PreviewAction, PreviewBody, PreviewDocument,
-    PropertyItem, StyledSpan, TableSheet, format_bytes, priority,
+    Align, CancelToken, CapabilityDecl, ChromeContributeRequest, ChromeContributeResponse,
+    ContextMenuItem, Decoder, DefaultCopy, DetectLanguageRequest, DetectLanguageResponse,
+    Direction, EmbeddedTarget, EventTarget, FileProbe, FontAsset, GridCell, GridColumn, GridRow,
+    HeaderItem, HighlightRequest, HighlightResponse, HostEffect, IconToken, ImageFormatKind,
+    InlineSpan, InspectorExtractRequest, InspectorExtractResponse, InspectorField,
+    InspectorSection, Justify, ListItem, MediaSource, PluginManifest, PluginPermission,
+    PluginRuntime, PluginView, SegmentOption, SidebarSlot, StatusAlign, StatusItem, StyledSpan,
+    SurfaceStyle, TabItem, TableAlignment, TargetMatchKind, TextSize, TextTransformRequest,
+    TextTransformResponse, TextWeight, UiNode, UiTone, VectorShape, WebFrameSource, cap,
+    format_bytes, format_epoch_utc, parse_svg_dimensions, parse_svg_viewbox, priority,
+    resolve_local_asset_path, spans_plain_text, svg_requires_browser_renderer,
 };
 
-/// C-ABI version exported by `runtime = "native"` (`.dll` / `.dylib`) plugins.
-pub const GLIMPSE_NATIVE_ABI_VERSION: u32 = 1;
+/// C-ABI version exported by `runtime = "native"` (`.dll` / `.dylib` / `.so`) plugins.
+/// v2 adds `HostVTable` cross-plugin capability callbacks and generic `PluginView` blob sidecars.
+pub const GLIMPSE_NATIVE_ABI_VERSION: u32 = 2;
 
 const MAX_NATIVE_JSON_BYTES: usize = 32 * 1024 * 1024;
 const MAX_NATIVE_TOTAL_BLOB_BYTES: usize = 256 * 1024 * 1024;
 const MAX_NATIVE_BLOB_COUNT: usize = 1024;
+const MAX_NATIVE_KEY_BYTES: usize = 4096;
 
-/// Request payload sent by the host to a plugin.
+/// Universal 3-method request payload sent by the host to any Glimpse v2 plugin.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "method", rename_all = "snake_case")]
 pub enum PluginRequest {
-    RenderFormat {
+    /// Open a filesystem target and return a declarative [`PluginView`].
+    Open {
         path: PathBuf,
         extension: Option<String>,
         mime: Option<String>,
+        is_dir: bool,
     },
-    InspectProperties {
+    /// Handle a UI interaction event (`Button`, `Segmented`, `Input`, `DataGrid` sort, `ListItem`, etc.).
+    Dispatch {
         path: PathBuf,
+        session_state: Option<String>,
+        event_id: String,
+        payload: Option<String>,
     },
-    RunAction {
-        action_id: String,
-        path: PathBuf,
-    },
-    ExtractEntry {
-        archive_path: PathBuf,
-        entry_path: String,
-    },
-    FormatSource {
-        content: String,
-        language_hint: Option<String>,
-        file_name: String,
+    /// Serve a stateless shared capability called by the host OR another plugin via the Capability Bus.
+    InvokeCapability {
+        capability: String,
+        payload: serde_json::Value,
     },
 }
 
-/// Response payload returned by a plugin to the host.
+/// Universal response payload returned by any Glimpse v2 plugin.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum PluginResponse {
-    Document { document: Box<PreviewDocument> },
-    Properties { properties: Vec<PropertyItem> },
-    ExtractedFile { temp_path: PathBuf },
-    FormattedSource { content: String },
+    /// Full declarative UI view replacement (for `Open` or stateful `Dispatch`).
+    View { view: Box<PluginView> },
+    /// Lightweight effect-only response (for `Dispatch` events that only trigger host effects).
+    Effects {
+        effects: Vec<HostEffect>,
+        session_state: Option<String>,
+    },
+    /// JSON payload returned for `InvokeCapability`.
+    Capability { payload: serde_json::Value },
+    /// Structured plugin error message (attributed to this plugin in the Error Diagnostic Panel).
     Error { message: String },
 }
 
-/// Standard `RenderFormat` request dispatcher for any [`Decoder`] implementation.
-pub fn dispatch_decoder_request<D: Decoder>(decoder: &D, req: PluginRequest) -> PluginResponse {
-    match req {
-        PluginRequest::RenderFormat { path, .. } => {
-            let probe = match FileProbe::from_path(&path) {
-                Ok(p) => p,
-                Err(err) => {
-                    return PluginResponse::Error {
-                        message: err.to_string(),
-                    };
-                }
-            };
-            if !decoder.can_handle(&probe) {
-                return PluginResponse::Error {
-                    message: format!("plugin `{}` cannot handle target", decoder.id()),
-                };
-            }
-            match decoder.decode(&probe, &CancelToken::new()) {
-                Ok(doc) => PluginResponse::Document {
-                    document: Box::new(doc),
-                },
-                Err(err) => PluginResponse::Error {
-                    message: err.to_string(),
-                },
+/// C-ABI v2 host callback table supplied to native plugins so any plugin can call shared
+/// capabilities provided by other installed plugins inside `glimpse-worker`.
+#[repr(C)]
+pub struct HostVTable {
+    pub ctx: *mut c_void,
+    /// Invokes a shared capability by name.
+    /// Return codes:
+    /// - `0`: success (`*out_ptr`/`*out_len` holds UTF-8 JSON response)
+    /// - `1`: no installed plugin provides this capability (not available)
+    /// - `< 0`: error (`*out_ptr`/`*out_len` optionally holds UTF-8 error message)
+    pub call_capability: unsafe extern "C" fn(
+        ctx: *mut c_void,
+        cap_ptr: *const u8,
+        cap_len: usize,
+        req_ptr: *const u8,
+        req_len: usize,
+        out_ptr: *mut *mut u8,
+        out_len: *mut usize,
+    ) -> i32,
+    /// Returns `1` if at least one enabled plugin provides `capability`, else `0`.
+    pub has_capability:
+        unsafe extern "C" fn(ctx: *mut c_void, cap_ptr: *const u8, cap_len: usize) -> i32,
+    /// Releases a buffer allocated by `call_capability`.
+    pub free_buf: unsafe extern "C" fn(ctx: *mut c_void, ptr: *mut u8, len: usize),
+}
+
+/// Safe ergonomic wrapper around [`HostVTable`] passed into every v2 plugin handler.
+pub struct HostBridge<'a> {
+    vtable: Option<&'a HostVTable>,
+}
+
+impl<'a> HostBridge<'a> {
+    /// No-op host bridge useful for standalone unit tests where no external capabilities are loaded.
+    pub const fn noop() -> Self {
+        Self { vtable: None }
+    }
+
+    /// # Safety
+    /// `vtable` must either be null or point to a valid [`HostVTable`] alive for `'a`.
+    pub unsafe fn from_raw(vtable: *const HostVTable) -> Self {
+        Self {
+            vtable: unsafe { vtable.as_ref() },
+        }
+    }
+
+    /// Returns `true` when at least one enabled plugin provides `capability`.
+    pub fn has_capability(&self, capability: &str) -> bool {
+        let Some(vt) = self.vtable else {
+            return false;
+        };
+        unsafe { (vt.has_capability)(vt.ctx, capability.as_ptr(), capability.len()) != 0 }
+    }
+
+    /// Calls a shared capability with raw JSON payload bytes.
+    /// Returns `Ok(None)` if no plugin provides `capability` (graceful degradation).
+    pub fn call_capability_raw(
+        &self,
+        capability: &str,
+        req_json: &[u8],
+    ) -> Result<Option<Vec<u8>>, String> {
+        let Some(vt) = self.vtable else {
+            return Ok(None);
+        };
+        let mut out_ptr: *mut u8 = std::ptr::null_mut();
+        let mut out_len: usize = 0;
+        let rc = unsafe {
+            (vt.call_capability)(
+                vt.ctx,
+                capability.as_ptr(),
+                capability.len(),
+                req_json.as_ptr(),
+                req_json.len(),
+                &mut out_ptr,
+                &mut out_len,
+            )
+        };
+        let bytes = if !out_ptr.is_null() && out_len > 0 {
+            let slice = unsafe { slice::from_raw_parts(out_ptr, out_len) };
+            let copied = slice.to_vec();
+            unsafe { (vt.free_buf)(vt.ctx, out_ptr, out_len) };
+            copied
+        } else {
+            Vec::new()
+        };
+        match rc {
+            0 => Ok(Some(bytes)),
+            1 => Ok(None),
+            _ => {
+                let msg = String::from_utf8_lossy(&bytes).into_owned();
+                Err(if msg.is_empty() {
+                    format!("host capability `{capability}` failed (code {rc})")
+                } else {
+                    msg
+                })
             }
         }
-        _ => PluginResponse::Error {
-            message: "unsupported plugin request".to_string(),
-        },
+    }
+
+    /// Typed convenience helper invoking a shared capability via JSON DTOs.
+    pub fn call_capability<Req: Serialize, Resp: DeserializeOwned>(
+        &self,
+        capability: &str,
+        req: &Req,
+    ) -> Result<Option<Resp>, String> {
+        let req_bytes = serde_json::to_vec(req).map_err(|e| e.to_string())?;
+        let Some(resp_bytes) = self.call_capability_raw(capability, &req_bytes)? else {
+            return Ok(None);
+        };
+        let parsed = serde_json::from_slice::<Resp>(&resp_bytes)
+            .map_err(|e| format!("invalid response from capability `{capability}`: {e}"))?;
+        Ok(Some(parsed))
     }
 }
 
-/// Standard stdio entrypoint helper for Rust Subprocess JSON-RPC plugins.
+/// Standard stdio entrypoint helper for Subprocess JSON-RPC plugins.
 pub fn serve_subprocess_once<F>(handler: F) -> io::Result<()>
 where
-    F: FnOnce(PluginRequest) -> PluginResponse,
+    F: FnOnce(PluginRequest, &HostBridge<'_>) -> PluginResponse,
 {
     let stdin = io::stdin();
     let mut line = String::new();
     stdin.lock().read_line(&mut line)?;
+    let bridge = HostBridge::noop();
     let response = match serde_json::from_str::<PluginRequest>(line.trim()) {
-        Ok(req) => handler(req),
+        Ok(req) => handler(req, &bridge),
         Err(err) => PluginResponse::Error {
             message: format!("invalid PluginRequest JSON: {err}"),
         },
@@ -111,31 +208,34 @@ where
     stdout.flush()
 }
 
-/// Encodes a [`PluginResponse`] into Glimpse's fast binary C-ABI v1 wire format:
-/// `[u32 json_len][meta_json][u32 blob_count]([u32 blob_len][raw_bytes])*`
+/// Encodes a [`PluginResponse`] into Glimpse's binary C-ABI v2 wire format:
+/// `[u32 json_len][meta_json][u32 blob_count]([u32 key_len][key_utf8][u32 blob_len][raw_bytes])*`
 ///
-/// Heavy binary payloads are detached via [`PreviewDocument::detach_binary_blobs`] so zero
-/// base64 or JSON-array overhead is incurred across the C-ABI boundary.
+/// Binary attachments inside `PluginView.blobs` are detached automatically so zero base64 or JSON
+/// array inflation crosses the FFI boundary.
 pub fn encode_native_response(mut resp: PluginResponse) -> Result<Vec<u8>, serde_json::Error> {
     let blobs = match &mut resp {
-        PluginResponse::Document { document } => document.detach_binary_blobs(),
+        PluginResponse::View { view } => view.detach_blobs(),
         _ => Vec::new(),
     };
 
     let json = serde_json::to_vec(&resp)?;
-    let extra_bytes: usize = blobs.iter().map(|b| 4 + b.len()).sum();
+    let extra_bytes: usize = blobs.iter().map(|(k, v)| 8 + k.len() + v.len()).sum();
     let mut out = Vec::with_capacity(8 + json.len() + extra_bytes);
     out.extend_from_slice(&(json.len() as u32).to_le_bytes());
     out.extend_from_slice(&json);
     out.extend_from_slice(&(blobs.len() as u32).to_le_bytes());
-    for blob in blobs {
-        out.extend_from_slice(&(blob.len() as u32).to_le_bytes());
-        out.extend_from_slice(&blob);
+    for (key, bytes) in blobs {
+        let key_bytes = key.as_bytes();
+        out.extend_from_slice(&(key_bytes.len() as u32).to_le_bytes());
+        out.extend_from_slice(key_bytes);
+        out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+        out.extend_from_slice(&bytes);
     }
     Ok(out)
 }
 
-/// Decodes Glimpse's binary C-ABI v1 response wire format back into a [`PluginResponse`].
+/// Decodes Glimpse's binary C-ABI v2 response wire format back into a [`PluginResponse`].
 pub fn decode_native_response(bytes: &[u8]) -> Result<PluginResponse, String> {
     if bytes.len() < 8 {
         return Err("native plugin response truncated".to_string());
@@ -170,34 +270,49 @@ pub fn decode_native_response(bytes: &[u8]) -> Result<PluginResponse, String> {
     let mut total_blob_bytes = 0usize;
     for _ in 0..blob_count {
         if cursor + 4 > bytes.len() {
-            return Err("truncated blob header in native plugin response".to_string());
+            return Err("truncated blob key header in native plugin response".to_string());
         }
-        let len = u32::from_le_bytes([
+        let key_len = u32::from_le_bytes([
             bytes[cursor],
             bytes[cursor + 1],
             bytes[cursor + 2],
             bytes[cursor + 3],
         ]) as usize;
         cursor += 4;
-        total_blob_bytes = total_blob_bytes.saturating_add(len);
+        if key_len > MAX_NATIVE_KEY_BYTES || cursor + key_len + 4 > bytes.len() {
+            return Err("invalid blob key length in native plugin response".to_string());
+        }
+        let key = std::str::from_utf8(&bytes[cursor..cursor + key_len])
+            .map_err(|_| "non-UTF-8 blob key in native plugin response".to_string())?
+            .to_string();
+        cursor += key_len;
+
+        let val_len = u32::from_le_bytes([
+            bytes[cursor],
+            bytes[cursor + 1],
+            bytes[cursor + 2],
+            bytes[cursor + 3],
+        ]) as usize;
+        cursor += 4;
+        total_blob_bytes = total_blob_bytes.saturating_add(val_len);
         if total_blob_bytes > MAX_NATIVE_TOTAL_BLOB_BYTES {
             return Err(format!(
                 "native plugin total blob size {total_blob_bytes} exceeds limit ({MAX_NATIVE_TOTAL_BLOB_BYTES})"
             ));
         }
         let end = cursor
-            .checked_add(len)
+            .checked_add(val_len)
             .filter(|&e| e <= bytes.len())
             .ok_or_else(|| "truncated blob body in native plugin response".to_string())?;
-        blobs.push(bytes[cursor..end].to_vec());
+        blobs.push((key, bytes[cursor..end].to_vec()));
         cursor = end;
     }
 
-    if let PluginResponse::Document { document } = &mut resp {
-        document.reattach_binary_blobs(blobs)?;
+    if let PluginResponse::View { view } = &mut resp {
+        view.reattach_blobs(blobs);
     } else if !blobs.is_empty() {
         return Err(format!(
-            "unexpected {} trailing blobs for non-document native plugin response",
+            "unexpected {} trailing blobs for non-view native plugin response",
             blobs.len()
         ));
     }
@@ -205,28 +320,30 @@ pub fn decode_native_response(bytes: &[u8]) -> Result<PluginResponse, String> {
     Ok(resp)
 }
 
-/// Core C-ABI entrypoint helper called by [`export_native_plugin!`].
+/// Core C-ABI v2 entrypoint helper called by [`export_native_plugin!`].
 ///
 /// # Safety
-/// `req_ptr` must point to `req_len` readable bytes; `out_ptr` and `out_len` must be valid
-/// writable pointers.
+/// `req_ptr` must point to `req_len` readable bytes; `host_vtable` must be null or valid;
+/// `out_ptr` and `out_len` must be valid writable pointers.
 pub unsafe fn handle_native_abi_call<F>(
     req_ptr: *const u8,
     req_len: usize,
+    host_vtable: *const HostVTable,
     out_ptr: *mut *mut u8,
     out_len: *mut usize,
     handler: F,
 ) -> i32
 where
-    F: FnOnce(PluginRequest) -> PluginResponse,
+    F: FnOnce(PluginRequest, &HostBridge<'_>) -> PluginResponse,
 {
     if req_ptr.is_null() || out_ptr.is_null() || out_len.is_null() {
         return -1;
     }
     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let req_bytes = unsafe { slice::from_raw_parts(req_ptr, req_len) };
+        let host = unsafe { HostBridge::from_raw(host_vtable) };
         let response = match serde_json::from_slice::<PluginRequest>(req_bytes) {
-            Ok(req) => handler(req),
+            Ok(req) => handler(req, &host),
             Err(err) => PluginResponse::Error {
                 message: format!("invalid native PluginRequest JSON: {err}"),
             },
@@ -263,10 +380,10 @@ pub unsafe fn free_native_payload(ptr: *mut u8, len: usize) {
     }
 }
 
-/// Exports the standard Glimpse Native C-ABI v1 symbols (`glimpse_plugin_abi_version`,
+/// Exports the standard Glimpse Native C-ABI v2 symbols (`glimpse_plugin_abi_version`,
 /// `glimpse_plugin_handle`, `glimpse_plugin_free`) from a `cdylib` plugin crate.
 ///
-/// Available to both official preinstalled plugins and third-party community plugins.
+/// Handler signature: `fn(PluginRequest, &HostBridge<'_>) -> PluginResponse`.
 #[macro_export]
 macro_rules! export_native_plugin {
     ($handler:path) => {
@@ -276,15 +393,25 @@ macro_rules! export_native_plugin {
         }
 
         /// # Safety
-        /// Called by the Glimpse plugin host across the C-ABI v1 boundary.
+        /// Called by the Glimpse plugin host across the C-ABI v2 boundary.
         #[unsafe(no_mangle)]
         pub unsafe extern "C" fn glimpse_plugin_handle(
             req_ptr: *const u8,
             req_len: usize,
+            host_vtable: *const $crate::HostVTable,
             out_ptr: *mut *mut u8,
             out_len: *mut usize,
         ) -> i32 {
-            unsafe { $crate::handle_native_abi_call(req_ptr, req_len, out_ptr, out_len, $handler) }
+            unsafe {
+                $crate::handle_native_abi_call(
+                    req_ptr,
+                    req_len,
+                    host_vtable,
+                    out_ptr,
+                    out_len,
+                    $handler,
+                )
+            }
         }
 
         /// # Safety
@@ -296,51 +423,42 @@ macro_rules! export_native_plugin {
     };
 }
 
-/// Zero-boilerplate native plugin export macro for standard [`Decoder`] plugins.
-#[macro_export]
-macro_rules! export_decoder_plugin {
-    ($decoder_expr:expr) => {
-        fn __glimpse_handle(req: $crate::PluginRequest) -> $crate::PluginResponse {
-            let decoder = $decoder_expr;
-            $crate::dispatch_decoder_request(&decoder, req)
-        }
-
-        $crate::export_native_plugin!(__glimpse_handle);
-    };
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn native_wire_frame_preserves_raw_image_bytes_without_json_bloat() {
+    fn native_v2_wire_frame_preserves_keyed_blobs_without_json_bloat() {
         let payload = vec![0x89u8, 0x50, 0x4E, 0x47, 0xDE, 0xAD, 0xBE, 0xEF];
-        let resp = PluginResponse::Document {
-            document: Box::new(PreviewDocument {
-                title: "demo.png".into(),
-                subtitle: None,
-                decoder_id: "official.image".into(),
-                body: PreviewBody::Image {
-                    width: Some(16),
-                    height: Some(16),
+        let mut view = PluginView::new(
+            "dev.glimpse.image",
+            "demo.png",
+            UiNode::MediaStage {
+                id: "stage".into(),
+                source: MediaSource::Blob {
+                    blob_id: "img".into(),
                     format: ImageFormatKind::Png,
-                    encoded_bytes: payload.clone(),
-                    source_note: None,
                 },
-                properties: Vec::new(),
-                actions: Vec::new(),
-            }),
-        };
+                width: Some(16),
+                height: Some(16),
+                interactive: true,
+                max_height: None,
+                caption: None,
+                on_click: None,
+            },
+        );
+        view.blobs.insert("img".into(), payload.clone());
 
-        let wire = encode_native_response(resp).unwrap();
+        let wire = encode_native_response(PluginResponse::View {
+            view: Box::new(view),
+        })
+        .unwrap();
         let decoded = decode_native_response(&wire).unwrap();
         match decoded {
-            PluginResponse::Document { document } => match document.body {
-                PreviewBody::Image { encoded_bytes, .. } => assert_eq!(encoded_bytes, payload),
-                other => panic!("expected Image body, got {other:?}"),
-            },
-            other => panic!("expected Document, got {other:?}"),
+            PluginResponse::View { view } => {
+                assert_eq!(view.blobs.get("img").unwrap(), &payload);
+            }
+            other => panic!("expected View, got {other:?}"),
         }
     }
 }

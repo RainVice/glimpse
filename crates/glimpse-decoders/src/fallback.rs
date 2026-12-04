@@ -1,6 +1,6 @@
 use anyhow::Result;
 use glimpse_core::{
-    CancelToken, Decoder, FileProbe, PreviewDocument, build_hex_preview_document, priority,
+    CancelToken, Decoder, FileProbe, PluginView, build_hex_fallback_view, priority,
 };
 
 /// Universal fallback decoder producing a clean hex + ASCII inspection view
@@ -20,7 +20,7 @@ impl Decoder for HexFallbackDecoder {
         true
     }
 
-    fn decode(&self, probe: &FileProbe, cancel: &CancelToken) -> Result<PreviewDocument> {
-        build_hex_preview_document(probe, cancel)
+    fn decode(&self, probe: &FileProbe, cancel: &CancelToken) -> Result<PluginView> {
+        build_hex_fallback_view(probe, cancel)
     }
 }

@@ -4,7 +4,6 @@ use anyhow::{Context, Result, bail};
 use clap::Parser;
 use glimpse_core::{CancelToken, RequestId, absolutize_path, format_bytes, resolve_sibling_binary};
 use glimpse_decoders::core_registry;
-use glimpse_highlight::enrich_document_highlights;
 use glimpse_ipc::{DaemonCommand, daemon_endpoint, send_message, viewer_endpoint};
 use glimpse_plugin::{PluginHost, PluginRegistry, default_plugins_dir, install_package};
 
@@ -15,7 +14,7 @@ struct Cli {
     /// Files or directories to preview.
     paths: Vec<PathBuf>,
 
-    /// Probe and decode the target files headlessly without launching the GUI window.
+    /// Probe and open the target files headlessly without launching the GUI window.
     #[arg(long)]
     probe: bool,
 
@@ -68,15 +67,13 @@ fn main() -> Result<()> {
             println!("User plugins directory: {}", plugins_dir.display());
             for plugin in registry.list() {
                 let m = &plugin.manifest;
-                println!(
-                    "  {} v{} [{:?}/{:?}] prio={} exts=[{}]",
-                    m.id,
-                    m.version,
-                    m.kind,
-                    m.runtime,
-                    m.priority,
-                    m.extensions.join(", ")
-                );
+                let caps = m
+                    .capabilities
+                    .iter()
+                    .map(|c| format!("{}@{}", c.name, c.priority))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                println!("  {} v{} [{:?}] caps=[{caps}]", m.id, m.version, m.runtime);
             }
         }
         return Ok(());
@@ -104,17 +101,10 @@ fn main() -> Result<()> {
 
         for path in &cli.paths {
             let cancel = CancelToken::new();
-            let (probe, doc) = plugins.decode_with_fallback(
-                &host,
-                &registry,
-                path,
-                3,
-                &cancel,
-                enrich_document_highlights,
-            )?;
+            let (probe, view) = plugins.open_with_fallback(&host, &registry, path, 3, &cancel)?;
 
             if cli.json {
-                println!("{}", serde_json::to_string_pretty(&doc)?);
+                println!("{}", serde_json::to_string_pretty(&view)?);
             } else {
                 println!("File:    {}", probe.path.display());
                 println!("Size:    {}", format_bytes(probe.file_size));
@@ -125,9 +115,9 @@ fn main() -> Result<()> {
                         .as_deref()
                         .unwrap_or("unknown (text/plain or custom)")
                 );
-                println!("Decoder: {}", doc.decoder_id);
-                println!("Title:   {}", doc.title);
-                if let Some(sub) = &doc.subtitle {
+                println!("Plugin:  {}", view.plugin_id);
+                println!("Title:   {}", view.title);
+                if let Some(sub) = &view.subtitle {
                     println!("Summary: {sub}");
                 }
             }

@@ -2,9 +2,9 @@ use std::sync::Arc;
 
 use anyhow::Result;
 
-use crate::{CancelToken, FileProbe, PreviewDocument};
+use crate::{CancelToken, FileProbe, PluginView, UiNode};
 
-/// Priority tiers for built-in decoders and external plugins.
+/// Priority tiers for built-in core fallbacks and external plugins.
 pub mod priority {
     pub const SPECIALIZED: i32 = 100;
     pub const PLUGIN_DEFAULT: i32 = 60;
@@ -14,15 +14,16 @@ pub mod priority {
     pub const FALLBACK: i32 = 0;
 }
 
-/// Core decoding contract implemented by built-in decoders and plugin adapters.
+/// Core fallback decoder contract implemented ONLY by the two built-in microkernel fallbacks
+/// (`.glimpseplugin` package installer preview and unknown-file Hex inspection).
 pub trait Decoder: Send + Sync {
     fn id(&self) -> &'static str;
     fn priority(&self) -> i32;
     fn can_handle(&self, probe: &FileProbe) -> bool;
-    fn decode(&self, probe: &FileProbe, cancel: &CancelToken) -> Result<PreviewDocument>;
+    fn decode(&self, probe: &FileProbe, cancel: &CancelToken) -> Result<PluginView>;
 }
 
-/// Priority-ordered registry of decoders.
+/// Priority-ordered registry of core fallback decoders.
 #[derive(Default)]
 pub struct DecoderRegistry {
     decoders: Vec<Arc<dyn Decoder>>,
@@ -46,20 +47,15 @@ impl DecoderRegistry {
             .cloned()
     }
 
-    pub fn decode(&self, probe: &FileProbe, cancel: &CancelToken) -> Result<PreviewDocument> {
+    pub fn decode(&self, probe: &FileProbe, cancel: &CancelToken) -> Result<PluginView> {
         if let Some(decoder) = self.match_decoder(probe) {
             return decoder.decode(probe, cancel);
         }
-        Ok(PreviewDocument {
-            title: probe.file_name.clone(),
-            subtitle: probe.mime.clone(),
-            decoder_id: "none".to_string(),
-            body: crate::PreviewBody::Unsupported {
-                reason: "No matching decoder registered".to_string(),
-            },
-            properties: Vec::new(),
-            actions: Vec::new(),
-        })
+        Ok(PluginView::new(
+            "none",
+            probe.file_name.clone(),
+            UiNode::muted_text("No matching plugin or fallback registered"),
+        ))
     }
 
     pub fn len(&self) -> usize {

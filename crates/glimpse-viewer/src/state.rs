@@ -1,6 +1,7 @@
 use std::{
     cell::Cell,
     collections::{HashMap, HashSet},
+    ops::Range,
     path::PathBuf,
     rc::Rc,
     sync::{
@@ -11,42 +12,96 @@ use std::{
     time::Instant,
 };
 
-use glimpse_core::{DirectoryEntry, Locale, PreviewCache, PreviewDocument};
-use glimpse_plugin::FormatterCapabilities;
+use glimpse_core::{
+    EmbeddedTarget, Locale, PluginView, PreviewCache, PreviewErrorInfo, StyledSpan, WebFrameSource,
+};
 use gpui_kit::{base::TextSelectionHandle, component::input::InputState, *};
 
 use crate::{
     ipc_queue::AsyncWakeSignal,
     islands::ActivePaneResize,
-    views::{
+    ui_runtime::{
         SearchMatcher, SearchOptions,
-        archive_view::CachedArchiveTree,
-        folder_view::FolderSort,
-        html_view::HtmlViewMode,
-        image_view::ImageStageState,
-        markdown_view::LoadedInlineImage,
-        pdf_view::PdfNavTab,
-        table_view::TableSort,
-        text_view::{DEFAULT_TEXT_FONT_SIZE, PreparedTextView},
+        media_stage::ImageStageState,
+        virtual_text::{DEFAULT_TEXT_FONT_SIZE, PreparedTextView, ViewportSliceKey},
     },
     webview::NativeWebViewHost,
     worker_client::WorkerClient,
 };
 
-pub const PANE_FOLDER_TREE: &str = "folder-tree";
-pub const PANE_ARCHIVE_TREE: &str = "archive-tree";
-pub const PANE_MD_TOC: &str = "md-toc";
-pub const PANE_PDF_NAV: &str = "pdf-nav";
 pub const PANE_INSPECTOR: &str = "inspector";
-
 pub const PRIMARY_WORKER_IDLE_SECS: u64 = 15;
 pub const PRELOADER_WORKER_IDLE_SECS: u64 = 8;
+pub const MAX_VIEWPORT_HL_CACHE_ENTRIES: usize = 512;
 
-#[derive(Debug, Clone, Copy)]
-pub enum TableCopyMode {
-    Cell,
-    Row,
-    All,
+/// Cached output of an external `text.transform` capability contributor (e.g. pretty-printer)
+/// attached to a `UiNode::VirtualText` instance.
+pub struct ActiveTextTransform {
+    pub plugin_id: String,
+    pub action_id: String,
+    pub enabled: bool,
+    pub in_progress: bool,
+    pub content: String,
+    pub highlighted_lines: Option<Vec<Vec<StyledSpan>>>,
+    pub status_label: Option<String>,
+}
+
+/// Per-`UiNode::VirtualText` transient interaction, scroll, highlight-cache, and transform state.
+pub struct VirtualTextSurface {
+    pub prepared: Option<PreparedTextView>,
+    pub last_scroll_x: f32,
+    pub last_max_scroll_x: f32,
+    pub last_scroll_y: f32,
+    pub last_max_scroll_y: f32,
+    pub last_viewport_h: f32,
+    pub last_viewport_w: f32,
+    pub selected_all: bool,
+    pub highlighted_jump_line: Option<usize>,
+    pub minimap_drag_grab_y: Rc<Cell<Option<f32>>>,
+    pub viewport_hl_cache: HashMap<ViewportSliceKey, Vec<(Range<usize>, HighlightStyle)>>,
+    pub viewport_hl_inflight: HashSet<ViewportSliceKey>,
+    pub transform: Option<ActiveTextTransform>,
+}
+
+impl Default for VirtualTextSurface {
+    fn default() -> Self {
+        Self {
+            prepared: None,
+            last_scroll_x: 0.0,
+            last_max_scroll_x: 0.0,
+            last_scroll_y: 0.0,
+            last_max_scroll_y: 0.0,
+            last_viewport_h: 0.0,
+            last_viewport_w: 0.0,
+            selected_all: false,
+            highlighted_jump_line: None,
+            minimap_drag_grab_y: Rc::new(Cell::new(None)),
+            viewport_hl_cache: HashMap::new(),
+            viewport_hl_inflight: HashSet::new(),
+            transform: None,
+        }
+    }
+}
+
+impl VirtualTextSurface {
+    pub fn active_transform_content(&self) -> Option<(&str, Option<&[Vec<StyledSpan>]>)> {
+        let tf = self.transform.as_ref()?;
+        if tf.enabled && !tf.content.is_empty() {
+            Some((tf.content.as_str(), tf.highlighted_lines.as_deref()))
+        } else {
+            None
+        }
+    }
+}
+
+/// Active `UiNode::WebFrame` descriptor detected during surface preparation (zero WebView process
+/// is spawned unless a plugin emits a `UiNode::WebFrame`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveWebFrame {
+    pub id: String,
+    pub source: WebFrameSource,
+    pub checkerboard_bg: bool,
+    pub wait_ipc_ready: bool,
 }
 
 pub struct LightboxState {
@@ -57,203 +112,95 @@ pub struct LightboxState {
     pub stage: ImageStageState,
 }
 
-#[derive(Default)]
-pub struct ImageSurfaceState {
-    pub cached_image: Option<Arc<Image>>,
-    /// Parsed pure-Rust `usvg` tree for simple SVGs rendered natively inside GPUI (Route B).
-    pub parsed_svg: Option<Arc<ParsedSvg>>,
-    /// Dynamically rasterized `RenderImage` at the active zoom scale × display DPI.
-    pub rendered_svg: Option<Arc<RenderImage>>,
-    /// Cache key `(device_w, device_h, rotation_quarters)` for [`Self::rendered_svg`].
-    pub rendered_svg_key: Option<(u32, u32, u8)>,
-    pub stage: ImageStageState,
-    pub rotation_quarters: u8,
-    pub use_webview_svg: bool,
-    pub webview_svg_html: Option<String>,
+/// A single viewport-highlighted slice paired with its GPUI style runs.
+pub type ViewportHighlightEntry = (ViewportSliceKey, Vec<(Range<usize>, HighlightStyle)>);
+/// Cached rasterized SVG paired with its `(device_w, device_h, rotation_quarters)` key.
+pub type RenderedSvgEntry = (Arc<RenderImage>, (u32, u32, u8));
+
+/// Async viewport highlight result returned from `glimpse-worker`'s `text.highlight` capability.
+pub struct ViewportHighlightResult {
+    pub generation: u64,
+    pub is_embedded: bool,
+    pub node_id: String,
+    pub entries: Vec<ViewportHighlightEntry>,
 }
 
-pub struct PdfSurfaceState {
-    pub cached_pages: Vec<Arc<Image>>,
-    pub active_page: usize,
-    pub show_nav: bool,
-    pub nav_tab: PdfNavTab,
-    pub zoom_percent: Option<u32>,
-    pub scroll_handle: ScrollHandle,
-    pub nav_scroll_handle: ScrollHandle,
-    pub nav_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
-    pub programmatic_scroll_until: Option<Instant>,
-    pub last_scroll_y: f32,
-    pub last_nav_scroll_y: f32,
-}
-
-impl Default for PdfSurfaceState {
-    fn default() -> Self {
-        Self {
-            cached_pages: Vec::new(),
-            active_page: 0,
-            show_nav: true,
-            nav_tab: PdfNavTab::Thumbnails,
-            zoom_percent: None,
-            scroll_handle: ScrollHandle::new(),
-            nav_scroll_handle: ScrollHandle::new(),
-            nav_bounds: Rc::new(Cell::new(None)),
-            programmatic_scroll_until: None,
-            last_scroll_y: 0.0,
-            last_nav_scroll_y: 0.0,
-        }
-    }
-}
-
-pub struct TextSurfaceState {
-    pub scroll_handle: ScrollHandle,
-    pub last_scroll_x: f32,
-    pub last_max_scroll_x: f32,
-    pub last_scroll_y: f32,
-    pub last_max_scroll_y: f32,
-    pub last_viewport_h: f32,
-    pub last_viewport_w: f32,
-    pub selected_all: bool,
-    pub format_enabled: bool,
-    pub formatting_in_progress: bool,
-    pub formatted_cache: Option<(String, Option<Vec<Vec<glimpse_core::StyledSpan>>>)>,
-    pub highlighted_jump_line: Option<usize>,
-    pub minimap_drag_grab_y: Rc<Cell<Option<f32>>>,
-    pub prepared: Option<PreparedTextView>,
-}
-
-impl Default for TextSurfaceState {
-    fn default() -> Self {
-        Self {
-            scroll_handle: ScrollHandle::new(),
-            last_scroll_x: 0.0,
-            last_max_scroll_x: 0.0,
-            last_scroll_y: 0.0,
-            last_max_scroll_y: 0.0,
-            last_viewport_h: 0.0,
-            last_viewport_w: 0.0,
-            selected_all: false,
-            format_enabled: false,
-            formatting_in_progress: false,
-            formatted_cache: None,
-            highlighted_jump_line: None,
-            minimap_drag_grab_y: Rc::new(Cell::new(None)),
-            prepared: None,
-        }
-    }
-}
-
-pub struct RichDocSurfaceState {
-    pub markdown_source_mode: bool,
-    pub mermaid_source_blocks: HashSet<usize>,
-    pub html_mode: HtmlViewMode,
-    pub webview_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
-    pub show_toc: bool,
-    pub active_heading_block: Option<usize>,
-    pub rich_scroll_handle: ScrollHandle,
-    pub toc_scroll_handle: ScrollHandle,
-    pub inline_images: HashMap<String, LoadedInlineImage>,
+/// Generic, 100% format-blind GPUI rendering state for any [`PluginView`] tree.
+/// Resetting `ViewSurfaceState::default()` guarantees zero state leak across file switches.
+pub struct ViewSurfaceState {
+    pub blob_images: HashMap<String, Arc<Image>>,
+    pub file_images: HashMap<String, (Arc<Image>, u32, u32)>,
+    pub remote_images: HashMap<String, (Arc<Image>, u32, u32)>,
     pub pending_remote_images: usize,
-}
-
-impl Default for RichDocSurfaceState {
-    fn default() -> Self {
-        Self {
-            markdown_source_mode: false,
-            mermaid_source_blocks: HashSet::new(),
-            html_mode: HtmlViewMode::Fast,
-            webview_bounds: Rc::new(Cell::new(None)),
-            show_toc: true,
-            active_heading_block: None,
-            rich_scroll_handle: ScrollHandle::new(),
-            toc_scroll_handle: ScrollHandle::new(),
-            inline_images: HashMap::new(),
-            pending_remote_images: 0,
-        }
-    }
-}
-
-pub struct TableSurfaceState {
-    pub scroll_handle: ScrollHandle,
-    pub active_sheet: usize,
-    pub selected_cell: Option<(usize, usize)>,
-    pub sort: Option<TableSort>,
-}
-
-impl Default for TableSurfaceState {
-    fn default() -> Self {
-        Self {
-            scroll_handle: ScrollHandle::new(),
-            active_sheet: 0,
-            selected_cell: None,
-            sort: None,
-        }
-    }
-}
-
-/// All per-document transient rendering surfaces & interaction states bundled together.
-/// Resetting `self.surface = DocumentSurfaceState::default()` guarantees zero stale state
-/// leaks across file switches without manually tracking 25+ individual fields.
-pub struct DocumentSurfaceState {
-    pub image: ImageSurfaceState,
-    pub pdf: PdfSurfaceState,
-    pub text: TextSurfaceState,
-    pub rich: RichDocSurfaceState,
-    pub table: TableSurfaceState,
-    pub cached_audio_cover: Option<Arc<Image>>,
-    pub font_scroll_handle: ScrollHandle,
-    pub lightbox: Option<LightboxState>,
+    /// Raw SVG bytes keyed by media_id (or blob_id) for dynamic zoom×DPI re-rasterization.
+    pub svg_sources: HashMap<String, Vec<u8>>,
+    /// Pure-Rust `usvg` parsed SVG trees keyed by `(media_id, rotation_quarters)`.
+    pub parsed_svgs: HashMap<String, (Arc<ParsedSvg>, u8)>,
+    /// Rasterized GPU `RenderImage` cache keyed by media_id + `(device_w, device_h, rotation)`.
+    pub rendered_svgs: HashMap<String, RenderedSvgEntry>,
+    pub media_stages: HashMap<String, ImageStageState>,
+    pub media_rotations: HashMap<String, u8>,
+    pub media_checkerboards: HashMap<String, bool>,
+    pub scroll_handles: HashMap<String, ScrollHandle>,
+    pub virtual_texts: HashMap<String, VirtualTextSurface>,
+    pub grid_selections: HashMap<String, (usize, usize)>,
+    pub text_inputs: HashMap<String, (Entity<InputState>, String)>,
+    pub input_subscriptions: Vec<Subscription>,
     pub selection_handles: Vec<TextSelectionHandle>,
     pub selection_subscriptions: Vec<Subscription>,
+    pub webview_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    pub active_webframe: Option<ActiveWebFrame>,
+    pub sidebar_open: Option<bool>,
+    pub lightbox: Option<LightboxState>,
 }
 
-impl Default for DocumentSurfaceState {
+impl Default for ViewSurfaceState {
     fn default() -> Self {
         Self {
-            image: ImageSurfaceState::default(),
-            pdf: PdfSurfaceState::default(),
-            text: TextSurfaceState::default(),
-            rich: RichDocSurfaceState::default(),
-            table: TableSurfaceState::default(),
-            cached_audio_cover: None,
-            font_scroll_handle: ScrollHandle::new(),
-            lightbox: None,
+            blob_images: HashMap::new(),
+            file_images: HashMap::new(),
+            remote_images: HashMap::new(),
+            pending_remote_images: 0,
+            svg_sources: HashMap::new(),
+            parsed_svgs: HashMap::new(),
+            rendered_svgs: HashMap::new(),
+            media_stages: HashMap::new(),
+            media_rotations: HashMap::new(),
+            media_checkerboards: HashMap::new(),
+            scroll_handles: HashMap::new(),
+            virtual_texts: HashMap::new(),
+            grid_selections: HashMap::new(),
+            text_inputs: HashMap::new(),
+            input_subscriptions: Vec::new(),
             selection_handles: Vec::new(),
             selection_subscriptions: Vec::new(),
+            webview_bounds: Rc::new(Cell::new(None)),
+            active_webframe: None,
+            sidebar_open: None,
+            lightbox: None,
         }
     }
 }
 
-/// IDE split-pane preview state when inspecting a child file inside a Folder or Archive.
-pub struct SplitPreviewState {
-    pub doc: Option<Arc<PreviewDocument>>,
-    pub selected_file: Option<PathBuf>,
-    pub selected_archive_entry: Option<String>,
-    pub temp_file: Option<PathBuf>,
-    pub show_tree_sidebar: bool,
+/// Nested preview state mounted inside a container plugin's `UiNode::EmbeddedPreview` slot.
+pub struct EmbeddedSlotState {
+    pub slot_id: String,
+    pub target: EmbeddedTarget,
+    pub title_override: Option<String>,
+    pub view: Option<Arc<PluginView>>,
+    pub loading: bool,
+    pub error: Option<PreviewErrorInfo>,
+    pub temp_file_to_cleanup: Option<PathBuf>,
+    pub surface: ViewSurfaceState,
     pub decode_generation: u64,
 }
 
-impl Default for SplitPreviewState {
-    fn default() -> Self {
-        Self {
-            doc: None,
-            selected_file: None,
-            selected_archive_entry: None,
-            temp_file: None,
-            show_tree_sidebar: true,
-            decode_generation: 0,
+impl EmbeddedSlotState {
+    pub fn target_path(&self) -> &PathBuf {
+        match &self.target {
+            EmbeddedTarget::Path { path } | EmbeddedTarget::TempFile { path, .. } => path,
         }
     }
-}
-
-/// Cached Folder & Archive container hierarchy state for the active top-level document.
-#[derive(Default)]
-pub struct ContainerTreeState {
-    pub folder_children_cache: HashMap<PathBuf, Vec<DirectoryEntry>>,
-    pub expanded_folder_dirs: HashSet<PathBuf>,
-    pub folder_sort: FolderSort,
-    pub expanded_archive_dirs: HashSet<String>,
-    pub cached_archive_tree: Option<CachedArchiveTree>,
 }
 
 /// Interactive in-document search bar & match navigation state.
@@ -278,7 +225,6 @@ pub struct ViewerPreferences {
     pub word_wrap: bool,
     pub show_minimap: bool,
     pub text_font_size: f32,
-    pub image_checkerboard: bool,
     pub show_spotter: bool,
     pub pinned: bool,
     pub topmost: bool,
@@ -290,7 +236,6 @@ impl Default for ViewerPreferences {
             word_wrap: false,
             show_minimap: true,
             text_font_size: DEFAULT_TEXT_FONT_SIZE,
-            image_checkerboard: false,
             show_spotter: false,
             pinned: false,
             topmost: true,
@@ -298,6 +243,7 @@ impl Default for ViewerPreferences {
     }
 }
 
+/// Pure GPUI microkernel preview host — zero format-specific view state or plugin hardcoding.
 pub struct GlimpseViewer {
     pub focus_handle: FocusHandle,
     pub raw_hwnd: isize,
@@ -305,7 +251,6 @@ pub struct GlimpseViewer {
     pub worker: Arc<WorkerClient>,
     pub preloader_worker: Arc<WorkerClient>,
     pub cache: Arc<PreviewCache>,
-    pub formatter_caps: FormatterCapabilities,
 
     // Process & window lifecycle
     pub serve_mode: bool,
@@ -322,38 +267,37 @@ pub struct GlimpseViewer {
     pub last_scroll_activity: Option<Instant>,
     pub maintenance_wake: Arc<AsyncWakeSignal>,
 
-    // Navigation & primary document
+    // Navigation & active PluginView
     pub paths: Vec<PathBuf>,
     pub current_index: usize,
-    pub document: Option<Arc<PreviewDocument>>,
+    pub view: Option<Arc<PluginView>>,
     pub loading_target: Option<(String, u64, bool)>,
     pub fast_preview_path: Option<PathBuf>,
 
-    // Cleanly grouped sub-states
-    pub surface: DocumentSurfaceState,
-    pub split: SplitPreviewState,
-    pub container: ContainerTreeState,
+    // Generic format-blind surfaces & embedded slot
+    pub surface: ViewSurfaceState,
+    pub embedded: Option<EmbeddedSlotState>,
     pub search: SearchState,
     pub goto_line: GoToLineState,
     pub prefs: ViewerPreferences,
 
-    // Native WebView & media channels
+    // Native WebView (for `UiNode::WebFrame` only) & background async channels
     pub webview: NativeWebViewHost,
-    pub remote_img_tx: Sender<(u64, String, Vec<u8>)>,
-    pub remote_img_rx: Receiver<(u64, String, Vec<u8>)>,
+    pub remote_img_tx: Sender<(u64, bool, String, Vec<u8>)>,
+    pub remote_img_rx: Receiver<(u64, bool, String, Vec<u8>)>,
+    pub hl_tx: Sender<ViewportHighlightResult>,
+    pub hl_rx: Receiver<ViewportHighlightResult>,
 
-    // Universal Islands layout & font registry
-    pub pane_widths: HashMap<&'static str, f32>,
+    // Universal Islands layout & transient font registry
+    pub pane_widths: HashMap<String, f32>,
     pub active_resize: Option<ActivePaneResize>,
     pub inspector_scroll_handle: ScrollHandle,
     pub registered_fonts: HashSet<String>,
-    pub font_sample_input: Entity<InputState>,
-    pub font_custom_sample: String,
     pub last_ime_composing_at: Option<Instant>,
 
     // User feedback banners & structured error diagnostics
     pub status_notice: Option<String>,
-    pub error_info: Option<glimpse_core::PreviewErrorInfo>,
+    pub error_info: Option<PreviewErrorInfo>,
     pub error_scroll_handle: ScrollHandle,
     pub _subscriptions: Vec<Subscription>,
 }

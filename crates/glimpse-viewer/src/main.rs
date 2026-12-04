@@ -1,17 +1,15 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
 mod crash_guard;
-mod document_ops;
 mod ipc_queue;
 mod islands;
-mod media_loader;
 mod navigation;
-mod render_body;
-mod render_chrome;
 mod selectable_text;
 mod state;
+mod ui_runtime;
 mod viewer_lifecycle;
-mod views;
+mod viewer_ops;
+mod viewer_render;
 mod webview;
 mod worker_client;
 
@@ -28,32 +26,53 @@ use tracing::{info, warn};
 
 use crate::{ipc_queue::spawn_viewer_ipc_listener, state::GlimpseViewer};
 
-// Bundle extra Lucide SVG icons not pre-embedded in gpui_kit's default `Assets`.
+// Bundle all Lucide SVG icons used by `IconToken` and standardized host chrome.
 icon_assets!(
     ExtraIcons,
     [
+        Archive,
         ArrowUpToLine,
         Binary,
-        Pin,
-        PinOff,
-        ZoomIn,
-        ZoomOut,
-        TableOfContents,
+        Check,
+        ChevronDown,
+        ChevronLeft,
+        ChevronRight,
+        ChevronUp,
+        ChevronsDownUp,
         Code,
+        Copy,
+        Download,
+        ExternalLink,
+        Eye,
+        File,
+        Folder,
+        FolderOpen,
+        Globe,
+        Grid2x2,
+        Image,
+        Info,
+        LayoutGrid,
+        Link,
+        Map,
         Maximize2,
         Minimize2,
-        Grid2x2,
-        Link,
-        ChevronsDownUp,
-        FileCode,
-        FileArchive,
-        FileImage,
-        FileSpreadsheet,
         Music,
+        Package,
+        PanelLeft,
+        Pin,
+        PinOff,
+        RefreshCw,
+        RotateCw,
+        Search,
+        Sparkles,
+        Table,
+        TableOfContents,
         TextWrap,
-        Map,
-        Globe,
-        LayoutGrid,
+        TriangleAlert,
+        Type,
+        X,
+        ZoomIn,
+        ZoomOut,
     ]
 );
 
@@ -96,8 +115,6 @@ actions!(
 );
 
 fn bind_shortcuts(cx: &mut App) {
-    // Preview-level navigation & dismissal keys MUST NOT match inside focused `Input` widgets
-    // so Space, Enter, Escape, Left/Right, Ctrl+A, Ctrl+C, and CJK IME work 100% natively.
     const VIEWER_NO_INPUT: Option<&str> = Some("GlimpseViewer && !Input");
     const VIEWER_ANY: Option<&str> = Some("GlimpseViewer");
     const VIEWER_IN_INPUT: Option<&str> = Some("GlimpseViewer && Input");
@@ -213,8 +230,6 @@ fn main() {
         #[cfg(not(target_os = "windows"))]
         let backdrop = WindowBackgroundAppearance::Blurred;
 
-        // On Windows, keep the HWND hidden during creation even for cold visible launches so
-        // DWM never flashes an empty transparent Mica frame before GPUI presents Frame 1.
         #[cfg(target_os = "windows")]
         let initial_show = false;
         #[cfg(not(target_os = "windows"))]

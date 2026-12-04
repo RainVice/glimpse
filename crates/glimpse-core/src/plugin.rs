@@ -3,23 +3,13 @@ use std::borrow::Cow;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-/// The extension points supported by Glimpse plugins.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PluginKind {
-    /// Renders or decodes a file format into a `PreviewDocument`.
-    Format,
-    /// Extracts deep metadata for the Spotter (`I`) inspector panel.
-    Inspector,
-    /// Pretty-prints or formats source code on demand inside `glimpse-worker`.
-    Formatter,
-}
+use crate::FileProbe;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PluginRuntime {
-    /// Native dynamic library (`.dll` on Windows / `.dylib` on macOS) speaking
-    /// Glimpse's stable binary C-ABI v1. Open to both official & community plugins.
+    /// Native dynamic library (`.dll` on Windows / `.dylib` on macOS / `.so` on Linux) speaking
+    /// Glimpse's binary C-ABI v2 with `HostVTable` cross-plugin capability callbacks.
     Native,
     /// Cross-platform sandboxed WebAssembly module (`.wasm`).
     Wasm,
@@ -27,8 +17,7 @@ pub enum PluginRuntime {
     Subprocess,
 }
 
-/// Declarative permissions displayed to the user when inspecting a `.glimpseplugin`
-/// package prior to installation.
+/// Declarative permissions displayed to the user when inspecting a `.glimpseplugin` package.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PluginPermission {
@@ -40,8 +29,84 @@ pub enum PluginPermission {
     ExecSubprocess,
 }
 
-/// Declarative plugin manifest (`manifest.toml`) loaded lazily at startup
-/// without executing any plugin code.
+/// Filesystem target category matched by a [`CapabilityDecl`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TargetMatchKind {
+    #[default]
+    File,
+    Directory,
+    Any,
+}
+
+/// Declarative capability exported by a plugin (`[[capabilities]]` in `manifest.toml`).
+///
+/// Replaces all legacy format-specific manifest flags (`kind`, `match_directories`,
+/// `match_extensionless`, `supports_archive_extract`) with a single uniform, extensible contract.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CapabilityDecl {
+    /// Capability identifier, e.g. `"preview.open"`, `"text.highlight"`, `"text.transform"`,
+    /// `"chrome.contribute"`, `"inspector.extract"`, or any custom third-party capability.
+    pub name: String,
+    #[serde(default = "default_priority")]
+    pub priority: i32,
+    #[serde(default)]
+    pub target: TargetMatchKind,
+    #[serde(default)]
+    pub extensions: Vec<String>,
+    #[serde(default)]
+    pub mime_prefixes: Vec<String>,
+    /// When true, also matches files without an extension or unrecognized MIME as a fallback.
+    #[serde(default)]
+    pub fallback: bool,
+}
+
+impl CapabilityDecl {
+    /// Returns `true` when this capability declaration matches `probe` for filesystem targets.
+    pub fn matches_probe(&self, probe: &FileProbe) -> bool {
+        match self.target {
+            TargetMatchKind::Directory => return probe.is_dir,
+            TargetMatchKind::File if probe.is_dir => return false,
+            TargetMatchKind::File | TargetMatchKind::Any => {}
+        }
+
+        // Capabilities with no extension/MIME filter match all targets of `self.target`
+        // (e.g. generic `inspector.extract` or catch-all `text.highlight`).
+        if self.extensions.is_empty() && self.mime_prefixes.is_empty() {
+            return true;
+        }
+
+        if let Some(ext) = probe.extension.as_deref()
+            && self.extensions.iter().any(|e| e == ext)
+        {
+            return true;
+        }
+
+        if let Some(mime) = probe.mime.as_deref()
+            && self
+                .mime_prefixes
+                .iter()
+                .any(|prefix| mime.starts_with(prefix))
+        {
+            return true;
+        }
+
+        self.fallback && probe.extension.is_none()
+    }
+
+    /// Returns `true` when this capability matches an optional file extension or language token.
+    pub fn matches_extension_or_any(&self, extension: Option<&str>) -> bool {
+        if self.extensions.is_empty() {
+            return true;
+        }
+        extension.is_some_and(|ext| {
+            let norm = ext.trim().trim_start_matches('.').to_ascii_lowercase();
+            self.extensions.iter().any(|e| e == &norm)
+        })
+    }
+}
+
+/// Declarative plugin manifest (`manifest.toml`) loaded lazily at startup without executing code.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PluginManifest {
     pub id: String,
@@ -49,43 +114,21 @@ pub struct PluginManifest {
     pub version: String,
     #[serde(default)]
     pub description: String,
-    /// Optional source/issue repository URL (e.g. `https://github.com/author/my-plugin`)
-    /// used to direct users to the right issue tracker when this plugin reports an error.
+    /// Source / issue repository URL (e.g. `https://github.com/author/my-plugin`) used uniformly
+    /// by the Error Diagnostic Panel for both official and community plugins.
     #[serde(default)]
     pub repository: Option<String>,
-    #[serde(default = "default_plugin_kind")]
-    pub kind: PluginKind,
-    #[serde(default = "default_priority")]
-    pub priority: i32,
     pub runtime: PluginRuntime,
     #[serde(default)]
     pub entry: String,
-    /// Optional Windows-specific entry file (e.g. `glimpse_plugin_image.dll`).
     #[serde(default)]
     pub entry_windows: Option<String>,
-    /// Optional macOS-specific entry file (e.g. `libglimpse_plugin_image.dylib`).
     #[serde(default)]
     pub entry_macos: Option<String>,
     #[serde(default)]
-    pub extensions: Vec<String>,
-    #[serde(default)]
-    pub mime_prefixes: Vec<String>,
-    /// When true, this plugin matches directories (e.g. FolderViewer).
-    #[serde(default)]
-    pub match_directories: bool,
-    /// When true, this plugin handles extensionless / fallback text files.
-    #[serde(default)]
-    pub match_extensionless: bool,
-    /// When true, this plugin handles `PluginRequest::ExtractEntry` through
-    /// `glimpse_plugin_handle` for on-demand archive entry extraction.
-    #[serde(default)]
-    pub supports_archive_extract: bool,
+    pub capabilities: Vec<CapabilityDecl>,
     #[serde(default)]
     pub permissions: Vec<PluginPermission>,
-}
-
-const fn default_plugin_kind() -> PluginKind {
-    PluginKind::Format
 }
 
 const fn default_priority() -> i32 {
@@ -150,6 +193,16 @@ impl PluginManifest {
         Cow::Borrowed(&self.entry)
     }
 
+    /// Returns all capabilities with name `capability_name`.
+    pub fn capabilities_named<'a>(
+        &'a self,
+        capability_name: &'a str,
+    ) -> impl Iterator<Item = &'a CapabilityDecl> {
+        self.capabilities
+            .iter()
+            .filter(move |c| c.name == capability_name)
+    }
+
     pub fn normalize_and_validate(&mut self) -> Result<(), ManifestError> {
         if self.id.trim().is_empty() {
             return Err(ManifestError::Validation("`id` must not be empty".into()));
@@ -173,10 +226,25 @@ impl PluginManifest {
             }
         }
 
-        for ext in &mut self.extensions {
-            *ext = ext.trim().trim_start_matches('.').to_ascii_lowercase();
+        if self.capabilities.is_empty() {
+            return Err(ManifestError::Validation(
+                "plugin manifest must declare at least one `[[capabilities]]` entry".into(),
+            ));
         }
-        self.extensions.retain(|ext| !ext.is_empty());
+
+        for cap in &mut self.capabilities {
+            cap.name = cap.name.trim().to_ascii_lowercase();
+            if cap.name.is_empty() {
+                return Err(ManifestError::Validation(
+                    "capability `name` must not be empty".into(),
+                ));
+            }
+            for ext in &mut cap.extensions {
+                *ext = ext.trim().trim_start_matches('.').to_ascii_lowercase();
+            }
+            cap.extensions.retain(|e| !e.is_empty());
+        }
+
         if let Some(repo) = &mut self.repository {
             let trimmed = repo.trim().to_string();
             if trimmed.is_empty() {
@@ -194,47 +262,70 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_and_normalizes_manifest() {
+    fn parses_and_normalizes_v2_capability_manifest() {
         let raw = r#"
-id = "dev.glimpse.torrent"
+id = "community.torrent"
 name = "Torrent Viewer"
-version = "0.1.0"
+version = "0.2.0"
+repository = "https://github.com/example/glimpse-torrent"
 runtime = "wasm"
 entry = "plugin.wasm"
-extensions = [".TORRENT", "magnet"]
 permissions = ["read_target_file"]
+
+[[capabilities]]
+name = "preview.open"
+priority = 80
+extensions = [".TORRENT", "magnet"]
 "#;
         let m = PluginManifest::from_toml_str(raw).unwrap();
-        assert_eq!(m.kind, PluginKind::Format);
-        assert_eq!(m.priority, 60);
-        assert_eq!(m.extensions, vec!["torrent", "magnet"]);
+        assert_eq!(m.capabilities.len(), 1);
+        assert_eq!(m.capabilities[0].name, "preview.open");
+        assert_eq!(m.capabilities[0].priority, 80);
+        assert_eq!(m.capabilities[0].extensions, vec!["torrent", "magnet"]);
     }
 
     #[test]
-    fn parses_multiplatform_native_manifest() {
+    fn parses_directory_and_shared_capability_manifests() {
         let raw = r#"
 id = "dev.glimpse.folder"
-name = "Folder Viewer"
-version = "0.1.0"
+name = "Folder Browser"
+version = "0.2.0"
+repository = "https://github.com/RainVice/glimpse-plugin"
 runtime = "native"
 entry_windows = "glimpse_plugin_folder.dll"
 entry_macos = "libglimpse_plugin_folder.dylib"
-match_directories = true
+
+[[capabilities]]
+name = "preview.open"
+priority = 90
+target = "directory"
 "#;
         let m = PluginManifest::from_toml_str(raw).unwrap();
         assert_eq!(m.runtime, PluginRuntime::Native);
-        assert!(m.match_directories);
+        assert_eq!(m.capabilities[0].target, TargetMatchKind::Directory);
     }
 
     #[test]
-    fn rejects_path_traversal_in_entry() {
-        let raw = r#"
+    fn rejects_manifest_without_capabilities_or_with_traversal() {
+        let missing_caps = r#"
+id = "bad"
+name = "Bad"
+version = "0.1.0"
+runtime = "wasm"
+entry = "bad.wasm"
+"#;
+        assert!(PluginManifest::from_toml_str(missing_caps).is_err());
+
+        let traversal = r#"
 id = "evil"
 name = "Evil"
 version = "0.1.0"
 runtime = "wasm"
 entry = "../escape.wasm"
+
+[[capabilities]]
+name = "preview.open"
 "#;
-        assert!(PluginManifest::from_toml_str(raw).is_err());
+        assert!(PluginManifest::from_toml_str(traversal).is_err());
     }
 }

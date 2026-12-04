@@ -1,5 +1,6 @@
 use std::{
     collections::HashMap,
+    ffi::c_void,
     fs,
     io::{self, BufRead, BufReader, Read, Write},
     path::PathBuf,
@@ -12,7 +13,7 @@ use std::{
 use anyhow::{Context, Result, bail};
 use glimpse_core::{CancelToken, PluginManifest, PluginRuntime, configure_no_window};
 use glimpse_plugin_sdk::{
-    GLIMPSE_NATIVE_ABI_VERSION, PluginRequest, PluginResponse, decode_native_response,
+    GLIMPSE_NATIVE_ABI_VERSION, HostVTable, PluginRequest, PluginResponse, decode_native_response,
 };
 use libloading::{Library, Symbol};
 use wasmi::{Config, Engine, Linker, Module, Store};
@@ -20,24 +21,28 @@ use wasmi::{Config, Engine, Linker, Module, Store};
 use crate::InstalledPlugin;
 
 /// Callback invoked right before entering (`true`) and upon cleanly leaving (`false`)
-/// a plugin runtime invocation. When a thread panics inside a plugin, the exit notification
-/// is intentionally skipped so crash diagnostics retain exact plugin attribution.
+/// a plugin runtime invocation for crash attribution.
 pub type PluginLifecycleHook = Arc<dyn Fn(&PluginManifest, bool) + Send + Sync>;
 
-/// Maximum wall-clock runtime allowed for a single subprocess plugin invocation.
+/// Callback type invoked when a native plugin calls a shared capability on the Host Bus.
+pub type CapabilityCallFn<'a> = &'a dyn Fn(&str, &[u8]) -> Result<Option<Vec<u8>>, String>;
+
+/// Borrowed host capability bus callbacks passed into native C-ABI v2 plugins.
+pub struct CapabilityBusCallbacks<'a> {
+    pub call_capability: CapabilityCallFn<'a>,
+    pub has_capability: &'a dyn Fn(&str) -> bool,
+}
+
 const DEFAULT_PLUGIN_TIMEOUT: Duration = Duration::from_secs(5);
-/// Deterministic instruction budget for sandboxed WASM plugin execution.
 const DEFAULT_WASM_FUEL: u64 = 20_000_000;
-/// Maximum response bytes accepted from a WASM plugin.
 const MAX_WASM_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
-/// Maximum stderr bytes retained from a subprocess plugin for error diagnostics.
 const MAX_SUBPROCESS_STDERR_BYTES: u64 = 4096;
 
 type NativeAbiVersionFn = unsafe extern "C" fn() -> u32;
-type NativeHandleFn = unsafe extern "C" fn(*const u8, usize, *mut *mut u8, *mut usize) -> i32;
+type NativeHandleFn =
+    unsafe extern "C" fn(*const u8, usize, *const HostVTable, *mut *mut u8, *mut usize) -> i32;
 type NativeFreeFn = unsafe extern "C" fn(*mut u8, usize);
 
-/// Keeps a lazily loaded native plugin shared library alive for the worker lifetime.
 struct LoadedNativeLibrary {
     _lib: Library,
     handle_fn: NativeHandleFn,
@@ -51,8 +56,6 @@ impl std::fmt::Debug for LoadedNativeLibrary {
     }
 }
 
-/// RAII guard ensuring native plugin response buffers are always released via `free_fn`,
-/// allowing zero-extra-copy decoding directly from the plugin's returned byte slice.
 struct NativeBufferGuard {
     ptr: *mut u8,
     len: usize,
@@ -67,7 +70,6 @@ impl Drop for NativeBufferGuard {
     }
 }
 
-/// RAII guard bracketing a single plugin invocation for active-plugin crash attribution.
 struct PluginInvocationGuard<'a> {
     hook: Option<&'a PluginLifecycleHook>,
     manifest: &'a PluginManifest,
@@ -92,7 +94,6 @@ impl Drop for PluginInvocationGuard<'_> {
     }
 }
 
-/// Cached compiled WASM module + engine so repeated invocations skip disk read and bytecode parsing.
 struct LoadedWasmModule {
     engine: Engine,
     module: Module,
@@ -104,8 +105,83 @@ impl std::fmt::Debug for LoadedWasmModule {
     }
 }
 
-/// Executes installed Glimpse plugins lazily on demand via:
-/// - Native dynamic libraries (`.dll` / `.dylib`, C-ABI v1, lazy-loaded & cached)
+unsafe extern "C" fn trampoline_call_capability(
+    ctx: *mut c_void,
+    cap_ptr: *const u8,
+    cap_len: usize,
+    req_ptr: *const u8,
+    req_len: usize,
+    out_ptr: *mut *mut u8,
+    out_len: *mut usize,
+) -> i32 {
+    if ctx.is_null() || cap_ptr.is_null() || out_ptr.is_null() || out_len.is_null() {
+        return -1;
+    }
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let bus = unsafe { &*(ctx as *const CapabilityBusCallbacks<'_>) };
+        let cap_bytes = unsafe { slice::from_raw_parts(cap_ptr, cap_len) };
+        let Ok(cap_name) = std::str::from_utf8(cap_bytes) else {
+            return (-2, b"non-UTF-8 capability name".to_vec());
+        };
+        let req_bytes = if req_ptr.is_null() || req_len == 0 {
+            &[][..]
+        } else {
+            unsafe { slice::from_raw_parts(req_ptr, req_len) }
+        };
+        match (bus.call_capability)(cap_name, req_bytes) {
+            Ok(Some(bytes)) => (0, bytes),
+            Ok(None) => (1, Vec::new()),
+            Err(msg) => (-3, msg.into_bytes()),
+        }
+    }));
+
+    let (code, bytes) = match res {
+        Ok(pair) => pair,
+        Err(_) => (-4, b"panic inside host capability callback".to_vec()),
+    };
+
+    if !bytes.is_empty() {
+        let boxed: Box<[u8]> = bytes.into_boxed_slice();
+        let len = boxed.len();
+        let ptr = Box::into_raw(boxed) as *mut u8;
+        unsafe {
+            *out_ptr = ptr;
+            *out_len = len;
+        }
+    }
+    code
+}
+
+unsafe extern "C" fn trampoline_has_capability(
+    ctx: *mut c_void,
+    cap_ptr: *const u8,
+    cap_len: usize,
+) -> i32 {
+    if ctx.is_null() || cap_ptr.is_null() {
+        return 0;
+    }
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let bus = unsafe { &*(ctx as *const CapabilityBusCallbacks<'_>) };
+        let cap_bytes = unsafe { slice::from_raw_parts(cap_ptr, cap_len) };
+        let Ok(cap_name) = std::str::from_utf8(cap_bytes) else {
+            return 0;
+        };
+        i32::from((bus.has_capability)(cap_name))
+    }))
+    .unwrap_or(0)
+}
+
+unsafe extern "C" fn trampoline_free_buf(_ctx: *mut c_void, ptr: *mut u8, len: usize) {
+    if !ptr.is_null() && len > 0 {
+        let raw_slice = std::ptr::slice_from_raw_parts_mut(ptr, len);
+        unsafe {
+            drop(Box::from_raw(raw_slice));
+        }
+    }
+}
+
+/// Executes installed Glimpse v2 plugins lazily on demand via:
+/// - Native dynamic libraries (`.dll` / `.dylib` / `.so`, C-ABI v2 with `HostVTable`)
 /// - Sandboxed WebAssembly (`wasmi`, compiled module cached)
 /// - Out-of-process JSON-RPC subprocesses
 #[derive(Clone)]
@@ -154,13 +230,23 @@ impl PluginHost {
         request: &PluginRequest,
         cancel: &CancelToken,
     ) -> Result<PluginResponse> {
+        self.invoke_with_bus(plugin, request, None, cancel)
+    }
+
+    pub fn invoke_with_bus(
+        &self,
+        plugin: &InstalledPlugin,
+        request: &PluginRequest,
+        bus: Option<&CapabilityBusCallbacks<'_>>,
+        cancel: &CancelToken,
+    ) -> Result<PluginResponse> {
         if cancel.is_cancelled() {
             bail!("plugin invocation cancelled");
         }
         let _active_guard =
             PluginInvocationGuard::enter(self.lifecycle_hook.as_ref(), &plugin.manifest);
         match plugin.manifest.runtime {
-            PluginRuntime::Native => self.run_native(plugin, request, cancel),
+            PluginRuntime::Native => self.run_native(plugin, request, bus, cancel),
             PluginRuntime::Subprocess => self.run_subprocess(plugin, request, cancel),
             PluginRuntime::Wasm => self.run_wasm(plugin, request, cancel),
         }
@@ -180,9 +266,8 @@ impl PluginHost {
             );
         }
 
-        // SAFETY: Loading a native Glimpse plugin library that implements C-ABI v1.
-        // We immediately verify `glimpse_plugin_abi_version() == GLIMPSE_NATIVE_ABI_VERSION`
-        // before invoking any request handler.
+        // SAFETY: Loading a native Glimpse plugin library implementing C-ABI v2.
+        // We verify `glimpse_plugin_abi_version() == GLIMPSE_NATIVE_ABI_VERSION` before any call.
         let loaded = unsafe {
             let lib = Library::new(entry)
                 .with_context(|| format!("failed to load native plugin: {}", entry.display()))?;
@@ -220,6 +305,7 @@ impl PluginHost {
         &self,
         plugin: &InstalledPlugin,
         request: &PluginRequest,
+        bus: Option<&CapabilityBusCallbacks<'_>>,
         cancel: &CancelToken,
     ) -> Result<PluginResponse> {
         if cancel.is_cancelled() {
@@ -229,15 +315,25 @@ impl PluginHost {
         let lib = self.load_native_library(&entry)?;
         let req_bytes = serde_json::to_vec(request)?;
 
+        let vtable = bus.map(|b| HostVTable {
+            ctx: b as *const CapabilityBusCallbacks<'_> as *mut c_void,
+            call_capability: trampoline_call_capability,
+            has_capability: trampoline_has_capability,
+            free_buf: trampoline_free_buf,
+        });
+        let vtable_ptr = vtable
+            .as_ref()
+            .map_or(std::ptr::null(), |vt| vt as *const HostVTable);
+
         let mut out_ptr: *mut u8 = std::ptr::null_mut();
         let mut out_len: usize = 0;
 
-        // SAFETY: `req_bytes` is a valid byte buffer and `out_ptr`/`out_len` are valid out params.
-        // The returned buffer is decoded directly via `NativeBufferGuard` and freed by `free_fn`.
+        // SAFETY: `req_bytes`, `vtable_ptr`, and out parameters remain valid across the call.
         let status = unsafe {
             (lib.handle_fn)(
                 req_bytes.as_ptr(),
                 req_bytes.len(),
+                vtable_ptr,
                 &mut out_ptr,
                 &mut out_len,
             )
@@ -291,7 +387,6 @@ impl PluginHost {
             .spawn()
             .with_context(|| format!("failed to spawn plugin: {}", entry.display()))?;
 
-        // Send single-line JSON request and close stdin to signal EOF.
         if let Some(mut stdin) = child.stdin.take() {
             let mut payload = serde_json::to_vec(request)?;
             payload.push(b'\n');
@@ -299,8 +394,6 @@ impl PluginHost {
             stdin.flush()?;
         }
 
-        // Drain stderr on a dedicated thread (retaining only a small diagnostic cap) so noisy
-        // subprocess plugins can never fill the OS pipe buffer and deadlock.
         let stderr_handle = child.stderr.take().map(|mut stderr| {
             std::thread::spawn(move || {
                 let mut sample = Vec::new();
@@ -400,13 +493,6 @@ impl PluginHost {
         Ok(loaded)
     }
 
-    /// Executes a sandboxed Glimpse WASM plugin (ABI v1):
-    ///
-    /// Required WASM exports:
-    /// - `memory`: linear WebAssembly memory
-    /// - `glimpse_alloc(len: i32) -> i32`: allocates `len` bytes in guest memory
-    /// - `glimpse_handle(req_ptr: i32, req_len: i32) -> i64`: processes the UTF-8
-    ///   JSON `PluginRequest` and returns packed `(resp_ptr << 32) | resp_len`.
     fn run_wasm(
         &self,
         plugin: &InstalledPlugin,
@@ -488,10 +574,7 @@ impl PluginHost {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
 
-    /// Builds a minimal valid WebAssembly binary implementing Glimpse WASM ABI v1
-    /// (`memory`, `glimpse_alloc`, `glimpse_handle`) returning a static JSON `Properties` response.
     fn build_minimal_test_wasm(response_json: &[u8]) -> Vec<u8> {
         fn push_uleb(out: &mut Vec<u8>, mut val: u32) {
             loop {
@@ -531,21 +614,14 @@ mod tests {
         let packed: i64 = (((resp_offset as u64) << 32) | (resp_len as u64)) as i64;
 
         let mut wasm = vec![0x00, b'a', b's', b'm', 0x01, 0x00, 0x00, 0x00];
-
-        // Type section (id=1): 2 func types: (i32)->i32, (i32,i32)->i64
-        let type_sec = vec![
-            2, 0x60, 1, 0x7F, 1, 0x7F, // type 0: (i32) -> i32
-            0x60, 2, 0x7F, 0x7F, 1, 0x7E, // type 1: (i32, i32) -> i64
-        ];
-        push_section(&mut wasm, 1, &type_sec);
-
-        // Function section (id=3): func 0 -> type 0, func 1 -> type 1
+        push_section(
+            &mut wasm,
+            1,
+            &[2, 0x60, 1, 0x7F, 1, 0x7F, 0x60, 2, 0x7F, 0x7F, 1, 0x7E],
+        );
         push_section(&mut wasm, 3, &[2, 0, 1]);
-
-        // Memory section (id=5): 1 memory, min 1 page
         push_section(&mut wasm, 5, &[1, 0x00, 1]);
 
-        // Export section (id=7): memory, glimpse_alloc, glimpse_handle
         let mut exp_sec = vec![3];
         for (name, kind, idx) in [
             ("memory", 0x02u8, 0u32),
@@ -559,10 +635,7 @@ mod tests {
         }
         push_section(&mut wasm, 7, &exp_sec);
 
-        // Code section (id=10)
-        // func 0 (glimpse_alloc): return constant offset 0
         let f0_body = vec![0, 0x41, 0x00, 0x0B];
-        // func 1 (glimpse_handle): return packed i64.const
         let mut f1_body = vec![0, 0x42];
         push_sleb64(&mut f1_body, packed);
         f1_body.push(0x0B);
@@ -574,44 +647,39 @@ mod tests {
         code_sec.extend_from_slice(&f1_body);
         push_section(&mut wasm, 10, &code_sec);
 
-        // Data section (id=11): active segment at offset 1024 with response_json
         let mut data_sec = vec![1, 0x00, 0x41];
         push_uleb(&mut data_sec, resp_offset);
         data_sec.push(0x0B);
         push_uleb(&mut data_sec, resp_len);
         data_sec.extend_from_slice(response_json);
         push_section(&mut wasm, 11, &data_sec);
-
         wasm
     }
 
     #[test]
     fn executes_sandboxed_wasm_plugin_end_to_end() {
-        let json = br#"{"status":"properties","properties":[{"label":"Engine","value":"wasmi"}]}"#;
+        let json = br#"{"status":"capability","payload":{"engine":"wasmi"}}"#;
         let wasm = build_minimal_test_wasm(json);
 
         let host = PluginHost::new();
-        let req = PluginRequest::InspectProperties {
-            path: PathBuf::from("sample.bin"),
+        let req = PluginRequest::InvokeCapability {
+            capability: "demo.cap".into(),
+            payload: serde_json::json!({}),
         };
         let resp = host
             .execute_wasm_bytes(&wasm, &req, &CancelToken::new())
             .unwrap();
 
         match resp {
-            PluginResponse::Properties { properties } => {
-                assert_eq!(properties.len(), 1);
-                assert_eq!(properties[0].label, "Engine");
-                assert_eq!(properties[0].value, "wasmi");
+            PluginResponse::Capability { payload } => {
+                assert_eq!(payload["engine"], "wasmi");
             }
-            other => panic!("expected Properties response, got {other:?}"),
+            other => panic!("expected Capability response, got {other:?}"),
         }
     }
 
     #[test]
     fn executes_subprocess_json_rpc_plugin_and_respects_cancellation() {
-        use glimpse_core::PluginManifest;
-
         let dir = std::env::temp_dir().join(format!("glimpse-subproc-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
@@ -625,7 +693,7 @@ mod tests {
         #[cfg(target_os = "windows")]
         fs::write(
             &script_path,
-            "@echo off\r\nset /p line=\r\necho {\"status\":\"properties\",\"properties\":[{\"label\":\"Runtime\",\"value\":\"subprocess\"}]}\r\n",
+            "@echo off\r\nset /p line=\r\necho {\"status\":\"capability\",\"payload\":{\"runtime\":\"subprocess\"}}\r\n",
         )
         .unwrap();
 
@@ -634,7 +702,7 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             fs::write(
                 &script_path,
-                "#!/bin/sh\nread -r _line\nprintf '%s\\n' '{\"status\":\"properties\",\"properties\":[{\"label\":\"Runtime\",\"value\":\"subprocess\"}]}'\n",
+                "#!/bin/sh\nread -r _line\nprintf '%s\\n' '{\"status\":\"capability\",\"payload\":{\"runtime\":\"subprocess\"}}'\n",
             )
             .unwrap();
             let mut perms = fs::metadata(&script_path).unwrap().permissions();
@@ -647,9 +715,11 @@ mod tests {
 id = "test.subproc"
 name = "Mock Subprocess"
 version = "0.1.0"
-kind = "inspector"
 runtime = "subprocess"
 entry = "{entry_name}"
+
+[[capabilities]]
+name = "inspector.extract"
 "#
         ))
         .unwrap();
@@ -660,24 +730,21 @@ entry = "{entry_name}"
             enabled: true,
         };
         let host = PluginHost::new();
-        let req = PluginRequest::InspectProperties {
-            path: PathBuf::from("demo.txt"),
+        let req = PluginRequest::InvokeCapability {
+            capability: "inspector.extract".into(),
+            payload: serde_json::json!({}),
         };
 
-        // Cancelled token must short-circuit immediately.
         let cancelled = CancelToken::new();
         cancelled.cancel();
         assert!(host.invoke(&plugin, &req, &cancelled).is_err());
 
-        // Active invocation must exchange JSON-RPC line cleanly.
         let resp = host.invoke(&plugin, &req, &CancelToken::new()).unwrap();
         match resp {
-            PluginResponse::Properties { properties } => {
-                assert_eq!(properties.len(), 1);
-                assert_eq!(properties[0].label, "Runtime");
-                assert_eq!(properties[0].value, "subprocess");
+            PluginResponse::Capability { payload } => {
+                assert_eq!(payload["runtime"], "subprocess");
             }
-            other => panic!("expected Properties response, got {other:?}"),
+            other => panic!("expected Capability response, got {other:?}"),
         }
 
         let _ = fs::remove_dir_all(&dir);

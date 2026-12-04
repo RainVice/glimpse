@@ -11,14 +11,13 @@ use std::{
     time::Duration,
 };
 
-use glimpse_core::{CancelToken, ErrorSource, FileProbe, PreviewErrorInfo};
+use glimpse_core::{CancelToken, ErrorSource, PreviewErrorInfo};
 use glimpse_decoders::core_registry;
-use glimpse_highlight::enrich_document_highlights;
 use glimpse_ipc::{
     WORKER_PLUGIN_ENTER_MARKER, WORKER_PLUGIN_EXIT_MARKER, WorkerRequest, WorkerResponse,
     read_worker_request, write_worker_response,
 };
-use glimpse_plugin::{PluginHost, PluginRegistry, extract_plugin_error};
+use glimpse_plugin::{DispatchOutcome, PluginHost, PluginRegistry, extract_plugin_error};
 use tracing::info;
 
 const DEFAULT_IDLE_SECS: u64 = 15;
@@ -54,7 +53,7 @@ fn install_worker_panic_hook() {
     }));
 }
 
-fn error_response_from_anyhow(err: anyhow::Error, path: &Path) -> WorkerResponse {
+fn error_response_from_anyhow(err: anyhow::Error, path: Option<&Path>) -> WorkerResponse {
     if let Some(plugin_info) = extract_plugin_error(&err) {
         return WorkerResponse::Error {
             message: plugin_info.summary.clone(),
@@ -62,8 +61,10 @@ fn error_response_from_anyhow(err: anyhow::Error, path: &Path) -> WorkerResponse
         };
     }
     let summary = err.to_string();
-    let info = PreviewErrorInfo::core("glimpse-worker", summary.clone(), format!("{err:#}"))
-        .with_path(path);
+    let mut info = PreviewErrorInfo::core("glimpse-worker", summary.clone(), format!("{err:#}"));
+    if let Some(p) = path {
+        info = info.with_path(p);
+    }
     WorkerResponse::Error {
         message: summary,
         detail: Some(Box::new(info)),
@@ -86,7 +87,6 @@ fn parse_idle_secs() -> u64 {
 fn main() {
     install_worker_panic_hook();
 
-    // Always write logs to stderr; stdout carries binary-framed WorkerResponse packets exclusively.
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .with_env_filter(
@@ -140,117 +140,79 @@ fn main() {
 
     loop {
         match rx.recv_timeout(idle_timeout) {
-            Ok(WorkerRequest::Decode {
+            Ok(WorkerRequest::Open {
                 path,
                 max_redirects,
             }) => {
                 let cancel = CancelToken::new();
-                let resp = match plugins.decode_with_fallback(
+                let resp = match plugins.open_with_fallback(
                     &host,
                     &registry,
                     &path,
                     max_redirects,
                     &cancel,
-                    enrich_document_highlights,
                 ) {
-                    Ok((_, doc)) => WorkerResponse::Document {
-                        document: Box::new(doc),
+                    Ok((_, view)) => WorkerResponse::View {
+                        view: Box::new(view),
                     },
-                    Err(err) => error_response_from_anyhow(err, &path),
+                    Err(err) => error_response_from_anyhow(err, Some(&path)),
                 };
                 if write_worker_response(&mut writer, resp).is_err() {
                     break;
                 }
             }
-            Ok(WorkerRequest::RunAction { path, action_id }) => {
-                let resp = match FileProbe::from_path(&path) {
-                    Ok(probe) => {
-                        let cancel = CancelToken::new();
-                        match plugins.try_run_format_action(&host, &probe, &action_id, &cancel) {
-                            Ok(Some(mut doc)) => {
-                                enrich_document_highlights(&mut doc, &probe, &cancel);
-                                WorkerResponse::Document {
-                                    document: Box::new(doc),
-                                }
-                            }
-                            Ok(None) => {
-                                let msg = format!("no plugin handled action '{action_id}'");
-                                let info = PreviewErrorInfo::core(
-                                    "glimpse-worker",
-                                    msg.clone(),
-                                    msg.clone(),
-                                )
-                                .with_probe(&probe);
-                                WorkerResponse::Error {
-                                    message: msg,
-                                    detail: Some(Box::new(info)),
-                                }
-                            }
-                            Err(err) => error_response_from_anyhow(err, &path),
-                        }
-                    }
-                    Err(err) => error_response_from_anyhow(err.into(), &path),
-                };
-                if write_worker_response(&mut writer, resp).is_err() {
-                    break;
-                }
-            }
-            Ok(WorkerRequest::ExtractArchiveEntry {
-                archive_path,
-                entry_path,
+            Ok(WorkerRequest::Dispatch {
+                plugin_id,
+                path,
+                session_state,
+                event_id,
+                payload,
             }) => {
                 let cancel = CancelToken::new();
-                let resp = match plugins.try_extract_archive_entry(
+                let resp = match plugins.dispatch(
                     &host,
-                    &archive_path,
-                    &entry_path,
+                    &plugin_id,
+                    &path,
+                    session_state,
+                    &event_id,
+                    payload,
                     &cancel,
                 ) {
-                    Ok(temp_path) => WorkerResponse::ExtractedFile { temp_path },
-                    Err(err) => error_response_from_anyhow(err, &archive_path),
+                    Ok(DispatchOutcome::View(view)) => WorkerResponse::View { view },
+                    Ok(DispatchOutcome::Effects {
+                        effects,
+                        session_state,
+                    }) => WorkerResponse::Effects {
+                        effects,
+                        session_state,
+                    },
+                    Err(err) => error_response_from_anyhow(err, Some(&path)),
                 };
                 if write_worker_response(&mut writer, resp).is_err() {
                     break;
                 }
             }
-            Ok(WorkerRequest::FormatSource {
-                content,
-                language_hint,
-                file_name,
+            Ok(WorkerRequest::CallCapability {
+                capability,
+                plugin_id,
+                payload,
             }) => {
                 let cancel = CancelToken::new();
-                let resp = match plugins.try_format_source(
-                    &host,
-                    &content,
-                    language_hint.as_deref(),
-                    &file_name,
-                    &cancel,
-                ) {
-                    Ok(Some(formatted)) => {
-                        let highlighted_lines = glimpse_highlight::highlight_auto(
-                            &formatted,
-                            language_hint.as_deref(),
-                            &file_name,
-                            glimpse_highlight::DEFAULT_MAX_HIGHLIGHT_LINES,
-                            &cancel,
-                        )
-                        .ok()
-                        .and_then(|hl| hl.lines);
-                        WorkerResponse::FormattedSource {
-                            content: formatted,
-                            highlighted_lines,
-                        }
-                    }
-                    Ok(None) => {
-                        let msg = format!("no installed formatter plugin supports `{file_name}`");
-                        let info =
-                            PreviewErrorInfo::core("glimpse-worker", msg.clone(), msg.clone());
-                        WorkerResponse::Error {
-                            message: msg,
-                            detail: Some(Box::new(info)),
-                        }
-                    }
-                    Err(err) => error_response_from_anyhow(err, Path::new(&file_name)),
+                let resp = match serde_json::from_str::<serde_json::Value>(&payload) {
+                    Ok(val) => match plugins.call_capability(
+                        &host,
+                        &capability,
+                        plugin_id.as_deref(),
+                        val,
+                        &cancel,
+                    ) {
+                        Ok(Some(out_val)) => WorkerResponse::Capability {
+                            payload: Some(out_val.to_string()),
+                        },
+                        Ok(None) => WorkerResponse::Capability { payload: None },
+                        Err(err) => error_response_from_anyhow(err, None),
+                    },
+                    Err(err) => error_response_from_anyhow(err.into(), None),
                 };
                 if write_worker_response(&mut writer, resp).is_err() {
                     break;
@@ -269,7 +231,7 @@ fn main() {
             Err(RecvTimeoutError::Timeout) => {
                 info!(
                     idle_secs,
-                    "glimpse-worker idle timeout reached; exiting to reclaim plugin & syntax memory"
+                    "glimpse-worker idle timeout reached; exiting to reclaim plugin memory"
                 );
                 break;
             }
@@ -277,7 +239,5 @@ fn main() {
         }
     }
 
-    // Exit immediately without waiting on the blocking stdin reader thread so the OS
-    // reclaims 100% of plugin DLLs, two-face SyntaxSet, and decoder allocator pages.
     std::process::exit(0);
 }

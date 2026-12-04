@@ -4,13 +4,12 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Disposable out-of-process decoder, plugin host, and shared syntax highlighter for Glimpse."
+description = "Disposable out-of-process plugin host and cross-plugin Capability Bus for Glimpse."
 
 [dependencies]
 anyhow.workspace = true
 glimpse-core.workspace = true
 glimpse-decoders.workspace = true
-glimpse-highlight.workspace = true
 glimpse-ipc.workspace = true
 glimpse-plugin.workspace = true
 serde_json.workspace = true

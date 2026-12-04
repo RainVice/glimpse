@@ -9,7 +9,8 @@ use std::{
 };
 
 use glimpse_core::{
-    CacheKey, FileProbe, PreviewBody, PreviewCache, PreviewDocument, PropertyItem, format_bytes,
+    CacheKey, DefaultCopy, FileProbe, IconToken, InspectorField, InspectorSection, PluginView,
+    PreviewCache, StatusItem, UiNode, cap, format_bytes,
 };
 use glimpse_ipc::{DaemonCommand, IpcServer, read_message};
 use gpui_kit::Window;
@@ -169,26 +170,26 @@ pub fn resolve_navigation_list(initial_paths: Vec<PathBuf>) -> (Vec<PathBuf>, us
     }
 }
 
-/// Decodes a path through the disposable `glimpse-worker` subprocess with `PreviewCache` reuse.
-pub fn decode_via_worker_cached(
+/// Opens a path through the disposable `glimpse-worker` subprocess with `PreviewCache` reuse.
+pub fn open_via_worker_cached(
     path: &Path,
     worker: &WorkerClient,
     cache: &PreviewCache,
     max_redirects: u8,
-) -> anyhow::Result<Arc<PreviewDocument>> {
+) -> anyhow::Result<Arc<PluginView>> {
     let probe = FileProbe::from_path(path)?;
     let key = CacheKey::from_probe(&probe);
     if let Some(hit) = cache.get(&key) {
         return Ok(hit);
     }
 
-    let doc = Arc::new(worker.decode(path, max_redirects)?);
-    cache.insert(key, doc.clone());
-    Ok(doc)
+    let view = Arc::new(worker.open(path, max_redirects)?);
+    cache.insert(key, view.clone());
+    Ok(view)
 }
 
-/// Returns `true` for code/config/plain-text files that benefit from an instant <=32 KiB
-/// synchronous Frame 1 preview while `glimpse-worker` computes full charset/syntax highlights.
+/// Returns `true` for plain UTF-8 source/config files that benefit from an instant <=32 KiB
+/// synchronous Frame 1 `UiNode::VirtualText` preview while `glimpse-worker` runs full plugins.
 fn is_fast_plain_text_candidate(probe: &FileProbe) -> bool {
     if probe.is_dir || probe.looks_binary() {
         return false;
@@ -214,11 +215,11 @@ fn is_fast_plain_text_candidate(probe: &FileProbe) -> bool {
     }
 }
 
-pub fn try_build_fast_text_preview(probe: &FileProbe) -> Option<PreviewDocument> {
+/// Builds a pure v2 [`PluginView`] with a `UiNode::VirtualText` for instant Frame 1 display.
+pub fn try_build_fast_text_preview(probe: &FileProbe) -> Option<PluginView> {
     if !is_fast_plain_text_candidate(probe) {
         return None;
     }
-    // UTF-16 BOM files are decoded accurately by the text plugin's charset detector.
     if probe.header_bytes.starts_with(&[0xFF, 0xFE])
         || probe.header_bytes.starts_with(&[0xFE, 0xFF])
     {
@@ -238,24 +239,36 @@ pub fn try_build_fast_text_preview(probe: &FileProbe) -> Option<PreviewDocument>
 
     let raw = std::str::from_utf8(&buf).ok()?;
     let content = raw.strip_prefix('\u{FEFF}').unwrap_or(raw).to_string();
-    let subtitle = format!("{} · UTF-8", format_bytes(probe.file_size));
 
-    Some(PreviewDocument {
-        title: probe.file_name.clone(),
-        subtitle: Some(subtitle),
-        decoder_id: "fast-text".to_string(),
-        body: PreviewBody::Text {
-            content,
-            encoding: "UTF-8".to_string(),
-            language_hint: probe.extension.clone(),
-            highlighted_lines: None,
-            truncated,
-            total_bytes: probe.file_size,
-        },
-        properties: vec![
-            PropertyItem::new("Size", format_bytes(probe.file_size)),
-            PropertyItem::new("Encoding", "UTF-8"),
+    let body = UiNode::VirtualText {
+        id: "main".to_string(),
+        content: content.clone(),
+        language: probe.extension.clone(),
+        file_name: probe.file_name.clone(),
+        highlighted_lines: None,
+        show_line_numbers: true,
+        allow_word_wrap: true,
+        allow_minimap: true,
+        highlight_capability: Some(cap::TEXT_HIGHLIGHT.to_string()),
+    };
+
+    let mut view = PluginView::new("fast-text", probe.file_name.clone(), body);
+    view.subtitle = Some(format!("{} · UTF-8", format_bytes(probe.file_size)));
+    view.title_icon = Some(IconToken::Code);
+    view.status_items
+        .push(StatusItem::left("encoding", "UTF-8"));
+    view.inspector_sections.push(InspectorSection {
+        id: "fast-text-info".into(),
+        title: "Text".into(),
+        priority: 30,
+        fields: vec![
+            InspectorField::kv("Encoding", "UTF-8"),
+            InspectorField::kv("Size", format_bytes(probe.file_size)),
         ],
-        actions: Vec::new(),
-    })
+    });
+    view.default_copy = Some(DefaultCopy::Text {
+        text: content,
+        toast: None,
+    });
+    Some(view)
 }

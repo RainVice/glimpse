@@ -10,9 +10,9 @@ pub enum ResizeSide {
 }
 
 /// Active pointer-drag resize state tracked on the root window so fast drags never drop capture.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct ActivePaneResize {
-    pub pane_id: &'static str,
+    pub pane_id: String,
     pub start_x: f32,
     pub start_width: f32,
     pub min_width: f32,
@@ -33,11 +33,10 @@ impl ActivePaneResize {
 
 /// Declarative floating panel registered into Glimpse's universal Islands UI workspace.
 ///
-/// Any built-in view panel (Folder Tree, Archive Tree, Markdown TOC, PDF Navigator,
-/// Main Preview, Inspector) or future plugin panel simply constructs an `IslandPane`
-/// and automatically inherits rounded Islands chrome + interactive drag-to-resize splitters.
+/// Any plugin-contributed left sidebar, center preview surface, or host inspector constructs an
+/// `IslandPane` and automatically inherits rounded Islands chrome + drag-to-resize splitters.
 pub struct IslandPane {
-    pub id: &'static str,
+    pub id: String,
     /// `Some(width_px)` for fixed/resizable side islands; `None` for the flexible center island.
     pub width: Option<f32>,
     pub min_width: f32,
@@ -48,14 +47,14 @@ pub struct IslandPane {
 
 impl IslandPane {
     pub fn left_sidebar(
-        id: &'static str,
+        id: impl Into<String>,
         width: f32,
         min_width: f32,
         max_width: f32,
         content: AnyElement,
     ) -> Self {
         Self {
-            id,
+            id: id.into(),
             width: Some(width),
             min_width,
             max_width,
@@ -64,9 +63,9 @@ impl IslandPane {
         }
     }
 
-    pub fn center(id: &'static str, content: AnyElement) -> Self {
+    pub fn center(id: impl Into<String>, content: AnyElement) -> Self {
         Self {
-            id,
+            id: id.into(),
             width: None,
             min_width: 240.0,
             max_width: 4000.0,
@@ -76,14 +75,14 @@ impl IslandPane {
     }
 
     pub fn right_sidebar(
-        id: &'static str,
+        id: impl Into<String>,
         width: f32,
         min_width: f32,
         max_width: f32,
         content: AnyElement,
     ) -> Self {
         Self {
-            id,
+            id: id.into(),
             width: Some(width),
             min_width,
             max_width,
@@ -110,13 +109,12 @@ pub fn island_card(cx: &App) -> Div {
 /// automatically inserting interactive 8px drag-to-resize splitters between adjacent islands.
 pub fn render_island_workspace<FStart>(
     panes: Vec<IslandPane>,
-    active_resize_id: Option<&'static str>,
+    active_resize_id: Option<&str>,
     on_start_resize: FStart,
     cx: &App,
 ) -> AnyElement
 where
-    FStart:
-        Fn(&'static str, f32, f32, f32, ResizeSide, f32, &mut Window, &mut App) + Clone + 'static,
+    FStart: Fn(String, f32, f32, f32, ResizeSide, f32, &mut Window, &mut App) + Clone + 'static,
 {
     let mut row = div()
         .flex()
@@ -129,7 +127,7 @@ where
         .overflow_hidden();
 
     struct PaneMeta {
-        id: &'static str,
+        id: String,
         width: Option<f32>,
         min_width: f32,
         max_width: f32,
@@ -140,7 +138,7 @@ where
     let meta: Vec<PaneMeta> = panes
         .iter()
         .map(|p| PaneMeta {
-            id: p.id,
+            id: p.id.clone(),
             width: p.width,
             min_width: p.min_width,
             max_width: p.max_width,
@@ -166,7 +164,7 @@ where
                 && let Some(w) = left.width
             {
                 Some((
-                    left.id,
+                    left.id.clone(),
                     w,
                     left.min_width,
                     left.max_width,
@@ -176,7 +174,7 @@ where
                 && let Some(w) = right.width
             {
                 Some((
-                    right.id,
+                    right.id.clone(),
                     w,
                     right.min_width,
                     right.max_width,
@@ -187,7 +185,7 @@ where
             };
 
             if let Some((target_id, start_w, min_w, max_w, side)) = drag_target {
-                let is_dragging = active_resize_id == Some(target_id);
+                let is_dragging = active_resize_id == Some(target_id.as_str());
                 let pill_color = if is_dragging {
                     cx.theme().primary.opacity(0.9)
                 } else {
@@ -195,11 +193,10 @@ where
                 };
                 let pill_hover_color = cx.theme().primary.opacity(0.7);
                 let cb = on_start_resize.clone();
+                let split_el_id = format!("island-splitter-{idx}-{target_id}");
 
                 let splitter = div()
-                    .id(ElementId::Name(
-                        format!("island-splitter-{idx}-{target_id}").into(),
-                    ))
+                    .id(ElementId::Name(split_el_id.into()))
                     .w(px(8.0))
                     .h_full()
                     .flex()
@@ -213,7 +210,16 @@ where
                         move |event: &MouseDownEvent, window, cx| {
                             cx.stop_propagation();
                             let start_x: f32 = event.position.x.into();
-                            cb(target_id, start_w, min_w, max_w, side, start_x, window, cx);
+                            cb(
+                                target_id.clone(),
+                                start_w,
+                                min_w,
+                                max_w,
+                                side,
+                                start_x,
+                                window,
+                                cx,
+                            );
                         },
                     )
                     .child(
@@ -228,7 +234,6 @@ where
                     );
                 row = row.child(splitter);
             } else {
-                // Non-resizable static island gap
                 row = row.child(div().w(px(8.0)).flex_shrink_0());
             }
         }

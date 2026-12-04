@@ -61,6 +61,12 @@
       "crate": "glimpse-plugin-formatter",
       "dir": "plugins/formatter",
       "lib": "glimpse_plugin_formatter"
+    },
+    {
+      "id": "dev.glimpse.highlight",
+      "crate": "glimpse-plugin-highlight",
+      "dir": "plugins/highlight",
+      "lib": "glimpse_plugin_highlight"
     }
   ]
 }

@@ -5,7 +5,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use glimpse_core::PreviewBody;
+use glimpse_core::UiNode;
 use glimpse_ipc::{WorkerRequest, WorkerResponse, read_worker_response, write_worker_request};
 
 #[test]
@@ -28,18 +28,18 @@ fn worker_decodes_reloads_and_exits_cleanly_on_shutdown() {
 
     write_worker_request(
         &mut stdin,
-        &WorkerRequest::Decode {
+        &WorkerRequest::Open {
             path: sample.clone(),
             max_redirects: 2,
         },
     )
     .unwrap();
     match read_worker_response(&mut stdout).unwrap() {
-        WorkerResponse::Document { document } => {
-            assert_eq!(document.title, "sample.bin");
-            assert!(matches!(document.body, PreviewBody::Hex { .. }));
+        WorkerResponse::View { view } => {
+            assert_eq!(view.title, "sample.bin");
+            assert!(matches!(view.body, UiNode::VirtualText { .. }));
         }
-        other => panic!("expected Document response, got {other:?}"),
+        other => panic!("expected View response, got {other:?}"),
     }
 
     write_worker_request(&mut stdin, &WorkerRequest::ReloadPlugins).unwrap();
@@ -106,7 +106,7 @@ fn worker_returns_structured_error_detail_for_missing_file() {
 
     write_worker_request(
         &mut stdin,
-        &WorkerRequest::Decode {
+        &WorkerRequest::Open {
             path: missing.clone(),
             max_redirects: 2,
         },

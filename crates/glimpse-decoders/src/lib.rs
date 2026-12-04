@@ -6,10 +6,9 @@ use glimpse_core::DecoderRegistry;
 pub use fallback::HexFallbackDecoder;
 pub use plugin_package::PluginPackageDecoder;
 
-/// Minimal microkernel core registry bundled inside `glimpse-viewer`:
-/// contains ONLY `.glimpseplugin` package installation preview and the
-/// unknown-file Hex/Info fallback. All format viewers live in the independent
-/// `RainVice/glimpse-plugin` repository and run as native/WASM plugins discovered at runtime.
+/// Minimal microkernel core fallback registry:
+/// contains ONLY `.glimpseplugin` package installation preview and the unknown-file Hex/Info
+/// fallback. All format viewers, highlighters, formatters, and inspectors live in plugins.
 pub fn core_registry() -> DecoderRegistry {
     let mut registry = DecoderRegistry::new();
     registry.register(PluginPackageDecoder);
@@ -20,7 +19,7 @@ pub fn core_registry() -> DecoderRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use glimpse_core::{CancelToken, FileProbe, PreviewBody};
+    use glimpse_core::{CancelToken, FileProbe, UiNode};
     use std::fs;
 
     #[test]
@@ -32,9 +31,9 @@ mod tests {
 
         let probe = FileProbe::from_path(&bin_path).unwrap();
         let registry = core_registry();
-        let doc = registry.decode(&probe, &CancelToken::new()).unwrap();
-        assert_eq!(doc.decoder_id, "builtin.hex_fallback");
-        assert!(matches!(doc.body, PreviewBody::Hex { .. }));
+        let view = registry.decode(&probe, &CancelToken::new()).unwrap();
+        assert_eq!(view.plugin_id, "builtin.hex_fallback");
+        assert!(matches!(view.body, UiNode::VirtualText { .. }));
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -46,9 +45,9 @@ mod tests {
 
         let probe = FileProbe::from_path(&dir).unwrap();
         let registry = core_registry();
-        let doc = registry.decode(&probe, &CancelToken::new()).unwrap();
-        assert_eq!(doc.decoder_id, "builtin.hex_fallback");
-        assert!(matches!(doc.body, PreviewBody::PropertyCard { .. }));
+        let view = registry.decode(&probe, &CancelToken::new()).unwrap();
+        assert_eq!(view.plugin_id, "builtin.hex_fallback");
+        assert!(matches!(view.body, UiNode::Stack { .. }));
 
         let _ = fs::remove_dir_all(&dir);
     }

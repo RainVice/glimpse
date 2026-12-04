@@ -1,14 +1,14 @@
 use std::{
     collections::VecDeque,
     io::{BufRead, BufReader, BufWriter},
-    path::{Path, PathBuf},
+    path::Path,
     process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio},
     sync::{Arc, Mutex},
     thread::JoinHandle,
 };
 
 use anyhow::{Context, Result, bail};
-use glimpse_core::{ErrorSource, PreviewDocument, PreviewErrorInfo};
+use glimpse_core::{ErrorSource, HostEffect, PluginView, PreviewErrorInfo};
 use glimpse_ipc::{
     IpcError, WORKER_PLUGIN_ENTER_MARKER, WORKER_PLUGIN_EXIT_MARKER, WorkerRequest, WorkerResponse,
     read_worker_response, write_worker_request,
@@ -17,6 +17,16 @@ use tracing::{debug, warn};
 
 const MAX_STDERR_LINES: usize = 80;
 const MAX_STDERR_LINE_CHARS: usize = 512;
+
+/// Outcome of dispatching an interactive event to a plugin via `glimpse-worker`.
+#[derive(Debug)]
+pub enum WorkerDispatchResult {
+    View(Box<PluginView>),
+    Effects {
+        effects: Vec<HostEffect>,
+        session_state: Option<String>,
+    },
+}
 
 /// Structured worker/plugin error returned by [`WorkerClient`] so the viewer UI can
 /// render full diagnostic details and route issues to the right repository.
@@ -131,11 +141,9 @@ impl Drop for WorkerProcess {
     }
 }
 
-/// Thread-safe client for a disposable out-of-process `glimpse-worker` subprocess.
+/// Thread-safe v2 client for a disposable out-of-process `glimpse-worker` subprocess.
 ///
-/// Spawns the worker lazily on first decode, keeps a persistent binary-framed pipe
-/// while active, captures stderr + active-plugin crash attribution markers, and
-/// transparently respawns if the worker auto-exited after its idle timeout.
+/// Supports strictly 3 universal format-blind operations: `open`, `dispatch`, and `call_capability`.
 pub struct WorkerClient {
     idle_secs: u64,
     state: Mutex<Option<WorkerProcess>>,
@@ -149,75 +157,73 @@ impl WorkerClient {
         }
     }
 
-    pub fn decode(&self, path: &Path, max_redirects: u8) -> Result<PreviewDocument> {
-        let req = WorkerRequest::Decode {
+    pub fn open(&self, path: &Path, max_redirects: u8) -> Result<PluginView> {
+        let req = WorkerRequest::Open {
             path: path.to_path_buf(),
             max_redirects,
         };
         match self.request(&req, Some(path))? {
-            WorkerResponse::Document { document } => Ok(*document),
+            WorkerResponse::View { view } => Ok(*view),
             WorkerResponse::Error { message, detail } => {
                 Err(worker_response_to_error(message, detail, Some(path)))
             }
-            other => bail!("unexpected worker response for decode: {other:?}"),
+            other => bail!("unexpected worker response for open: {other:?}"),
         }
     }
 
-    pub fn run_action(&self, path: &Path, action_id: &str) -> Result<PreviewDocument> {
-        let req = WorkerRequest::RunAction {
+    pub fn dispatch(
+        &self,
+        plugin_id: &str,
+        path: &Path,
+        session_state: Option<&str>,
+        event_id: &str,
+        payload: Option<&str>,
+    ) -> Result<WorkerDispatchResult> {
+        let req = WorkerRequest::Dispatch {
+            plugin_id: plugin_id.to_string(),
             path: path.to_path_buf(),
-            action_id: action_id.to_string(),
+            session_state: session_state.map(str::to_string),
+            event_id: event_id.to_string(),
+            payload: payload.map(str::to_string),
         };
         match self.request(&req, Some(path))? {
-            WorkerResponse::Document { document } => Ok(*document),
+            WorkerResponse::View { view } => Ok(WorkerDispatchResult::View(view)),
+            WorkerResponse::Effects {
+                effects,
+                session_state,
+            } => Ok(WorkerDispatchResult::Effects {
+                effects,
+                session_state,
+            }),
             WorkerResponse::Error { message, detail } => {
                 Err(worker_response_to_error(message, detail, Some(path)))
             }
-            other => bail!("unexpected worker response for action: {other:?}"),
+            other => bail!("unexpected worker response for dispatch: {other:?}"),
         }
     }
 
-    pub fn extract_archive_entry(&self, archive_path: &Path, entry_path: &str) -> Result<PathBuf> {
-        let req = WorkerRequest::ExtractArchiveEntry {
-            archive_path: archive_path.to_path_buf(),
-            entry_path: entry_path.to_string(),
-        };
-        match self.request(&req, Some(archive_path))? {
-            WorkerResponse::ExtractedFile { temp_path } => Ok(temp_path),
-            WorkerResponse::Error { message, detail } => Err(worker_response_to_error(
-                message,
-                detail,
-                Some(archive_path),
-            )),
-            other => bail!("unexpected worker response for archive extraction: {other:?}"),
-        }
-    }
-
-    pub fn format_source(
+    pub fn call_capability(
         &self,
-        content: &str,
-        language_hint: Option<&str>,
-        file_name: &str,
-    ) -> Result<(String, Option<Vec<Vec<glimpse_core::StyledSpan>>>)> {
-        let req = WorkerRequest::FormatSource {
-            content: content.to_string(),
-            language_hint: language_hint.map(str::to_string),
-            file_name: file_name.to_string(),
+        capability: &str,
+        plugin_id: Option<&str>,
+        payload_json: &str,
+    ) -> Result<Option<String>> {
+        let req = WorkerRequest::CallCapability {
+            capability: capability.to_string(),
+            plugin_id: plugin_id.map(str::to_string),
+            payload: payload_json.to_string(),
         };
         match self.request(&req, None)? {
-            WorkerResponse::FormattedSource {
-                content,
-                highlighted_lines,
-            } => Ok((content, highlighted_lines)),
+            WorkerResponse::Capability { payload } => Ok(payload),
             WorkerResponse::Error { message, detail } => {
                 Err(worker_response_to_error(message, detail, None))
             }
-            other => bail!("unexpected worker response for format_source: {other:?}"),
+            other => bail!("unexpected worker response for call_capability: {other:?}"),
         }
     }
 
     /// Reloads plugin manifests if a worker process is currently alive (a fresh worker
-    /// spawned later automatically scans the latest bundled + user plugin directories).
+    /// spawned later automatically scans the latest unified plugins directory).
     pub fn reload_plugins(&self) {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let Some(proc) = guard.as_mut() else {
@@ -275,7 +281,6 @@ impl WorkerClient {
             match proc.send_and_recv(req) {
                 Ok(resp) => return Ok(resp),
                 Err(IpcError::Io(err)) if attempt == 0 && had_existing => {
-                    // Worker likely self-exited right at its idle boundary; respawn cleanly once.
                     debug!(error = %err, "retrying request on freshly respawned glimpse-worker");
                     *guard = None;
                 }

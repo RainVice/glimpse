@@ -2,12 +2,13 @@ use std::{fs::File, io::Read};
 
 use anyhow::{Context, Result, bail};
 use glimpse_core::{
-    CancelToken, Decoder, FileProbe, PluginManifest, PreviewAction, PreviewBody, PreviewDocument,
-    PropertyItem, format_bytes,
+    Align, CancelToken, Decoder, Direction, EventTarget, FileProbe, HeaderItem, HostEffect,
+    IconToken, InspectorField, InspectorSection, Justify, PluginManifest, PluginView, SurfaceStyle,
+    TextSize, TextWeight, UiNode, UiTone, format_bytes,
 };
 
 /// Built-in previewer for `.glimpseplugin` packages. Displays plugin metadata,
-/// handled extensions, and requested permissions alongside a one-click Install action.
+/// declared capabilities, and requested permissions alongside a one-click Install button.
 pub struct PluginPackageDecoder;
 
 impl Decoder for PluginPackageDecoder {
@@ -23,7 +24,7 @@ impl Decoder for PluginPackageDecoder {
         !probe.is_dir && probe.extension.as_deref() == Some("glimpseplugin")
     }
 
-    fn decode(&self, probe: &FileProbe, cancel: &CancelToken) -> Result<PreviewDocument> {
+    fn decode(&self, probe: &FileProbe, cancel: &CancelToken) -> Result<PluginView> {
         if cancel.is_cancelled() {
             bail!("plugin package inspection cancelled");
         }
@@ -40,16 +41,18 @@ impl Decoder for PluginPackageDecoder {
         };
         let manifest = PluginManifest::from_toml_str(&raw)?;
 
-        let exts = if manifest.extensions.is_empty() {
-            "(MIME / catch-all)".to_string()
-        } else {
-            manifest
-                .extensions
-                .iter()
-                .map(|e| format!(".{e}"))
-                .collect::<Vec<_>>()
-                .join(", ")
-        };
+        let caps = manifest
+            .capabilities
+            .iter()
+            .map(|c| {
+                if c.extensions.is_empty() {
+                    c.name.clone()
+                } else {
+                    format!("{} ({})", c.name, c.extensions.join(", "))
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" · ");
 
         let perms = if manifest.permissions.is_empty() {
             "None (pure sandbox)".to_string()
@@ -64,40 +67,157 @@ impl Decoder for PluginPackageDecoder {
 
         let runtime_badge = match manifest.runtime {
             glimpse_core::PluginRuntime::Native => {
-                "Native (.dll / .dylib) — Native code speed & host permissions; install from trusted sources only"
+                "Native (.dll / .dylib) — Native code speed; install from trusted sources only"
             }
             glimpse_core::PluginRuntime::Wasm => "WASM — Sandboxed execution (recommended)",
             glimpse_core::PluginRuntime::Subprocess => "Subprocess — External process via JSON-RPC",
         };
 
-        let summary = if manifest.description.is_empty() {
-            runtime_badge.to_string()
-        } else {
-            format!("{} · {runtime_badge}", manifest.description)
-        };
+        let install_target = EventTarget::host(HostEffect::InstallPluginPackage {
+            path: probe.path.to_string_lossy().into_owned(),
+        });
 
-        let properties = vec![
-            PropertyItem::new("Plugin ID", manifest.id.clone()),
-            PropertyItem::new("Version", manifest.version.clone()),
-            PropertyItem::new("Extension Point", format!("{:?}", manifest.kind)),
-            PropertyItem::new("Runtime", runtime_badge),
-            PropertyItem::new("Priority", manifest.priority.to_string()),
-            PropertyItem::new("Extensions", exts),
-            PropertyItem::new("Permissions", perms),
-            PropertyItem::new("Package Size", format_bytes(probe.file_size)),
+        let rows = vec![
+            ("Plugin ID", manifest.id.clone()),
+            ("Version", manifest.version.clone()),
+            ("Capabilities", caps.clone()),
+            ("Runtime", runtime_badge.to_string()),
+            ("Permissions", perms.clone()),
+            ("Package Size", format_bytes(probe.file_size)),
         ];
 
-        Ok(PreviewDocument {
-            title: format!("{} v{}", manifest.name, manifest.version),
-            subtitle: Some(format!("Glimpse Plugin Package · {:?}", manifest.runtime)),
-            decoder_id: self.id().to_string(),
-            body: PreviewBody::PropertyCard {
-                heading: format!("Install \"{}\"?", manifest.name),
-                summary: Some(summary),
+        let mut card_children = vec![
+            UiNode::Text {
+                text: format!("Install \"{}\"?", manifest.name),
+                size: TextSize::Lg,
+                weight: TextWeight::Semibold,
+                tone: UiTone::Default,
+                monospace: false,
+                font_family: None,
+                selectable: false,
+                truncate: false,
             },
-            properties,
-            actions: vec![PreviewAction::new("install_plugin", "Install Plugin")],
-        })
+            UiNode::Text {
+                text: if manifest.description.is_empty() {
+                    runtime_badge.to_string()
+                } else {
+                    format!("{} · {runtime_badge}", manifest.description)
+                },
+                size: TextSize::Sm,
+                weight: TextWeight::Normal,
+                tone: UiTone::Muted,
+                monospace: false,
+                font_family: None,
+                selectable: false,
+                truncate: false,
+            },
+            UiNode::Divider,
+        ];
+
+        for (label, val) in &rows {
+            card_children.push(UiNode::Stack {
+                direction: Direction::Row,
+                gap: 12.0,
+                padding: 0.0,
+                align: Align::Start,
+                justify: Justify::Between,
+                surface: SurfaceStyle::None,
+                border: false,
+                rounded: false,
+                fill: false,
+                max_width: None,
+                children: vec![
+                    UiNode::muted_text(*label),
+                    UiNode::Text {
+                        text: val.clone(),
+                        size: TextSize::Xs,
+                        weight: TextWeight::Normal,
+                        tone: UiTone::Default,
+                        monospace: false,
+                        font_family: None,
+                        selectable: true,
+                        truncate: false,
+                    },
+                ],
+            });
+        }
+
+        card_children.push(UiNode::Stack {
+            direction: Direction::Row,
+            gap: 8.0,
+            padding: 4.0,
+            align: Align::Center,
+            justify: Justify::Start,
+            surface: SurfaceStyle::None,
+            border: false,
+            rounded: false,
+            fill: false,
+            max_width: None,
+            children: vec![UiNode::Button {
+                id: "install-plugin-card-btn".into(),
+                label: Some("Install Plugin".into()),
+                icon: Some(IconToken::Download),
+                tooltip: None,
+                primary: true,
+                active: false,
+                disabled: false,
+                action: install_target.clone(),
+            }],
+        });
+
+        let body = UiNode::Stack {
+            direction: Direction::Column,
+            gap: 0.0,
+            padding: 24.0,
+            align: Align::Center,
+            justify: Justify::Center,
+            surface: SurfaceStyle::None,
+            border: false,
+            rounded: false,
+            fill: true,
+            max_width: None,
+            children: vec![UiNode::Stack {
+                direction: Direction::Column,
+                gap: 10.0,
+                padding: 20.0,
+                align: Align::Stretch,
+                justify: Justify::Start,
+                surface: SurfaceStyle::Card,
+                border: true,
+                rounded: true,
+                fill: false,
+                max_width: Some(520.0),
+                children: card_children,
+            }],
+        };
+
+        let mut view = PluginView::new(
+            self.id(),
+            format!("{} v{}", manifest.name, manifest.version),
+            body,
+        );
+        view.subtitle = Some(format!("Glimpse Plugin Package · {:?}", manifest.runtime));
+        view.title_icon = Some(IconToken::Package);
+        view.header_items.push(HeaderItem::Button {
+            id: "install-plugin-hdr".into(),
+            icon: Some(IconToken::Download),
+            label: Some("Install".into()),
+            tooltip: Some("Install Plugin".into()),
+            active: false,
+            primary: true,
+            disabled: false,
+            action: install_target,
+        });
+        view.inspector_sections.push(InspectorSection {
+            id: "plugin-package".into(),
+            title: "Plugin Package".into(),
+            priority: 80,
+            fields: rows
+                .into_iter()
+                .map(|(k, v)| InspectorField::kv(k, v))
+                .collect(),
+        });
+        Ok(view)
     }
 }
 
@@ -107,7 +227,7 @@ mod tests {
     use std::io::Write;
 
     #[test]
-    fn previews_glimpseplugin_package_with_install_action() {
+    fn previews_glimpseplugin_package_with_install_header_button() {
         let dir = std::env::temp_dir().join(format!("glimpse-pkg-dec-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -124,10 +244,12 @@ id = "community.torrent"
 name = "Torrent Inspector"
 version = "0.2.0"
 description = "Preview BitTorrent metadata and file trees."
-kind = "format"
 runtime = "wasm"
-priority = 80
 entry = "torrent.wasm"
+
+[[capabilities]]
+name = "preview.open"
+priority = 80
 extensions = ["torrent"]
 "#,
             )
@@ -140,16 +262,18 @@ extensions = ["torrent"]
         let probe = FileProbe::from_path(&pkg_path).unwrap();
         let decoder = PluginPackageDecoder;
         assert!(decoder.can_handle(&probe));
-        let doc = decoder.decode(&probe, &CancelToken::new()).unwrap();
+        let view = decoder.decode(&probe, &CancelToken::new()).unwrap();
 
-        assert_eq!(doc.decoder_id, "builtin.plugin_installer");
-        assert!(doc.actions.iter().any(|a| a.id == "install_plugin"));
-        assert!(matches!(doc.body, PreviewBody::PropertyCard { .. }));
-        assert!(
-            doc.properties
-                .iter()
-                .any(|p| p.label == "Plugin ID" && p.value == "community.torrent")
-        );
+        assert_eq!(view.plugin_id, "builtin.plugin_installer");
+        assert!(matches!(
+            view.header_items.first(),
+            Some(HeaderItem::Button {
+                action: EventTarget::Host {
+                    effect: HostEffect::InstallPluginPackage { .. }
+                },
+                ..
+            })
+        ));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

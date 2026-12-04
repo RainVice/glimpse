@@ -1,0 +1,368 @@
+use std::rc::Rc;
+
+use glimpse_core::{EventTarget, GridCell, GridColumn, GridRow, TableAlignment};
+use gpui_kit::{base::Scrollbar, component::ActiveTheme, prelude::FluentBuilder as _, *};
+
+use super::{SearchMatcher, active_accent_colors, rich_text::build_inline_spans};
+
+const GRID_OVERSCAN: usize = 12;
+
+/// Renders a generic virtualized multi-column `UiNode::DataGrid` natively in GPUI.
+///
+/// Powers directory browsers, archive tables, CSV/Excel spreadsheets, and Markdown tables
+/// uniformly with clickable sortable column headers, tree indentation (`row.depth`), cell
+/// selection, search match highlights, and O(1) virtual scrolling.
+#[allow(clippy::too_many_arguments)]
+pub fn render_data_grid<FRender, FDispatch, FSelectCell>(
+    id: &str,
+    columns: &[GridColumn],
+    rows: &[GridRow],
+    sort_col: Option<usize>,
+    sort_asc: bool,
+    striped: bool,
+    compact: bool,
+    empty_message: Option<&str>,
+    on_sort: Option<&EventTarget>,
+    selected_cell: Option<(usize, usize)>,
+    scroll_handle: &ScrollHandle,
+    search: &SearchMatcher,
+    active_match_row: Option<usize>,
+    render_node: FRender,
+    on_dispatch: FDispatch,
+    on_select_cell: FSelectCell,
+    cx: &App,
+) -> AnyElement
+where
+    FRender: Fn(&glimpse_core::UiNode) -> AnyElement,
+    FDispatch: Fn(EventTarget, &mut Window, &mut App) + Clone + 'static,
+    FSelectCell: Fn(String, usize, usize, &mut Window, &mut App) + Clone + 'static,
+{
+    let fg = cx.theme().foreground;
+    let muted = cx.theme().muted_foreground;
+    let border = cx.theme().border.opacity(0.45);
+    let header_bg = cx.theme().secondary.opacity(0.55);
+    let stripe_bg = cx.theme().secondary.opacity(0.22);
+    let hover_bg = cx.theme().secondary.opacity(0.6);
+    let (accent_base, accent_fg, accent_bg) = active_accent_colors(cx);
+    let match_bg = Hsla::from(rgb(0xF59E0B)).opacity(0.12);
+    let active_match_bg = Hsla::from(rgb(0xF97316)).opacity(0.22);
+
+    let on_dispatch = Rc::new(on_dispatch);
+    let on_select_cell = Rc::new(on_select_cell);
+
+    // Sticky column header row
+    let mut header_row = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .w_full()
+        .min_w(px(0.0))
+        .h(px(30.0))
+        .px_3()
+        .gap_2()
+        .flex_shrink_0()
+        .bg(header_bg)
+        .border_b_1()
+        .border_color(border)
+        .text_xs()
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(muted);
+
+    for (col_idx, col) in columns.iter().enumerate() {
+        let is_sorted = sort_col == Some(col_idx);
+        let arrow = if is_sorted {
+            if sort_asc { " ▲" } else { " ▼" }
+        } else {
+            ""
+        };
+        let label = format!("{}{}", col.label, arrow);
+        let mut cell = apply_col_layout(
+            div()
+                .id(ElementId::Name(format!("grid-{id}-hdr-{col_idx}").into()))
+                .flex()
+                .flex_row()
+                .items_center()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .truncate()
+                .text_color(if is_sorted { accent_fg } else { muted }),
+            col,
+        );
+
+        if col.sortable
+            && let Some(sort_target) = on_sort
+        {
+            let target = with_sort_col_payload(sort_target, col_idx);
+            let cb = Rc::clone(&on_dispatch);
+            cell = cell
+                .cursor_pointer()
+                .rounded_sm()
+                .px_1()
+                .hover(move |s| s.bg(hover_bg))
+                .on_click(move |_, window, cx| {
+                    cb(target.clone(), window, cx);
+                });
+        }
+        header_row = header_row.child(cell.child(label));
+    }
+
+    if rows.is_empty() {
+        return div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .size_full()
+            .min_w(px(0.0))
+            .min_h(px(0.0))
+            .when(!columns.is_empty(), |d| d.child(header_row))
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .size_full()
+                    .items_center()
+                    .justify_center()
+                    .p_6()
+                    .text_sm()
+                    .text_color(muted)
+                    .child(empty_message.unwrap_or("Empty").to_string()),
+            )
+            .into_any_element();
+    }
+
+    let row_h = if compact { 26.0 } else { 32.0 };
+    let cur_y: f32 = (-scroll_handle.offset().y).into();
+    let vp_h: f32 = scroll_handle.bounds().size.height.into();
+    let vp_h = if vp_h.is_finite() && vp_h > 32.0 {
+        vp_h
+    } else {
+        640.0
+    };
+    let total = rows.len();
+    let first = ((cur_y.max(0.0) / row_h).floor() as usize).min(total);
+    let vis = ((vp_h / row_h).ceil() as usize).max(1);
+    let start = first.saturating_sub(GRID_OVERSCAN).min(total);
+    let end = first
+        .saturating_add(vis)
+        .saturating_add(GRID_OVERSCAN)
+        .min(total);
+    let top_spacer = start as f32 * row_h;
+    let bottom_spacer = total.saturating_sub(end) as f32 * row_h;
+
+    let mut body = div().flex().flex_col().w_full().min_w(px(0.0));
+    if top_spacer > 0.5 {
+        body = body.child(div().w_full().h(px(top_spacer)).flex_shrink_0());
+    }
+
+    for (row_idx, row_data) in rows.iter().enumerate().take(end).skip(start) {
+        let is_match = search.is_active() && search.is_match(&row_data.searchable_text);
+        let is_active_match = active_match_row == Some(row_idx) && is_match;
+
+        let mut row_el = div()
+            .id(ElementId::Name(format!("grid-{id}-r-{row_idx}").into()))
+            .flex()
+            .flex_row()
+            .items_center()
+            .w_full()
+            .min_w(px(0.0))
+            .h(px(row_h))
+            .px_3()
+            .gap_2()
+            .flex_shrink_0()
+            .border_b_1()
+            .border_color(border.opacity(0.45))
+            .text_xs()
+            .text_color(fg);
+
+        if row_data.selected {
+            row_el = row_el.bg(accent_bg);
+        } else if is_active_match {
+            row_el = row_el.bg(active_match_bg);
+        } else if is_match {
+            row_el = row_el.bg(match_bg);
+        } else if striped && row_idx % 2 == 1 {
+            row_el = row_el.bg(stripe_bg);
+        }
+
+        if let Some(target) = row_data.on_click.clone() {
+            let cb = Rc::clone(&on_dispatch);
+            row_el = row_el
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover_bg))
+                .on_click(move |_, window, cx| {
+                    cb(target.clone(), window, cx);
+                });
+        } else {
+            row_el = row_el.hover(move |s| s.bg(hover_bg.opacity(0.55)));
+        }
+
+        for (col_idx, col) in columns.iter().enumerate() {
+            let is_cell_selected = selected_cell == Some((row_idx, col_idx));
+            let mut cell_div = apply_col_layout(
+                div()
+                    .id(ElementId::Name(
+                        format!("grid-{id}-c-{row_idx}-{col_idx}").into(),
+                    ))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .h_full()
+                    .overflow_hidden()
+                    .whitespace_nowrap(),
+                col,
+            );
+
+            if col_idx == 0 && row_data.depth > 0 {
+                cell_div = cell_div.pl(px(f32::from(row_data.depth.min(10)) * 16.0));
+            }
+
+            if is_cell_selected {
+                cell_div = cell_div
+                    .bg(accent_bg)
+                    .border_1()
+                    .border_color(accent_base.opacity(0.65))
+                    .rounded_sm()
+                    .px_1();
+            }
+
+            // Allow cell selection when row itself is not a navigation/click row.
+            if row_data.on_click.is_none() {
+                let grid_id = id.to_string();
+                let sel_cb = Rc::clone(&on_select_cell);
+                cell_div = cell_div.on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                    sel_cb(grid_id.clone(), row_idx, col_idx, window, cx);
+                });
+            }
+
+            let cell_content: AnyElement = match row_data.cells.get(col_idx) {
+                Some(GridCell::Text { text }) => {
+                    if search.is_active() {
+                        let ranges = search.find_ranges(text);
+                        if !ranges.is_empty() {
+                            let bg = if is_active_match {
+                                Hsla::from(rgb(0xF97316)).opacity(0.45)
+                            } else {
+                                Hsla::from(rgb(0xF59E0B)).opacity(0.30)
+                            };
+                            let hl: Vec<_> = ranges
+                                .into_iter()
+                                .map(|r| {
+                                    (
+                                        r,
+                                        HighlightStyle {
+                                            background_color: Some(bg),
+                                            ..Default::default()
+                                        },
+                                    )
+                                })
+                                .collect();
+                            div()
+                                .truncate()
+                                .child(StyledText::new(text.clone()).with_highlights(hl))
+                                .into_any_element()
+                        } else {
+                            div().truncate().child(text.clone()).into_any_element()
+                        }
+                    } else {
+                        div().truncate().child(text.clone()).into_any_element()
+                    }
+                }
+                Some(GridCell::Rich { spans }) => {
+                    let (plain, hl, _) = build_inline_spans(spans, search, is_active_match, cx);
+                    if hl.is_empty() {
+                        div().truncate().child(plain).into_any_element()
+                    } else {
+                        div()
+                            .truncate()
+                            .child(StyledText::new(plain).with_highlights(hl))
+                            .into_any_element()
+                    }
+                }
+                Some(GridCell::Node { node }) => render_node(node),
+                None => div().into_any_element(),
+            };
+
+            row_el = row_el.child(cell_div.child(cell_content));
+        }
+
+        body = body.child(row_el);
+    }
+
+    if bottom_spacer > 0.5 {
+        body = body.child(div().w_full().h(px(bottom_spacer)).flex_shrink_0());
+    }
+
+    let viewport = div()
+        .id(ElementId::Name(format!("grid-scroll-{id}").into()))
+        .flex()
+        .flex_col()
+        .flex_1()
+        .size_full()
+        .min_w(px(0.0))
+        .min_h(px(0.0))
+        .overflow_y_scroll()
+        .track_scroll(scroll_handle)
+        .child(body);
+
+    div()
+        .flex()
+        .flex_col()
+        .flex_1()
+        .size_full()
+        .min_w(px(0.0))
+        .min_h(px(0.0))
+        .overflow_hidden()
+        .when(!columns.is_empty(), |d| d.child(header_row))
+        .child(
+            div()
+                .relative()
+                .flex()
+                .flex_1()
+                .size_full()
+                .min_w(px(0.0))
+                .min_h(px(0.0))
+                .overflow_hidden()
+                .child(viewport)
+                .child(Scrollbar::vertical(scroll_handle)),
+        )
+        .into_any_element()
+}
+
+fn apply_col_layout(mut el: Stateful<Div>, col: &GridColumn) -> Stateful<Div> {
+    if col.width_weight <= 0.01 {
+        el = el.w(px(col.min_width.max(48.0))).flex_shrink_0();
+    } else {
+        el = el.flex_1().min_w(px(col.min_width.max(40.0)));
+        if let Some(max_w) = col.max_width {
+            el = el.max_w(px(max_w));
+        }
+    }
+    match col.align {
+        TableAlignment::Right => el.justify_end(),
+        TableAlignment::Center => el.justify_center(),
+        TableAlignment::Left | TableAlignment::None => el.justify_start(),
+    }
+}
+
+fn with_sort_col_payload(base: &EventTarget, col_idx: usize) -> EventTarget {
+    match base {
+        EventTarget::Plugin { event_id, .. } => EventTarget::Plugin {
+            event_id: event_id.clone(),
+            payload: Some(col_idx.to_string()),
+        },
+        EventTarget::Contributor {
+            plugin_id,
+            capability,
+            action_id,
+            ..
+        } => EventTarget::Contributor {
+            plugin_id: plugin_id.clone(),
+            capability: capability.clone(),
+            action_id: action_id.clone(),
+            payload: Some(col_idx.to_string()),
+        },
+        EventTarget::Host { effect } => EventTarget::Host {
+            effect: effect.clone(),
+        },
+    }
+}

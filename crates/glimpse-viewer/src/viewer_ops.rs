@@ -1,0 +1,1946 @@
+use std::{
+    borrow::Cow,
+    collections::HashSet,
+    fs,
+    ops::Range,
+    path::{Path, PathBuf},
+    sync::{Arc, atomic::Ordering},
+    time::{Duration, Instant},
+};
+
+use glimpse_core::{
+    CancelToken, EmbeddedTarget, EventTarget, FileProbe, HighlightRequest, HighlightResponse,
+    HostEffect, ImageFormatKind, MediaSource, PluginView, PreviewErrorInfo, TextTransformRequest,
+    TextTransformResponse, UiNode, build_hex_fallback_view, cap,
+};
+use glimpse_platform::{PlatformBridge, native_platform};
+use gpui_kit::{
+    base::{TextSelection, TextSelectionHandle},
+    component::input::{InputEvent, InputState},
+    *,
+};
+
+use crate::{
+    ipc_queue::{open_via_worker_cached, try_build_fast_text_preview},
+    state::{
+        ActiveTextTransform, ActiveWebFrame, EmbeddedSlotState, GlimpseViewer, LightboxState,
+        MAX_VIEWPORT_HL_CACHE_ENTRIES, ViewSurfaceState, ViewportHighlightResult,
+        VirtualTextSurface,
+    },
+    ui_runtime::{
+        media_stage::{
+            ImageStageState, sniff_image_format_and_dims, to_gpui_image_format, wrap_rotated_svg,
+        },
+        virtual_text::{MAX_TEXT_SELECTION_POOL, PreparedTextView, ViewportSliceKey},
+    },
+    worker_client::{WorkerDispatchResult, extract_worker_error},
+};
+
+const MAX_SVG_RASTER_DIM: u32 = 4096;
+const VIEWPORT_HL_LEFT_CONTEXT_BYTES: usize = 512;
+
+impl GlimpseViewer {
+    pub fn current_path(&self) -> Option<&PathBuf> {
+        self.paths.get(self.current_index)
+    }
+
+    /// Returns the path of the active previewed target (embedded slot target if open, else primary).
+    pub fn active_display_path(&self) -> Option<PathBuf> {
+        if let Some(emb) = &self.embedded
+            && emb.view.is_some()
+        {
+            return Some(emb.target_path().clone());
+        }
+        self.current_path().cloned()
+    }
+
+    /// Returns the currently focused [`PluginView`] (embedded child view if open, else primary view).
+    pub fn active_view(&self) -> Option<&Arc<PluginView>> {
+        if let Some(emb) = &self.embedded
+            && let Some(view) = &emb.view
+        {
+            return Some(view);
+        }
+        self.view.as_ref()
+    }
+
+    pub fn active_surface(&self) -> &ViewSurfaceState {
+        if self.embedded.as_ref().is_some_and(|e| e.view.is_some()) {
+            &self.embedded.as_ref().unwrap().surface
+        } else {
+            &self.surface
+        }
+    }
+
+    pub fn active_surface_mut(&mut self) -> &mut ViewSurfaceState {
+        if self.embedded.as_ref().is_some_and(|e| e.view.is_some()) {
+            &mut self.embedded.as_mut().unwrap().surface
+        } else {
+            &mut self.surface
+        }
+    }
+
+    /// Releases all GPU image textures & SVG `RenderImage`s owned by `surface` immediately via
+    /// `window.drop_image` + `remove_asset` so switching files or hiding never accumulates VRAM/RAM.
+    pub fn release_surface_images_for(
+        surface: &mut ViewSurfaceState,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        for (_, (render_img, _)) in surface.rendered_svgs.drain() {
+            let _ = window.drop_image(render_img);
+        }
+        let mut drop_img = |img: Arc<Image>| {
+            if let Some(render_img) = img.clone().get_render_image(window, cx) {
+                let _ = window.drop_image(render_img);
+            }
+            img.remove_asset(cx);
+        };
+        for (_, img) in surface.blob_images.drain() {
+            drop_img(img);
+        }
+        for (_, (img, _, _)) in surface.file_images.drain() {
+            drop_img(img);
+        }
+        for (_, (img, _, _)) in surface.remote_images.drain() {
+            drop_img(img);
+        }
+        if let Some(lb) = surface.lightbox.take() {
+            drop_img(lb.image);
+        }
+        surface.svg_sources.clear();
+        surface.parsed_svgs.clear();
+    }
+
+    pub fn release_surface_images(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        Self::release_surface_images_for(&mut self.surface, window, cx);
+        if let Some(emb) = &mut self.embedded {
+            Self::release_surface_images_for(&mut emb.surface, window, cx);
+        }
+    }
+
+    pub fn clear_embedded_slot(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
+        if let Some(mut emb) = self.embedded.take() {
+            if let Some(win) = window {
+                Self::release_surface_images_for(&mut emb.surface, win, cx);
+            }
+            if let Some(tmp) = emb.temp_file_to_cleanup.take() {
+                let _ = fs::remove_file(tmp);
+            }
+            self.webview.hide();
+        }
+    }
+
+    pub fn load_current(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.decode_generation = self.decode_generation.wrapping_add(1);
+        let generation = self.decode_generation;
+        self.remote_image_gen.fetch_add(1, Ordering::Relaxed);
+        self.webview.hide();
+        self.clear_embedded_slot(Some(window), cx);
+        self.status_notice = None;
+        self.error_info = None;
+        self.fast_preview_path = None;
+        crate::crash_guard::clear_pending_ui_error();
+        TextSelection::clear(window, cx);
+
+        let Some(path) = self.current_path().cloned() else {
+            self.view = None;
+            self.loading_target = None;
+            crate::crash_guard::set_active_preview_target(None);
+            return;
+        };
+
+        crate::crash_guard::set_active_preview_target(Some(path.clone()));
+
+        if let Some(crash_report) = PreviewErrorInfo::take_matching_crash_report(&path) {
+            self.view = None;
+            self.loading_target = None;
+            self.error_info = Some(crash_report);
+            self.error_scroll_handle.set_offset(point(px(0.0), px(0.0)));
+            window.set_window_title(&format!(
+                "Glimpse — {}",
+                path.file_name().and_then(|n| n.to_str()).unwrap_or("Error")
+            ));
+            cx.notify();
+            return;
+        }
+
+        if let Ok(probe) = FileProbe::from_path(&path) {
+            let key = glimpse_core::CacheKey::from_probe(&probe);
+            if let Some(hit) = self.cache.get(&key) {
+                self.apply_primary_view(hit, &path, window, cx);
+                self.preload_neighbors(cx);
+                return;
+            }
+            if let Some(fast_view) = try_build_fast_text_preview(&probe) {
+                let fast_arc = Arc::new(fast_view);
+                self.fast_preview_path = Some(path.clone());
+                self.apply_primary_view(fast_arc, &path, window, cx);
+            } else {
+                let name = probe.file_name.clone();
+                self.loading_target = Some((name.clone(), probe.file_size, probe.is_dir));
+                self.view = None;
+                window.set_window_title(&format!("Glimpse — {name}"));
+            }
+        } else {
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.display().to_string());
+            self.loading_target = Some((name.clone(), 0, false));
+            self.view = None;
+            window.set_window_title(&format!("Glimpse — {name}"));
+        }
+
+        let worker = Arc::clone(&self.worker);
+        let cache = Arc::clone(&self.cache);
+        let target_path = path.clone();
+
+        cx.spawn_in(window, async move |weak_self, cx| {
+            let path_for_bg = target_path.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move { open_via_worker_cached(&path_for_bg, &worker, &cache, 3) })
+                .await;
+
+            let _ = weak_self.update_in(cx, |this, window, cx| {
+                if this.decode_generation != generation {
+                    return;
+                }
+                this.loading_target = None;
+                match result {
+                    Ok(view) => {
+                        this.fast_preview_path = None;
+                        this.apply_primary_view(view, &target_path, window, cx);
+                        this.preload_neighbors(cx);
+                    }
+                    Err(err) => {
+                        this.fast_preview_path = None;
+                        this.view = None;
+                        let info = extract_worker_error(&err).cloned().unwrap_or_else(|| {
+                            PreviewErrorInfo::core(
+                                "glimpse-viewer",
+                                err.to_string(),
+                                format!("{err:#}"),
+                            )
+                            .with_path(&target_path)
+                        });
+                        this.error_info = Some(info);
+                        this.error_scroll_handle.set_offset(point(px(0.0), px(0.0)));
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn apply_primary_view(
+        &mut self,
+        view: Arc<PluginView>,
+        path: &Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let same_scroll_preserve = self
+            .view
+            .as_ref()
+            .is_some_and(|prev| prev.plugin_id == view.plugin_id && prev.title == view.title);
+        let prev_scrolls: Vec<(String, Point<Pixels>)> = if same_scroll_preserve {
+            self.surface
+                .scroll_handles
+                .iter()
+                .map(|(k, h)| (k.clone(), h.offset()))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let prev_sidebar_open = if same_scroll_preserve {
+            self.surface.sidebar_open
+        } else {
+            None
+        };
+
+        Self::release_surface_images_for(&mut self.surface, window, cx);
+        self.surface = ViewSurfaceState::default();
+        self.surface.sidebar_open = prev_sidebar_open;
+        self.view = Some(view.clone());
+        self.error_info = None;
+        window.set_window_title(&format!("Glimpse — {}", view.title));
+
+        self.prepare_view_surfaces(&view, false, path.parent(), window, cx);
+
+        for (k, off) in prev_scrolls {
+            if let Some(h) = self.surface.scroll_handles.get(&k) {
+                h.set_offset(off);
+            }
+        }
+
+        // Check if this view contains a `UiNode::EmbeddedPreview` and auto-sync its nested slot.
+        if let Some((slot_id, target, title_override)) = find_embedded_preview(&view.body) {
+            self.sync_embedded_slot(slot_id, target, title_override, window, cx);
+        } else {
+            self.clear_embedded_slot(Some(window), cx);
+        }
+
+        self.refresh_search_matches();
+        self.maintenance_wake.notify();
+        cx.notify();
+    }
+
+    pub fn sync_embedded_slot(
+        &mut self,
+        slot_id: String,
+        target: EmbeddedTarget,
+        title_override: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(existing) = &self.embedded
+            && existing.slot_id == slot_id
+            && existing.target == target
+        {
+            return;
+        }
+        self.clear_embedded_slot(Some(window), cx);
+
+        let temp_cleanup = match &target {
+            EmbeddedTarget::TempFile { path, .. } => Some(path.clone()),
+            EmbeddedTarget::Path { .. } => None,
+        };
+        let open_path = match &target {
+            EmbeddedTarget::Path { path } | EmbeddedTarget::TempFile { path, .. } => path.clone(),
+        };
+
+        let gen_id = self.decode_generation.wrapping_add(1);
+        self.embedded = Some(EmbeddedSlotState {
+            slot_id: slot_id.clone(),
+            target,
+            title_override,
+            view: None,
+            loading: true,
+            error: None,
+            temp_file_to_cleanup: temp_cleanup,
+            surface: ViewSurfaceState::default(),
+            decode_generation: gen_id,
+        });
+
+        let worker = Arc::clone(&self.worker);
+        let cache = Arc::clone(&self.cache);
+        cx.spawn_in(window, async move |weak_self, cx| {
+            let p_bg = open_path.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move { open_via_worker_cached(&p_bg, &worker, &cache, 3) })
+                .await;
+
+            let _ = weak_self.update_in(cx, |this, window, cx| {
+                let matches_slot = this
+                    .embedded
+                    .as_ref()
+                    .is_some_and(|e| e.slot_id == slot_id && e.decode_generation == gen_id);
+                if !matches_slot {
+                    return;
+                }
+                match result {
+                    Ok(child_view) => {
+                        if let Some(emb) = &mut this.embedded {
+                            emb.loading = false;
+                            emb.error = None;
+                            emb.view = Some(child_view.clone());
+                        }
+                        this.prepare_view_surfaces(
+                            &child_view,
+                            true,
+                            open_path.parent(),
+                            window,
+                            cx,
+                        );
+                        this.refresh_search_matches();
+                        this.maintenance_wake.notify();
+                        cx.notify();
+                    }
+                    Err(err) => {
+                        let info = extract_worker_error(&err).cloned().unwrap_or_else(|| {
+                            PreviewErrorInfo::core(
+                                "glimpse-viewer",
+                                err.to_string(),
+                                format!("{err:#}"),
+                            )
+                            .with_path(&open_path)
+                        });
+                        if let Some(emb) = &mut this.embedded {
+                            emb.loading = false;
+                            emb.error = Some(info);
+                        }
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Walks ANY [`PluginView`] tree generically to prepare GPUI images, parsed SVGs, font blobs,
+    /// scroll handles, virtual-text caches, input entities, selection handle pools, and WebFrame metadata.
+    pub fn prepare_view_surfaces(
+        &mut self,
+        view: &PluginView,
+        is_embedded: bool,
+        base_dir: Option<&Path>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // 1. Register any declared transient FontAssets into GPUI's text system once per family.
+        for font_asset in &view.font_assets {
+            if !self.registered_fonts.contains(&font_asset.family)
+                && let Some(bytes) = view.blobs.get(&font_asset.blob_id)
+            {
+                let _ = cx.text_system().add_fonts(vec![Cow::Owned(bytes.clone())]);
+                self.registered_fonts.insert(font_asset.family.clone());
+            }
+        }
+
+        let mut remote_urls: Vec<String> = Vec::new();
+        let mut input_specs: Vec<InputSpec> = Vec::new();
+        let mut selectable_count = 0usize;
+        let mut has_virtual_text = false;
+
+        let search = self.search.matcher.clone();
+        let surface = if is_embedded {
+            &mut self
+                .embedded
+                .as_mut()
+                .expect("embedded slot active")
+                .surface
+        } else {
+            &mut self.surface
+        };
+
+        let mut roots = vec![&view.body];
+        if let Some(sb) = &view.left_sidebar {
+            roots.push(&sb.body);
+        }
+
+        for root in roots {
+            collect_node_surfaces(
+                root,
+                view,
+                surface,
+                &search,
+                base_dir,
+                &mut remote_urls,
+                &mut input_specs,
+                &mut selectable_count,
+                &mut has_virtual_text,
+                cx,
+            );
+        }
+
+        // Allocate reusable TextSelectionHandle pool (bounded to MAX_TEXT_SELECTION_POOL).
+        let needed_handles = if has_virtual_text {
+            MAX_TEXT_SELECTION_POOL
+        } else {
+            selectable_count.min(MAX_TEXT_SELECTION_POOL)
+        };
+        let mut handles = Vec::with_capacity(needed_handles);
+        let mut subs = Vec::with_capacity(needed_handles);
+        for _ in 0..needed_handles {
+            let h = TextSelectionHandle::new("", cx);
+            let sub = h.refresh_window_on_change(window, cx);
+            handles.push(h);
+            subs.push(sub);
+        }
+        surface.selection_handles = handles;
+        surface.selection_subscriptions = subs;
+
+        // Create `InputState` entities for any `UiNode::Input` widgets declared by the plugin.
+        for (input_id, initial_val, placeholder, on_change, on_submit) in input_specs {
+            let val_clone = initial_val.clone();
+            let ph_clone = placeholder.clone();
+            let entity = cx.new(|cx| {
+                let mut st = InputState::new(window, cx).placeholder(ph_clone);
+                if !val_clone.is_empty() {
+                    st.set_value(val_clone, window, cx);
+                }
+                st
+            });
+            let id_for_sub = input_id.clone();
+            let sub = cx.subscribe_in(
+                &entity,
+                window,
+                move |this, input, event: &InputEvent, window, cx| {
+                    if input.read(cx).is_composing() {
+                        this.last_ime_composing_at = Some(Instant::now());
+                    }
+                    let val = input.read(cx).value().to_string();
+                    let surf = if is_embedded {
+                        this.embedded.as_mut().map(|e| &mut e.surface)
+                    } else {
+                        Some(&mut this.surface)
+                    };
+                    if let Some(s) = surf
+                        && let Some((_, stored)) = s.text_inputs.get_mut(&id_for_sub)
+                    {
+                        *stored = val.clone();
+                    }
+                    match event {
+                        InputEvent::Change => {
+                            if let Some(target) = &on_change {
+                                let t = inject_event_payload(target, val);
+                                this.dispatch_event(t, is_embedded, window, cx);
+                            } else {
+                                cx.notify();
+                            }
+                        }
+                        InputEvent::PressEnter { .. } => {
+                            if let Some(target) = &on_submit {
+                                let t = inject_event_payload(target, val);
+                                this.dispatch_event(t, is_embedded, window, cx);
+                            }
+                        }
+                        _ => {}
+                    }
+                },
+            );
+            let target_surface = if is_embedded {
+                &mut self.embedded.as_mut().unwrap().surface
+            } else {
+                &mut self.surface
+            };
+            target_surface
+                .text_inputs
+                .insert(input_id, (entity, initial_val));
+            target_surface.input_subscriptions.push(sub);
+        }
+
+        // Spawn bounded background fetches for any `MediaSource::RemoteUrl` references.
+        if !remote_urls.is_empty() {
+            let mut seen = HashSet::new();
+            let unique_urls: Vec<String> = remote_urls
+                .into_iter()
+                .filter(|u| seen.insert(u.clone()))
+                .take(16)
+                .collect();
+            let img_gen = self.remote_image_gen.load(Ordering::Relaxed);
+            let tx = self.remote_img_tx.clone();
+            let target_surface = if is_embedded {
+                &mut self.embedded.as_mut().unwrap().surface
+            } else {
+                &mut self.surface
+            };
+            target_surface.pending_remote_images = unique_urls.len();
+
+            for url in unique_urls {
+                let tx_one = tx.clone();
+                let gen_ref = Arc::clone(&self.remote_image_gen);
+                std::thread::spawn(move || {
+                    if gen_ref.load(Ordering::Relaxed) != img_gen {
+                        return;
+                    }
+                    if let Some(bytes) = fetch_remote_image_bytes(&url) {
+                        let _ = tx_one.send((img_gen, is_embedded, url, bytes));
+                    }
+                });
+            }
+        }
+    }
+
+    /// Dynamically rasterizes all pure-Rust `ParsedSvg`s at exact zoom × DPI (max 4096px),
+    /// immediately evicting obsolete GPU `RenderImage`s via `window.drop_image`.
+    pub fn ensure_svgs_rasterized(&mut self, window: &mut Window, cx: &App) {
+        let scale_factor = window.scale_factor().max(1.0);
+        Self::rasterize_surface_svgs(&mut self.surface, scale_factor, window, cx);
+        if let Some(emb) = &mut self.embedded {
+            Self::rasterize_surface_svgs(&mut emb.surface, scale_factor, window, cx);
+        }
+    }
+
+    fn rasterize_surface_svgs(
+        surface: &mut ViewSurfaceState,
+        scale_factor: f32,
+        window: &mut Window,
+        cx: &App,
+    ) {
+        let media_ids: Vec<String> = surface.svg_sources.keys().cloned().collect();
+        for media_id in media_ids {
+            let rot = surface.media_rotations.get(&media_id).copied().unwrap_or(0) % 4;
+            let Some(raw_bytes) = surface.svg_sources.get(&media_id).cloned() else {
+                continue;
+            };
+            let needs_reparse = surface
+                .parsed_svgs
+                .get(&media_id)
+                .is_none_or(|(_, r)| *r != rot);
+            if needs_reparse {
+                let rotated = wrap_rotated_svg(&raw_bytes, rot);
+                if let Ok(parsed) = cx.svg_renderer().parse_svg(&rotated) {
+                    surface
+                        .parsed_svgs
+                        .insert(media_id.clone(), (Arc::new(parsed), rot));
+                }
+            }
+
+            let Some((parsed, parsed_rot)) = surface.parsed_svgs.get(&media_id).cloned() else {
+                continue;
+            };
+            let (raw_w, raw_h) = glimpse_core::parse_svg_dimensions(&raw_bytes);
+            let nat_w = raw_w.unwrap_or(800).max(1);
+            let nat_h = raw_h.unwrap_or(600).max(1);
+            let (eff_w, eff_h) = if parsed_rot % 2 == 1 {
+                (nat_h, nat_w)
+            } else {
+                (nat_w, nat_h)
+            };
+            let zoom = surface
+                .media_stages
+                .get(&media_id)
+                .map(|st| st.effective_scale(eff_w, eff_h))
+                .unwrap_or(1.0);
+
+            let mut dev_w = (eff_w as f32 * zoom * scale_factor).round().max(16.0);
+            let mut dev_h = (eff_h as f32 * zoom * scale_factor).round().max(16.0);
+            let max_dim = dev_w.max(dev_h);
+            if max_dim > MAX_SVG_RASTER_DIM as f32 {
+                let ratio = MAX_SVG_RASTER_DIM as f32 / max_dim;
+                dev_w = (dev_w * ratio).round().max(16.0);
+                dev_h = (dev_h * ratio).round().max(16.0);
+            }
+            let key = (dev_w as u32, dev_h as u32, parsed_rot);
+            if surface
+                .rendered_svgs
+                .get(&media_id)
+                .is_some_and(|(_, (pw, ph, pr))| {
+                    *pr == key.2 && pw.abs_diff(key.0) <= 4 && ph.abs_diff(key.1) <= 4
+                })
+            {
+                continue;
+            }
+
+            let target_size = Size::new(DevicePixels(key.0 as i32), DevicePixels(key.1 as i32));
+            if let Ok(render_img) = cx
+                .svg_renderer()
+                .render_parsed(&parsed, SvgSize::ExactSize(target_size))
+                && let Some((old_img, _)) =
+                    surface.rendered_svgs.insert(media_id, (render_img, key))
+            {
+                let _ = window.drop_image(old_img);
+            }
+        }
+    }
+
+    /// Polls background remote-image downloads and async viewport highlight batches.
+    pub fn poll_background_results(&mut self, cx: &mut Context<Self>) {
+        let cur_img_gen = self.remote_image_gen.load(Ordering::Relaxed);
+        let mut changed = false;
+
+        while let Ok((img_gen, is_embedded, url, bytes)) = self.remote_img_rx.try_recv() {
+            if img_gen != cur_img_gen {
+                continue;
+            }
+            let surf = if is_embedded {
+                self.embedded.as_mut().map(|e| &mut e.surface)
+            } else {
+                Some(&mut self.surface)
+            };
+            if let Some(surface) = surf {
+                surface.pending_remote_images = surface.pending_remote_images.saturating_sub(1);
+                if let Some((fmt, w, h)) = sniff_image_format_and_dims(&bytes) {
+                    if fmt == ImageFormatKind::Svg {
+                        surface.svg_sources.insert(url.clone(), bytes);
+                    } else {
+                        let image = Arc::new(Image::from_bytes(to_gpui_image_format(fmt), bytes));
+                        surface.remote_images.insert(url, (image, w, h));
+                    }
+                    changed = true;
+                }
+            }
+        }
+
+        while let Ok(res) = self.hl_rx.try_recv() {
+            if res.generation != self.decode_generation {
+                continue;
+            }
+            let surf = if res.is_embedded {
+                self.embedded.as_mut().map(|e| &mut e.surface)
+            } else {
+                Some(&mut self.surface)
+            };
+            if let Some(surface) = surf
+                && let Some(vt) = surface.virtual_texts.get_mut(&res.node_id)
+            {
+                if vt.viewport_hl_cache.len() + res.entries.len() > MAX_VIEWPORT_HL_CACHE_ENTRIES {
+                    vt.viewport_hl_cache.clear();
+                }
+                for (key, spans) in res.entries {
+                    vt.viewport_hl_inflight.remove(&key);
+                    vt.viewport_hl_cache.insert(key, spans);
+                }
+                changed = true;
+            }
+        }
+
+        if changed {
+            cx.notify();
+        }
+    }
+
+    /// Dispatches one batched background `worker.call_capability("text.highlight", ...)` call
+    /// for all newly visible unhighlighted `VirtualText` slices (using 512B left context for
+    /// mid-line horizontal slices of minified multi-MB files).
+    pub fn request_viewport_highlights(
+        &mut self,
+        is_embedded: bool,
+        requests: Vec<(String, String, ViewportSliceKey)>,
+    ) {
+        if requests.is_empty() {
+            return;
+        }
+        let view_opt = if is_embedded {
+            self.embedded.as_ref().and_then(|e| e.view.clone())
+        } else {
+            self.view.clone()
+        };
+        let Some(view) = view_opt else {
+            return;
+        };
+
+        let mut grouped: std::collections::HashMap<(String, String), Vec<ViewportSliceKey>> =
+            std::collections::HashMap::new();
+        let surf = if is_embedded {
+            match self.embedded.as_mut() {
+                Some(e) => &mut e.surface,
+                None => return,
+            }
+        } else {
+            &mut self.surface
+        };
+
+        for (node_id, cap_name, key) in requests {
+            let vt = surf.virtual_texts.entry(node_id.clone()).or_default();
+            if vt.viewport_hl_cache.contains_key(&key) || !vt.viewport_hl_inflight.insert(key) {
+                continue;
+            }
+            grouped.entry((node_id, cap_name)).or_default().push(key);
+        }
+
+        for ((node_id, cap_name), keys) in grouped {
+            let Some((_, _, lang_hint, file_name)) = find_virtual_text_by_id(&view.body, &node_id)
+            else {
+                continue;
+            };
+            let Some(prepared) = surf
+                .virtual_texts
+                .get(&node_id)
+                .and_then(|vt| vt.prepared.as_ref())
+            else {
+                continue;
+            };
+
+            let mut jobs: Vec<(ViewportSliceKey, String, Option<String>)> =
+                Vec::with_capacity(keys.len());
+            for key in keys {
+                let (line_idx, start, end) = key;
+                if let Some(line) = prepared.lines.get(line_idx)
+                    && start < end
+                    && end <= line.plain.len()
+                    && line.plain.is_char_boundary(start)
+                    && line.plain.is_char_boundary(end)
+                {
+                    let slice = line.plain[start..end].to_string();
+                    let left_ctx = if start > 0 {
+                        let mut ctx_start = start.saturating_sub(VIEWPORT_HL_LEFT_CONTEXT_BYTES);
+                        while ctx_start < start && !line.plain.is_char_boundary(ctx_start) {
+                            ctx_start += 1;
+                        }
+                        Some(line.plain[ctx_start..start].to_string())
+                    } else {
+                        None
+                    };
+                    jobs.push((key, slice, left_ctx));
+                }
+            }
+            if jobs.is_empty() {
+                continue;
+            }
+
+            let worker = Arc::clone(&self.worker);
+            let tx = self.hl_tx.clone();
+            let generation = self.decode_generation;
+            let lang = lang_hint.map(str::to_string);
+            let fname = file_name.to_string();
+
+            std::thread::spawn(move || {
+                let mut results = Vec::with_capacity(jobs.len());
+                // Batch contiguous whole-line slices (left_context == None) into a single IPC call
+                // and run mid-line horizontal slices individually with `left_context`.
+                let mut whole_line_keys = Vec::new();
+                let mut whole_line_buf = String::new();
+                let mut contextual_jobs = Vec::new();
+
+                for (key, slice, left_ctx) in jobs {
+                    if left_ctx.is_none() {
+                        if !whole_line_buf.is_empty() {
+                            whole_line_buf.push('\n');
+                        }
+                        whole_line_buf.push_str(&slice);
+                        whole_line_keys.push(key);
+                    } else {
+                        contextual_jobs.push((key, slice, left_ctx));
+                    }
+                }
+
+                if !whole_line_keys.is_empty() {
+                    let req = HighlightRequest {
+                        content: whole_line_buf,
+                        language_hint: lang.clone(),
+                        file_name: fname.clone(),
+                        left_context: None,
+                        max_lines: Some(whole_line_keys.len() + 4),
+                    };
+                    if let Ok(req_json) = serde_json::to_string(&req)
+                        && let Ok(Some(resp_json)) =
+                            worker.call_capability(&cap_name, None, &req_json)
+                        && let Ok(resp) = serde_json::from_str::<HighlightResponse>(&resp_json)
+                    {
+                        for (idx, key) in whole_line_keys.into_iter().enumerate() {
+                            let styles = resp
+                                .lines
+                                .get(idx)
+                                .map(|spans| styled_spans_to_highlights(spans))
+                                .unwrap_or_default();
+                            results.push((key, styles));
+                        }
+                    }
+                }
+
+                for (key, slice, left_ctx) in contextual_jobs {
+                    let req = HighlightRequest {
+                        content: slice,
+                        language_hint: lang.clone(),
+                        file_name: fname.clone(),
+                        left_context: left_ctx,
+                        max_lines: Some(4),
+                    };
+                    if let Ok(req_json) = serde_json::to_string(&req)
+                        && let Ok(Some(resp_json)) =
+                            worker.call_capability(&cap_name, None, &req_json)
+                        && let Ok(resp) = serde_json::from_str::<HighlightResponse>(&resp_json)
+                    {
+                        let styles = resp
+                            .lines
+                            .first()
+                            .map(|spans| styled_spans_to_highlights(spans))
+                            .unwrap_or_default();
+                        results.push((key, styles));
+                    }
+                }
+
+                if !results.is_empty() {
+                    let _ = tx.send(ViewportHighlightResult {
+                        generation,
+                        is_embedded,
+                        node_id,
+                        entries: results,
+                    });
+                }
+            });
+        }
+    }
+
+    /// Universal event dispatcher for ALL header items, status pills, buttons, rows, tabs, and menus.
+    pub fn dispatch_event(
+        &mut self,
+        target: EventTarget,
+        is_embedded: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match target {
+            EventTarget::Host { effect } => {
+                self.execute_host_effect(effect, is_embedded, window, cx);
+            }
+            EventTarget::Plugin { event_id, payload } => {
+                self.dispatch_plugin_event(is_embedded, event_id, payload, window, cx);
+            }
+            EventTarget::Contributor {
+                plugin_id,
+                capability,
+                action_id,
+                payload,
+            } => {
+                self.dispatch_contributor_event(
+                    is_embedded,
+                    plugin_id,
+                    capability,
+                    action_id,
+                    payload,
+                    window,
+                    cx,
+                );
+            }
+        }
+    }
+
+    pub fn execute_host_effect(
+        &mut self,
+        effect: HostEffect,
+        is_embedded: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let s = self.locale.strings();
+        match effect {
+            HostEffect::CopyText { text, toast } => {
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+                self.status_notice = Some(toast.unwrap_or_else(|| s.toast_text_copied.into()));
+                cx.notify();
+            }
+            HostEffect::CopyBlobImage { blob_id, format } => {
+                let view = if is_embedded {
+                    self.embedded.as_ref().and_then(|e| e.view.as_ref())
+                } else {
+                    self.view.as_ref()
+                };
+                let surf = if is_embedded {
+                    self.embedded.as_ref().map(|e| &e.surface)
+                } else {
+                    Some(&self.surface)
+                };
+                if let Some(img) = surf.and_then(|sf| sf.blob_images.get(&blob_id)) {
+                    cx.write_to_clipboard(ClipboardItem::new_image(img.as_ref()));
+                    self.status_notice = Some(s.toast_image_copied.into());
+                } else if let Some(bytes) = view.and_then(|v| v.blobs.get(&blob_id)) {
+                    let img = Image::from_bytes(to_gpui_image_format(format), bytes.clone());
+                    cx.write_to_clipboard(ClipboardItem::new_image(&img));
+                    self.status_notice = Some(s.toast_image_copied.into());
+                }
+                cx.notify();
+            }
+            HostEffect::OpenUrl { url } => {
+                open_url_or_path(&url);
+            }
+            HostEffect::OpenPath { path } => {
+                let _ = native_platform().open_with_default(Path::new(&path));
+            }
+            HostEffect::RevealPath { path } => {
+                reveal_in_folder(Path::new(&path));
+            }
+            HostEffect::OpenLightbox {
+                blob_id,
+                format,
+                width,
+                height,
+                caption,
+            } => {
+                let img_opt = {
+                    let surf = if is_embedded {
+                        self.embedded.as_ref().map(|e| &e.surface)
+                    } else {
+                        Some(&self.surface)
+                    };
+                    if let Some(cached) = surf.and_then(|sf| sf.blob_images.get(&blob_id)).cloned()
+                    {
+                        Some(cached)
+                    } else {
+                        let view = if is_embedded {
+                            self.embedded.as_ref().and_then(|e| e.view.as_ref())
+                        } else {
+                            self.view.as_ref()
+                        };
+                        view.and_then(|v| v.blobs.get(&blob_id)).map(|bytes| {
+                            Arc::new(Image::from_bytes(
+                                to_gpui_image_format(format),
+                                bytes.clone(),
+                            ))
+                        })
+                    }
+                };
+                if let Some(image) = img_opt {
+                    self.webview.hide();
+                    self.surface.lightbox = Some(LightboxState {
+                        image,
+                        caption,
+                        width: width.max(1),
+                        height: height.max(1),
+                        stage: ImageStageState::default(),
+                    });
+                    cx.notify();
+                }
+            }
+            HostEffect::InstallPluginPackage { path } => {
+                self.install_plugin_package(PathBuf::from(path), cx);
+            }
+            HostEffect::OpenEmbeddedPreview { slot_id, target } => {
+                self.sync_embedded_slot(slot_id, target, None, window, cx);
+            }
+            HostEffect::CloseEmbeddedPreview { .. } => {
+                self.clear_embedded_slot(Some(window), cx);
+                cx.notify();
+            }
+            HostEffect::ScrollListTo { list_id, index } => {
+                let surf = if is_embedded {
+                    self.embedded.as_mut().map(|e| &mut e.surface)
+                } else {
+                    Some(&mut self.surface)
+                };
+                if let Some(handle) = surf.and_then(|sf| sf.scroll_handles.get(&list_id)) {
+                    handle.scroll_to_top_of_item(index);
+                    self.last_scroll_activity = Some(Instant::now());
+                    cx.notify();
+                }
+            }
+            HostEffect::MediaZoom { media_id, delta } => {
+                let (w, h) = self.media_dims_for(is_embedded, &media_id);
+                let surf = if is_embedded {
+                    self.embedded.as_mut().map(|e| &mut e.surface)
+                } else {
+                    Some(&mut self.surface)
+                };
+                if let Some(sf) = surf {
+                    let stage = sf.media_stages.entry(media_id).or_default();
+                    stage.zoom_at(w, h, delta as isize, None);
+                }
+                cx.notify();
+            }
+            HostEffect::MediaReset { media_id } => {
+                let surf = if is_embedded {
+                    self.embedded.as_mut().map(|e| &mut e.surface)
+                } else {
+                    Some(&mut self.surface)
+                };
+                if let Some(sf) = surf
+                    && let Some(stage) = sf.media_stages.get_mut(&media_id)
+                {
+                    stage.reset();
+                }
+                cx.notify();
+            }
+            HostEffect::MediaRotateCw { media_id } => {
+                let surf = if is_embedded {
+                    self.embedded.as_mut().map(|e| &mut e.surface)
+                } else {
+                    Some(&mut self.surface)
+                };
+                if let Some(sf) = surf {
+                    let entry = sf.media_rotations.entry(media_id).or_insert(0);
+                    *entry = (*entry + 1) % 4;
+                }
+                cx.notify();
+            }
+            HostEffect::MediaToggleCheckerboard { media_id } => {
+                let surf = if is_embedded {
+                    self.embedded.as_mut().map(|e| &mut e.surface)
+                } else {
+                    Some(&mut self.surface)
+                };
+                if let Some(sf) = surf {
+                    let entry = sf.media_checkerboards.entry(media_id).or_insert(false);
+                    *entry = !*entry;
+                }
+                cx.notify();
+            }
+            HostEffect::WebEval { script, .. } => {
+                self.webview.eval_script(&script);
+                cx.notify();
+            }
+            HostEffect::ToggleWordWrap => {
+                self.prefs.word_wrap = !self.prefs.word_wrap;
+                cx.notify();
+            }
+            HostEffect::ToggleMinimap => {
+                self.prefs.show_minimap = !self.prefs.show_minimap;
+                cx.notify();
+            }
+            HostEffect::OpenGoToLine => {
+                self.open_goto_line_bar(window, cx);
+            }
+            HostEffect::AdjustTextZoom { delta } => {
+                self.adjust_text_font_size(delta, cx);
+            }
+            HostEffect::Toast { message } => {
+                self.status_notice = Some(message);
+                cx.notify();
+            }
+        }
+    }
+
+    fn dispatch_plugin_event(
+        &mut self,
+        is_embedded: bool,
+        event_id: String,
+        payload: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (plugin_id, path, session_state) = if is_embedded {
+            let Some(emb) = &self.embedded else {
+                return;
+            };
+            let Some(v) = &emb.view else {
+                return;
+            };
+            (
+                v.plugin_id.clone(),
+                emb.target_path().clone(),
+                v.session_state.clone(),
+            )
+        } else {
+            let Some(v) = &self.view else {
+                return;
+            };
+            let Some(p) = self.current_path().cloned() else {
+                return;
+            };
+            (v.plugin_id.clone(), p, v.session_state.clone())
+        };
+
+        let worker = Arc::clone(&self.worker);
+        let gen_id = self.decode_generation;
+
+        cx.spawn_in(window, async move |weak_self, cx| {
+            let p_bg = path.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    worker.dispatch(
+                        &plugin_id,
+                        &p_bg,
+                        session_state.as_deref(),
+                        &event_id,
+                        payload.as_deref(),
+                    )
+                })
+                .await;
+
+            let _ = weak_self.update_in(cx, |this, window, cx| {
+                if this.decode_generation != gen_id {
+                    return;
+                }
+                match result {
+                    Ok(WorkerDispatchResult::View(new_view)) => {
+                        let arc_view: Arc<PluginView> = Arc::from(new_view);
+                        if is_embedded {
+                            if let Some(emb) = &mut this.embedded {
+                                Self::release_surface_images_for(&mut emb.surface, window, cx);
+                                emb.surface = ViewSurfaceState::default();
+                                emb.view = Some(arc_view.clone());
+                            }
+                            this.prepare_view_surfaces(&arc_view, true, path.parent(), window, cx);
+                            cx.notify();
+                        } else {
+                            this.apply_primary_view(arc_view, &path, window, cx);
+                        }
+                    }
+                    Ok(WorkerDispatchResult::Effects {
+                        effects,
+                        session_state: next_session,
+                    }) => {
+                        if let Some(next_st) = next_session {
+                            if is_embedded {
+                                if let Some(emb) = &mut this.embedded
+                                    && let Some(v) = &mut emb.view
+                                {
+                                    let mut cloned = (**v).clone();
+                                    cloned.session_state = Some(next_st);
+                                    *v = Arc::new(cloned);
+                                }
+                            } else if let Some(v) = &mut this.view {
+                                let mut cloned = (**v).clone();
+                                cloned.session_state = Some(next_st);
+                                *v = Arc::new(cloned);
+                            }
+                        }
+                        for eff in effects {
+                            this.execute_host_effect(eff, is_embedded, window, cx);
+                        }
+                    }
+                    Err(err) => {
+                        this.status_notice = Some(format!("Action failed: {err}"));
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_contributor_event(
+        &mut self,
+        is_embedded: bool,
+        plugin_id: String,
+        capability: String,
+        action_id: String,
+        payload: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Generic `text.transform` contributor toggle (e.g. code pretty-printing / decoding).
+        if capability == cap::TEXT_TRANSFORM {
+            let view_opt = if is_embedded {
+                self.embedded.as_ref().and_then(|e| e.view.clone())
+            } else {
+                self.view.clone()
+            };
+            let Some(view) = view_opt else {
+                return;
+            };
+            let Some((node_id, raw_content, lang_hint, file_name)) = view.body.find_virtual_text()
+            else {
+                return;
+            };
+            let node_id = node_id.to_string();
+            let raw_content = raw_content.to_string();
+            let lang_hint = lang_hint.map(str::to_string);
+            let file_name = file_name.to_string();
+
+            let surf = if is_embedded {
+                &mut self.embedded.as_mut().unwrap().surface
+            } else {
+                &mut self.surface
+            };
+            let vt = surf.virtual_texts.entry(node_id.clone()).or_default();
+
+            // Instant toggle if we already ran this contributor transform on this view!
+            if let Some(tf) = &mut vt.transform
+                && tf.plugin_id == plugin_id
+                && tf.action_id == action_id
+                && !tf.in_progress
+                && !tf.content.is_empty()
+            {
+                tf.enabled = !tf.enabled;
+                vt.viewport_hl_cache.clear();
+                vt.viewport_hl_inflight.clear();
+                let search = self.search.matcher.clone();
+                if tf.enabled {
+                    vt.prepared = Some(PreparedTextView::build(
+                        &tf.content,
+                        tf.highlighted_lines.as_deref(),
+                        &search,
+                    ));
+                } else {
+                    let orig_hl = find_virtual_text_hl_by_id(&view.body, &node_id);
+                    vt.prepared = Some(PreparedTextView::build(&raw_content, orig_hl, &search));
+                }
+                self.refresh_search_matches();
+                cx.notify();
+                return;
+            }
+
+            if vt.transform.as_ref().is_some_and(|tf| tf.in_progress) {
+                return;
+            }
+
+            vt.transform = Some(ActiveTextTransform {
+                plugin_id: plugin_id.clone(),
+                action_id: action_id.clone(),
+                enabled: false,
+                in_progress: true,
+                content: String::new(),
+                highlighted_lines: None,
+                status_label: None,
+            });
+            cx.notify();
+
+            let worker = Arc::clone(&self.worker);
+            let gen_id = self.decode_generation;
+            let req = TextTransformRequest {
+                action_id: action_id.clone(),
+                content: raw_content,
+                language_hint: lang_hint,
+                file_name,
+            };
+
+            cx.spawn_in(window, async move |weak_self, cx| {
+                let result = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let req_json = serde_json::to_string(&req)?;
+                        let resp_json = worker
+                            .call_capability(cap::TEXT_TRANSFORM, Some(&plugin_id), &req_json)?
+                            .ok_or_else(|| {
+                                anyhow::anyhow!("transform capability provider unavailable")
+                            })?;
+                        let resp: TextTransformResponse = serde_json::from_str(&resp_json)?;
+                        Ok::<_, anyhow::Error>(resp)
+                    })
+                    .await;
+
+                let _ = weak_self.update(cx, |this, cx| {
+                    if this.decode_generation != gen_id {
+                        return;
+                    }
+                    let search = this.search.matcher.clone();
+                    let surf = if is_embedded {
+                        this.embedded.as_mut().map(|e| &mut e.surface)
+                    } else {
+                        Some(&mut this.surface)
+                    };
+                    match result {
+                        Ok(resp) => {
+                            if let Some(vt) = surf.and_then(|s| s.virtual_texts.get_mut(&node_id)) {
+                                vt.viewport_hl_cache.clear();
+                                vt.viewport_hl_inflight.clear();
+                                vt.prepared = Some(PreparedTextView::build(
+                                    &resp.content,
+                                    resp.highlighted_lines.as_deref(),
+                                    &search,
+                                ));
+                                if let Some(tf) = &mut vt.transform {
+                                    tf.in_progress = false;
+                                    tf.enabled = true;
+                                    tf.content = resp.content;
+                                    tf.highlighted_lines = resp.highlighted_lines;
+                                    tf.status_label = resp.active_status_label;
+                                }
+                            }
+                            this.refresh_search_matches();
+                        }
+                        Err(err) => {
+                            if let Some(vt) = surf.and_then(|s| s.virtual_texts.get_mut(&node_id)) {
+                                vt.transform = None;
+                            }
+                            this.status_notice = Some(format!(
+                                "{}: {err}",
+                                this.locale.strings().toast_format_failed
+                            ));
+                        }
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+            return;
+        }
+
+        // Generic fallback: invoke arbitrary external capability and optionally show toast.
+        let worker = Arc::clone(&self.worker);
+        let payload_json =
+            payload.unwrap_or_else(|| serde_json::json!({ "action_id": action_id }).to_string());
+        cx.spawn_in(window, async move |weak_self, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    worker.call_capability(&capability, Some(&plugin_id), &payload_json)
+                })
+                .await;
+            let _ = weak_self.update(cx, |this, cx| {
+                if let Err(err) = res {
+                    this.status_notice = Some(format!("Capability call failed: {err}"));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn media_dims_for(&self, is_embedded: bool, media_id: &str) -> (u32, u32) {
+        let view = if is_embedded {
+            self.embedded.as_ref().and_then(|e| e.view.as_ref())
+        } else {
+            self.view.as_ref()
+        };
+        if let Some(v) = view
+            && let Some((w, h)) = find_media_dims(&v.body, media_id)
+        {
+            return (w.unwrap_or(800).max(1), h.unwrap_or(600).max(1));
+        }
+        (800, 600)
+    }
+
+    pub fn rebuild_prepared_text_caches(&mut self) {
+        let search = self.search.matcher.clone();
+        if let Some(view) = self.view.clone() {
+            rebuild_vt_caches_for(&view.body, &mut self.surface, &search);
+        }
+        if let Some(emb) = &mut self.embedded
+            && let Some(view) = emb.view.clone()
+        {
+            rebuild_vt_caches_for(&view.body, &mut emb.surface, &search);
+        }
+    }
+
+    pub fn open_current_as_hex(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(path) = self
+            .error_info
+            .as_ref()
+            .and_then(|e| e.target_path.clone())
+            .or_else(|| self.current_path().cloned())
+        else {
+            return;
+        };
+        if let Ok(probe) = FileProbe::from_path(&path)
+            && let Ok(hex_view) = build_hex_fallback_view(&probe, &CancelToken::new())
+        {
+            self.apply_primary_view(Arc::new(hex_view), &path, window, cx);
+        }
+    }
+
+    pub fn install_plugin_package(&mut self, pkg_path: PathBuf, cx: &mut Context<Self>) {
+        let s = self.locale.strings();
+        let plugins_dir = glimpse_plugin::default_plugins_dir();
+        match glimpse_plugin::install_package(&pkg_path, &plugins_dir) {
+            Ok(installed) => {
+                self.worker.reload_plugins();
+                self.preloader_worker.reload_plugins();
+                self.cache.clear();
+                self.status_notice = Some(format!(
+                    "{}: {} v{}",
+                    s.toast_plugin_installed, installed.manifest.name, installed.manifest.version
+                ));
+            }
+            Err(err) => {
+                self.status_notice = Some(format!("{}: {err}", s.toast_plugin_failed));
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn copy_error_log(&mut self, cx: &mut Context<Self>) {
+        if let Some(info) = &self.error_info {
+            cx.write_to_clipboard(ClipboardItem::new_string(info.to_markdown_report()));
+            self.status_notice = Some(self.locale.strings().toast_error_log_copied.into());
+            cx.notify();
+        }
+    }
+
+    pub fn open_error_issue_page(&mut self, cx: &mut Context<Self>) {
+        if let Some(info) = &self.error_info
+            && let Some(url) = info.issue_url()
+            && native_platform().open_url(&url).is_err()
+        {
+            self.status_notice = Some(self.locale.strings().toast_open_issue_failed.into());
+            cx.notify();
+        }
+    }
+
+    pub fn preload_neighbors(&self, _cx: &Context<Self>) {
+        if self.paths.len() <= 1 {
+            return;
+        }
+        let gen_id = self.preload_generation.fetch_add(1, Ordering::Relaxed) + 1;
+        let len = self.paths.len();
+        let next_idx = (self.current_index + 1) % len;
+        let prev_idx = (self.current_index + len - 1) % len;
+        let mut neighbors = Vec::new();
+        if next_idx != self.current_index {
+            neighbors.push(self.paths[next_idx].clone());
+        }
+        if prev_idx != self.current_index && prev_idx != next_idx {
+            neighbors.push(self.paths[prev_idx].clone());
+        }
+
+        let worker = Arc::clone(&self.preloader_worker);
+        let cache = Arc::clone(&self.cache);
+        let gen_ref = Arc::clone(&self.preload_generation);
+
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(90));
+            for p in neighbors {
+                if gen_ref.load(Ordering::Relaxed) != gen_id {
+                    break;
+                }
+                let _ = open_via_worker_cached(&p, &worker, &cache, 2);
+            }
+        });
+    }
+}
+
+/// Safely opens an HTTP(S) URL in the user's browser or a filesystem path in the default OS app.
+pub fn open_url_or_path(target: &str) {
+    if target.starts_with("https://") || target.starts_with("http://") {
+        let _ = native_platform().open_url(target);
+    } else {
+        let _ = native_platform().open_with_default(Path::new(target));
+    }
+}
+
+/// Reveals a local file or directory inside Explorer / Finder / the OS file manager.
+pub fn reveal_in_folder(path: &Path) {
+    #[cfg(target_os = "windows")]
+    {
+        let _ = std::process::Command::new("explorer.exe")
+            .arg(format!("/select,{}", path.display()))
+            .spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open")
+            .arg("-R")
+            .arg(path)
+            .spawn();
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        if let Some(parent) = path.parent() {
+            let _ = native_platform().open_with_default(parent);
+        }
+    }
+}
+
+// ── Generic `UiNode` Tree Walkers (100% Format-Blind) ───────────────────────────────────────────
+
+type InputSpec = (
+    String,
+    String,
+    String,
+    Option<EventTarget>,
+    Option<EventTarget>,
+);
+
+#[allow(clippy::too_many_arguments)]
+fn collect_node_surfaces(
+    node: &UiNode,
+    view: &PluginView,
+    surface: &mut ViewSurfaceState,
+    search: &crate::ui_runtime::SearchMatcher,
+    base_dir: Option<&Path>,
+    remote_urls: &mut Vec<String>,
+    input_specs: &mut Vec<InputSpec>,
+    selectable_count: &mut usize,
+    has_virtual_text: &mut bool,
+    cx: &App,
+) {
+    match node {
+        UiNode::Stack { children, .. } => {
+            for c in children {
+                collect_node_surfaces(
+                    c,
+                    view,
+                    surface,
+                    search,
+                    base_dir,
+                    remote_urls,
+                    input_specs,
+                    selectable_count,
+                    has_virtual_text,
+                    cx,
+                );
+            }
+        }
+        UiNode::Scroll { id, child } => {
+            surface.scroll_handles.entry(id.clone()).or_default();
+            collect_node_surfaces(
+                child,
+                view,
+                surface,
+                search,
+                base_dir,
+                remote_urls,
+                input_specs,
+                selectable_count,
+                has_virtual_text,
+                cx,
+            );
+        }
+        UiNode::Split { left, right, .. } => {
+            collect_node_surfaces(
+                left,
+                view,
+                surface,
+                search,
+                base_dir,
+                remote_urls,
+                input_specs,
+                selectable_count,
+                has_virtual_text,
+                cx,
+            );
+            collect_node_surfaces(
+                right,
+                view,
+                surface,
+                search,
+                base_dir,
+                remote_urls,
+                input_specs,
+                selectable_count,
+                has_virtual_text,
+                cx,
+            );
+        }
+        UiNode::Tabs { tabs, .. } => {
+            for tab in tabs {
+                collect_node_surfaces(
+                    &tab.body,
+                    view,
+                    surface,
+                    search,
+                    base_dir,
+                    remote_urls,
+                    input_specs,
+                    selectable_count,
+                    has_virtual_text,
+                    cx,
+                );
+            }
+        }
+        UiNode::Text { selectable, .. } => {
+            if *selectable {
+                *selectable_count += 1;
+            }
+        }
+        UiNode::RichText { .. } => {
+            *selectable_count += 1;
+        }
+        UiNode::VirtualText {
+            id,
+            content,
+            highlighted_lines,
+            ..
+        } => {
+            *has_virtual_text = true;
+            surface.scroll_handles.entry(id.clone()).or_default();
+            let vt = VirtualTextSurface {
+                prepared: Some(PreparedTextView::build(
+                    content,
+                    highlighted_lines.as_deref(),
+                    search,
+                )),
+                ..Default::default()
+            };
+            surface.virtual_texts.insert(id.clone(), vt);
+        }
+        UiNode::VirtualList { id, items, .. } => {
+            surface.scroll_handles.entry(id.clone()).or_default();
+            for item in items {
+                collect_node_surfaces(
+                    &item.content,
+                    view,
+                    surface,
+                    search,
+                    base_dir,
+                    remote_urls,
+                    input_specs,
+                    selectable_count,
+                    has_virtual_text,
+                    cx,
+                );
+            }
+        }
+        UiNode::DataGrid { id, rows, .. } => {
+            surface.scroll_handles.entry(id.clone()).or_default();
+            for row in rows {
+                for cell in &row.cells {
+                    if let glimpse_core::GridCell::Node { node: cell_node } = cell {
+                        collect_node_surfaces(
+                            cell_node,
+                            view,
+                            surface,
+                            search,
+                            base_dir,
+                            remote_urls,
+                            input_specs,
+                            selectable_count,
+                            has_virtual_text,
+                            cx,
+                        );
+                    }
+                }
+            }
+        }
+        UiNode::MediaStage {
+            id,
+            source,
+            interactive,
+            ..
+        } => {
+            if *interactive {
+                surface.media_stages.entry(id.clone()).or_default();
+            }
+            match source {
+                MediaSource::Blob { blob_id, format } => {
+                    if let Some(bytes) = view.blobs.get(blob_id) {
+                        if *format == ImageFormatKind::Svg {
+                            surface.svg_sources.insert(id.clone(), bytes.clone());
+                            if let Ok(parsed) = cx.svg_renderer().parse_svg(bytes) {
+                                surface
+                                    .parsed_svgs
+                                    .insert(id.clone(), (Arc::new(parsed), 0));
+                            }
+                        } else if !surface.blob_images.contains_key(blob_id) {
+                            let img = Arc::new(Image::from_bytes(
+                                to_gpui_image_format(*format),
+                                bytes.clone(),
+                            ));
+                            surface.blob_images.insert(blob_id.clone(), img);
+                        }
+                    }
+                }
+                MediaSource::SvgMarkup { xml } => {
+                    let bytes = xml.as_bytes().to_vec();
+                    if let Ok(parsed) = cx.svg_renderer().parse_svg(&bytes) {
+                        surface
+                            .parsed_svgs
+                            .insert(id.clone(), (Arc::new(parsed), 0));
+                    }
+                    surface.svg_sources.insert(id.clone(), bytes);
+                }
+                MediaSource::FilePath { path } => {
+                    if !surface.file_images.contains_key(path) {
+                        let resolved = Path::new(path);
+                        let full = if resolved.is_absolute() {
+                            resolved.to_path_buf()
+                        } else if let Some(base) = base_dir {
+                            base.join(resolved)
+                        } else {
+                            resolved.to_path_buf()
+                        };
+                        if let Ok(bytes) = fs::read(&full)
+                            && let Some((fmt, w, h)) = sniff_image_format_and_dims(&bytes)
+                        {
+                            if fmt == ImageFormatKind::Svg {
+                                if let Ok(parsed) = cx.svg_renderer().parse_svg(&bytes) {
+                                    surface
+                                        .parsed_svgs
+                                        .insert(id.clone(), (Arc::new(parsed), 0));
+                                }
+                                surface.svg_sources.insert(id.clone(), bytes);
+                            } else {
+                                let img =
+                                    Arc::new(Image::from_bytes(to_gpui_image_format(fmt), bytes));
+                                surface.file_images.insert(path.clone(), (img, w, h));
+                            }
+                        }
+                    }
+                }
+                MediaSource::RemoteUrl { url } => {
+                    if url.starts_with("https://") || url.starts_with("http://") {
+                        remote_urls.push(url.clone());
+                    }
+                }
+            }
+        }
+        UiNode::Input {
+            id,
+            value,
+            placeholder,
+            on_change,
+            on_submit,
+        } => {
+            input_specs.push((
+                id.clone(),
+                value.clone(),
+                placeholder.clone(),
+                on_change.clone(),
+                on_submit.clone(),
+            ));
+        }
+        UiNode::WebFrame {
+            id,
+            source,
+            checkerboard_bg,
+            wait_ipc_ready,
+        } => {
+            if surface.active_webframe.is_none() {
+                surface.active_webframe = Some(ActiveWebFrame {
+                    id: id.clone(),
+                    source: source.clone(),
+                    checkerboard_bg: *checkerboard_bg,
+                    wait_ipc_ready: *wait_ipc_ready,
+                });
+            }
+        }
+        UiNode::VectorCanvas { .. }
+        | UiNode::Button { .. }
+        | UiNode::Badge { .. }
+        | UiNode::Icon { .. }
+        | UiNode::Divider
+        | UiNode::EmbeddedPreview { .. } => {}
+    }
+}
+
+fn find_embedded_preview(node: &UiNode) -> Option<(String, EmbeddedTarget, Option<String>)> {
+    match node {
+        UiNode::EmbeddedPreview {
+            slot_id,
+            target,
+            title_override,
+        } => Some((slot_id.clone(), target.clone(), title_override.clone())),
+        UiNode::Stack { children, .. } => children.iter().find_map(find_embedded_preview),
+        UiNode::Scroll { child, .. } => find_embedded_preview(child),
+        UiNode::Split { left, right, .. } => {
+            find_embedded_preview(right).or_else(|| find_embedded_preview(left))
+        }
+        UiNode::Tabs { active, tabs, .. } => tabs
+            .iter()
+            .find(|t| &t.id == active)
+            .or_else(|| tabs.first())
+            .and_then(|t| find_embedded_preview(&t.body)),
+        _ => None,
+    }
+}
+
+fn find_virtual_text_by_id<'a>(
+    node: &'a UiNode,
+    target_id: &str,
+) -> Option<(&'a str, &'a str, Option<&'a str>, &'a str)> {
+    match node {
+        UiNode::VirtualText {
+            id,
+            content,
+            language,
+            file_name,
+            ..
+        } if id == target_id => Some((
+            id.as_str(),
+            content.as_str(),
+            language.as_deref(),
+            file_name.as_str(),
+        )),
+        UiNode::Stack { children, .. } => children
+            .iter()
+            .find_map(|c| find_virtual_text_by_id(c, target_id)),
+        UiNode::Scroll { child, .. } => find_virtual_text_by_id(child, target_id),
+        UiNode::Split { left, right, .. } => find_virtual_text_by_id(right, target_id)
+            .or_else(|| find_virtual_text_by_id(left, target_id)),
+        UiNode::Tabs { active, tabs, .. } => tabs
+            .iter()
+            .find(|t| &t.id == active)
+            .or_else(|| tabs.first())
+            .and_then(|t| find_virtual_text_by_id(&t.body, target_id)),
+        _ => None,
+    }
+}
+
+fn find_virtual_text_hl_by_id<'a>(
+    node: &'a UiNode,
+    target_id: &str,
+) -> Option<&'a [Vec<glimpse_core::StyledSpan>]> {
+    match node {
+        UiNode::VirtualText {
+            id,
+            highlighted_lines,
+            ..
+        } if id == target_id => highlighted_lines.as_deref(),
+        UiNode::Stack { children, .. } => children
+            .iter()
+            .find_map(|c| find_virtual_text_hl_by_id(c, target_id)),
+        UiNode::Scroll { child, .. } => find_virtual_text_hl_by_id(child, target_id),
+        UiNode::Split { left, right, .. } => find_virtual_text_hl_by_id(right, target_id)
+            .or_else(|| find_virtual_text_hl_by_id(left, target_id)),
+        UiNode::Tabs { active, tabs, .. } => tabs
+            .iter()
+            .find(|t| &t.id == active)
+            .or_else(|| tabs.first())
+            .and_then(|t| find_virtual_text_hl_by_id(&t.body, target_id)),
+        _ => None,
+    }
+}
+
+fn find_media_dims(node: &UiNode, target_id: &str) -> Option<(Option<u32>, Option<u32>)> {
+    match node {
+        UiNode::MediaStage {
+            id, width, height, ..
+        } if id == target_id => Some((*width, *height)),
+        UiNode::Stack { children, .. } => {
+            children.iter().find_map(|c| find_media_dims(c, target_id))
+        }
+        UiNode::Scroll { child, .. } => find_media_dims(child, target_id),
+        UiNode::Split { left, right, .. } => {
+            find_media_dims(right, target_id).or_else(|| find_media_dims(left, target_id))
+        }
+        UiNode::Tabs { active, tabs, .. } => tabs
+            .iter()
+            .find(|t| &t.id == active)
+            .or_else(|| tabs.first())
+            .and_then(|t| find_media_dims(&t.body, target_id)),
+        _ => None,
+    }
+}
+
+fn rebuild_vt_caches_for(
+    node: &UiNode,
+    surface: &mut ViewSurfaceState,
+    search: &crate::ui_runtime::SearchMatcher,
+) {
+    match node {
+        UiNode::VirtualText {
+            id,
+            content,
+            highlighted_lines,
+            ..
+        } => {
+            if let Some(vt) = surface.virtual_texts.get_mut(id) {
+                let (eff_txt, eff_hl) = match vt.active_transform_content() {
+                    Some((t, hl)) => (t.to_string(), hl.map(|s| s.to_vec())),
+                    None => (content.clone(), highlighted_lines.clone()),
+                };
+                vt.prepared = Some(PreparedTextView::build(&eff_txt, eff_hl.as_deref(), search));
+            }
+        }
+        UiNode::Stack { children, .. } => {
+            for c in children {
+                rebuild_vt_caches_for(c, surface, search);
+            }
+        }
+        UiNode::Scroll { child, .. } => rebuild_vt_caches_for(child, surface, search),
+        UiNode::Split { left, right, .. } => {
+            rebuild_vt_caches_for(left, surface, search);
+            rebuild_vt_caches_for(right, surface, search);
+        }
+        UiNode::Tabs { tabs, .. } => {
+            for t in tabs {
+                rebuild_vt_caches_for(&t.body, surface, search);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn styled_spans_to_highlights(
+    spans: &[glimpse_core::StyledSpan],
+) -> Vec<(Range<usize>, HighlightStyle)> {
+    let mut out = Vec::with_capacity(spans.len());
+    let mut offset = 0usize;
+    for sp in spans {
+        let len = sp.text.len();
+        if len > 0 {
+            out.push((
+                offset..offset + len,
+                HighlightStyle {
+                    color: Some(Hsla::from(rgb(sp.rgb))),
+                    ..Default::default()
+                },
+            ));
+            offset += len;
+        }
+    }
+    out
+}
+
+fn inject_event_payload(target: &EventTarget, payload: String) -> EventTarget {
+    match target {
+        EventTarget::Plugin { event_id, .. } => EventTarget::Plugin {
+            event_id: event_id.clone(),
+            payload: Some(payload),
+        },
+        EventTarget::Contributor {
+            plugin_id,
+            capability,
+            action_id,
+            ..
+        } => EventTarget::Contributor {
+            plugin_id: plugin_id.clone(),
+            capability: capability.clone(),
+            action_id: action_id.clone(),
+            payload: Some(payload),
+        },
+        EventTarget::Host { effect } => EventTarget::Host {
+            effect: effect.clone(),
+        },
+    }
+}
+
+fn fetch_remote_image_bytes(url: &str) -> Option<Vec<u8>> {
+    let mut cmd = std::process::Command::new("curl");
+    cmd.args(["-fsSL", "--max-time", "6", "--max-filesize", "8388608", url]);
+    glimpse_core::configure_no_window(&mut cmd);
+    let output = cmd.output().ok()?;
+    if output.status.success() && !output.stdout.is_empty() {
+        Some(output.stdout)
+    } else {
+        None
+    }
+}

@@ -383,8 +383,11 @@ name = "Sample Plugin"
 version = "1.0.0"
 runtime = "wasm"
 entry = "plugin.wasm"
-extensions = ["sample"]
 permissions = ["read_target_file"]
+
+[[capabilities]]
+name = "preview.open"
+extensions = ["sample"]
 "#,
             )
             .unwrap();
@@ -425,6 +428,9 @@ name = "{id}"
 version = "{ver}"
 runtime = "wasm"
 entry = "p.wasm"
+
+[[capabilities]]
+name = "preview.open"
 extensions = ["demo"]
 "#
                 ),
