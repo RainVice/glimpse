@@ -194,6 +194,7 @@ where
                 let pill_hover_color = cx.theme().primary.opacity(0.7);
                 let cb = on_start_resize.clone();
                 let split_el_id = format!("island-splitter-{idx}-{target_id}");
+                let split_group = SharedString::from(format!("island-split-grp-{target_id}"));
 
                 let splitter = div()
                     .id(ElementId::Name(split_el_id.into()))
@@ -204,7 +205,7 @@ where
                     .justify_center()
                     .flex_shrink_0()
                     .cursor_col_resize()
-                    .group(SharedString::from(format!("split-{idx}")))
+                    .group(split_group.clone())
                     .on_mouse_down(
                         MouseButton::Left,
                         move |event: &MouseDownEvent, window, cx| {
@@ -228,9 +229,7 @@ where
                             .h(if is_dragging { px(48.0) } else { px(26.0) })
                             .rounded_full()
                             .bg(pill_color)
-                            .group_hover(SharedString::from(format!("split-{idx}")), move |s| {
-                                s.h(px(40.0)).bg(pill_hover_color)
-                            }),
+                            .group_hover(split_group, move |s| s.h(px(40.0)).bg(pill_hover_color)),
                     );
                 row = row.child(splitter);
             } else {
@@ -240,4 +239,102 @@ where
     }
 
     row.into_any_element()
+}
+
+/// Renders two side-by-side panes inside an existing island card separated by a crisp 1px
+/// hairline divider with a draggable resize hit strip (eliminating nested rounded card chrome
+/// for split views and embedded sub-view sidebars like Markdown TOC / PDF thumbnails).
+#[allow(clippy::too_many_arguments)]
+pub fn render_internal_split_pane<FStart>(
+    pane_id: String,
+    left_width: f32,
+    min_left_width: f32,
+    max_left_width: f32,
+    left_content: AnyElement,
+    right_content: AnyElement,
+    active_resize_id: Option<&str>,
+    on_start_resize: FStart,
+    cx: &App,
+) -> AnyElement
+where
+    FStart: Fn(String, f32, f32, f32, ResizeSide, f32, &mut Window, &mut App) + 'static,
+{
+    let clamped_w = left_width.clamp(min_left_width, max_left_width);
+    let is_dragging = active_resize_id == Some(pane_id.as_str());
+    let line_color = if is_dragging {
+        cx.theme().primary.opacity(0.85)
+    } else {
+        cx.theme().border.opacity(0.55)
+    };
+    let hover_color = cx.theme().primary.opacity(0.65);
+    let split_group = SharedString::from(format!("inner-split-grp-{pane_id}"));
+    let drag_id = pane_id.clone();
+
+    let divider = div()
+        .id(ElementId::Name(format!("inner-splitter-{pane_id}").into()))
+        .w(px(5.0))
+        .h_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .flex_shrink_0()
+        .cursor_col_resize()
+        .group(split_group.clone())
+        .on_mouse_down(
+            MouseButton::Left,
+            move |event: &MouseDownEvent, window, cx| {
+                cx.stop_propagation();
+                let start_x: f32 = event.position.x.into();
+                on_start_resize(
+                    drag_id.clone(),
+                    clamped_w,
+                    min_left_width,
+                    max_left_width,
+                    ResizeSide::RightEdge,
+                    start_x,
+                    window,
+                    cx,
+                );
+            },
+        )
+        .child(
+            div()
+                .w(if is_dragging { px(2.0) } else { px(1.0) })
+                .h_full()
+                .bg(line_color)
+                .group_hover(split_group, move |s| s.w(px(2.0)).bg(hover_color)),
+        );
+
+    div()
+        .flex()
+        .flex_row()
+        .flex_1()
+        .size_full()
+        .min_w(px(0.0))
+        .min_h(px(0.0))
+        .overflow_hidden()
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .w(px(clamped_w))
+                .h_full()
+                .min_h(px(0.0))
+                .flex_shrink_0()
+                .overflow_hidden()
+                .child(left_content),
+        )
+        .child(divider)
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .h_full()
+                .min_w(px(0.0))
+                .min_h(px(0.0))
+                .overflow_hidden()
+                .child(right_content),
+        )
+        .into_any_element()
 }

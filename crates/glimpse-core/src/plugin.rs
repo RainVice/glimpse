@@ -91,7 +91,8 @@ impl CapabilityDecl {
             return true;
         }
 
-        self.fallback && probe.extension.is_none()
+        self.fallback
+            && (probe.extension.is_none() || (probe.mime.is_none() && !probe.looks_binary()))
     }
 
     /// Returns `true` when this capability matches an optional file extension or language token.
@@ -327,5 +328,53 @@ entry = "../escape.wasm"
 name = "preview.open"
 "#;
         assert!(PluginManifest::from_toml_str(traversal).is_err());
+    }
+
+    #[test]
+    fn fallback_capability_matches_unknown_extension_text_but_rejects_binary() {
+        let decl = CapabilityDecl {
+            name: "preview.open".into(),
+            priority: 20,
+            target: TargetMatchKind::File,
+            extensions: vec!["txt".into()],
+            mime_prefixes: vec!["text/".into()],
+            fallback: true,
+        };
+
+        let sample_conf = FileProbe {
+            path: std::path::PathBuf::from("nginx.conf.sample"),
+            file_name: "nginx.conf.sample".into(),
+            is_dir: false,
+            file_size: 42,
+            modified: None,
+            extension: Some("sample".into()),
+            mime: None,
+            header_bytes: b"server { listen 80; }\n".to_vec(),
+        };
+        assert!(decl.matches_probe(&sample_conf));
+
+        let bin_unknown = FileProbe {
+            path: std::path::PathBuf::from("blob.custombin"),
+            file_name: "blob.custombin".into(),
+            is_dir: false,
+            file_size: 16,
+            modified: None,
+            extension: Some("custombin".into()),
+            mime: None,
+            header_bytes: vec![0x7F, 0x00, 0x01, 0x02, 0x00, 0x03],
+        };
+        assert!(!decl.matches_probe(&bin_unknown));
+
+        let zip_mime = FileProbe {
+            path: std::path::PathBuf::from("pkg.custom"),
+            file_name: "pkg.custom".into(),
+            is_dir: false,
+            file_size: 100,
+            modified: None,
+            extension: Some("custom".into()),
+            mime: Some("application/zip".into()),
+            header_bytes: b"PK\x03\x04".to_vec(),
+        };
+        assert!(!decl.matches_probe(&zip_mime));
     }
 }

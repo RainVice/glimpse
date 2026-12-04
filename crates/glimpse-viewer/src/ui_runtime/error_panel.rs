@@ -42,6 +42,7 @@ pub fn render_error_panel(props: ErrorPanelProps<'_>, cx: &App) -> AnyElement {
     let danger_soft = danger.opacity(0.14);
     let warn_amber = Hsla::from(rgb(if is_dark { 0xFBBF24 } else { 0xD97706 }));
 
+    let is_system_blocked = info.source.is_system_blocked();
     let (source_badge, badge_color, guidance, issue_btn_label) = match info.issue_target() {
         IssueTarget::CoreRepo { .. } => {
             let component = match &info.source {
@@ -80,10 +81,42 @@ pub fn render_error_panel(props: ErrorPanelProps<'_>, cx: &App) -> AnyElement {
             strings.error_guide_third_party_no_repo.to_string(),
             None,
         ),
+        IssueTarget::SystemBlocked { reason } => {
+            use glimpse_core::SystemBlockReason;
+            let (badge, guide) = match reason {
+                SystemBlockReason::AntivirusBlocked => (
+                    strings.error_source_system_antivirus,
+                    strings.error_guide_antivirus,
+                ),
+                SystemBlockReason::PermissionDenied => (
+                    strings.error_source_system_permission,
+                    strings.error_guide_permission,
+                ),
+                SystemBlockReason::FileLocked => (
+                    strings.error_source_system_locked,
+                    strings.error_guide_locked,
+                ),
+                SystemBlockReason::NotFound => (
+                    strings.error_source_system_not_found,
+                    strings.error_guide_not_found,
+                ),
+            };
+            (badge.to_string(), warn_amber, guide.to_string(), None)
+        }
     };
+
+    let icon_color = if is_system_blocked {
+        warn_amber
+    } else {
+        danger
+    };
+    let icon_bg = icon_color.opacity(0.14);
+    let _ = danger_soft;
 
     let heading = if info.recovered_from_crash {
         strings.error_recovered_title
+    } else if is_system_blocked {
+        strings.error_system_blocked_title
     } else {
         strings.unable_to_preview
     };
@@ -98,44 +131,63 @@ pub fn render_error_panel(props: ErrorPanelProps<'_>, cx: &App) -> AnyElement {
 
     let mut action_row = div().flex().flex_row().flex_wrap().items_center().gap_2();
 
-    action_row = action_row.child(
-        Button::new("err-copy-log")
-            .with_variant(ButtonVariant::Primary)
-            .compact()
-            .icon(IconName::Copy)
-            .label(strings.error_btn_copy_log)
-            .on_click(move |_, window, cx| on_copy_log(window, cx)),
-    );
-
-    if let (Some(label), Some(open_issue)) = (issue_btn_label, on_open_issue) {
+    if is_system_blocked {
+        action_row = action_row
+            .child(
+                Button::new("err-retry")
+                    .with_variant(ButtonVariant::Primary)
+                    .compact()
+                    .label(strings.error_btn_retry)
+                    .on_click(move |_, window, cx| on_retry(window, cx)),
+            )
+            .child(
+                Button::new("err-copy-log")
+                    .with_variant(ButtonVariant::Secondary)
+                    .compact()
+                    .icon(IconName::Copy)
+                    .label(strings.error_btn_copy_log)
+                    .on_click(move |_, window, cx| on_copy_log(window, cx)),
+            );
+    } else {
         action_row = action_row.child(
-            Button::new("err-open-issue")
-                .with_variant(ButtonVariant::Secondary)
+            Button::new("err-copy-log")
+                .with_variant(ButtonVariant::Primary)
                 .compact()
-                .icon(IconName::ExternalLink)
-                .label(label)
-                .on_click(move |_, window, cx| open_issue(window, cx)),
+                .icon(IconName::Copy)
+                .label(strings.error_btn_copy_log)
+                .on_click(move |_, window, cx| on_copy_log(window, cx)),
+        );
+
+        if let (Some(label), Some(open_issue)) = (issue_btn_label, on_open_issue) {
+            action_row = action_row.child(
+                Button::new("err-open-issue")
+                    .with_variant(ButtonVariant::Secondary)
+                    .compact()
+                    .icon(IconName::ExternalLink)
+                    .label(label)
+                    .on_click(move |_, window, cx| open_issue(window, cx)),
+            );
+        }
+
+        if let Some(view_hex) = on_view_hex {
+            action_row = action_row.child(
+                Button::new("err-view-hex")
+                    .with_variant(ButtonVariant::Secondary)
+                    .compact()
+                    .icon(IconName::FileText)
+                    .label(strings.error_btn_view_hex)
+                    .on_click(move |_, window, cx| view_hex(window, cx)),
+            );
+        }
+
+        action_row = action_row.child(
+            Button::new("err-retry")
+                .with_variant(ButtonVariant::Ghost)
+                .compact()
+                .label(strings.error_btn_retry)
+                .on_click(move |_, window, cx| on_retry(window, cx)),
         );
     }
-
-    if let Some(view_hex) = on_view_hex {
-        action_row = action_row.child(
-            Button::new("err-view-hex")
-                .with_variant(ButtonVariant::Secondary)
-                .compact()
-                .icon(IconName::FileText)
-                .label(strings.error_btn_view_hex)
-                .on_click(move |_, window, cx| view_hex(window, cx)),
-        );
-    }
-
-    action_row = action_row.child(
-        Button::new("err-retry")
-            .with_variant(ButtonVariant::Ghost)
-            .compact()
-            .label(strings.error_btn_retry)
-            .on_click(move |_, window, cx| on_retry(window, cx)),
-    );
 
     let log_text = info.display_log_text();
     let log_box = div()
@@ -185,7 +237,7 @@ pub fn render_error_panel(props: ErrorPanelProps<'_>, cx: &App) -> AnyElement {
                     div()
                         .size(px(36.0))
                         .rounded_lg()
-                        .bg(danger_soft)
+                        .bg(icon_bg)
                         .flex()
                         .items_center()
                         .justify_center()
@@ -193,7 +245,7 @@ pub fn render_error_panel(props: ErrorPanelProps<'_>, cx: &App) -> AnyElement {
                         .child(
                             Icon::new(IconName::TriangleAlert)
                                 .size(px(18.0))
-                                .text_color(danger),
+                                .text_color(icon_color),
                         ),
                 )
                 .child(

@@ -50,7 +50,10 @@ where
     let on_dispatch = Rc::new(on_dispatch);
     let on_select_cell = Rc::new(on_select_cell);
 
-    // Sticky column header row
+    let vp_w: f32 = scroll_handle.bounds().size.width.into();
+    let col_widths = compute_responsive_column_widths(columns, vp_w);
+
+    // Sticky column header row (extra right padding reserves space for the vertical scrollbar)
     let mut header_row = div()
         .flex()
         .flex_row()
@@ -58,7 +61,8 @@ where
         .w_full()
         .min_w(px(0.0))
         .h(px(30.0))
-        .px_3()
+        .pl_3()
+        .pr(px(18.0))
         .gap_2()
         .flex_shrink_0()
         .bg(header_bg)
@@ -87,6 +91,7 @@ where
                 .truncate()
                 .text_color(if is_sorted { accent_fg } else { muted }),
             col,
+            col_widths[col_idx],
         );
 
         if col.sortable
@@ -166,7 +171,8 @@ where
             .w_full()
             .min_w(px(0.0))
             .h(px(row_h))
-            .px_3()
+            .pl_3()
+            .pr(px(18.0))
             .gap_2()
             .flex_shrink_0()
             .border_b_1()
@@ -210,6 +216,7 @@ where
                     .overflow_hidden()
                     .whitespace_nowrap(),
                 col,
+                col_widths[col_idx],
             );
 
             if col_idx == 0 && row_data.depth > 0 {
@@ -328,11 +335,59 @@ where
         .into_any_element()
 }
 
-fn apply_col_layout(mut el: Stateful<Div>, col: &GridColumn) -> Stateful<Div> {
+fn compute_responsive_column_widths(columns: &[GridColumn], viewport_w: f32) -> Vec<f32> {
+    let base: Vec<f32> = columns
+        .iter()
+        .map(|col| {
+            if col.width_weight <= 0.01 {
+                col.min_width.max(48.0)
+            } else {
+                col.min_width.max(40.0)
+            }
+        })
+        .collect();
+
+    if columns.is_empty() || !viewport_w.is_finite() || viewport_w <= 64.0 {
+        return base;
+    }
+
+    // Reserve left/right padding (12 + 18) and inter-column 8px gaps.
+    let gaps = columns.len().saturating_sub(1) as f32 * 8.0;
+    let avail = (viewport_w - 30.0 - gaps).max(80.0);
+    let total_base: f32 = base.iter().sum();
+    if total_base <= avail {
+        return base;
+    }
+
+    // First relax flexible columns down to a readable 64px floor before proportionally trimming fixed columns.
+    let mut out = base;
+    let mut excess = total_base - avail;
+    for (idx, col) in columns.iter().enumerate() {
+        if col.width_weight > 0.01 && excess > 0.0 {
+            let floor = 64.0f32.min(out[idx]);
+            let reducible = (out[idx] - floor).max(0.0);
+            let cut = reducible.min(excess);
+            out[idx] -= cut;
+            excess -= cut;
+        }
+    }
+    if excess > 0.5 {
+        let cur_total: f32 = out.iter().sum();
+        if cur_total > 0.0 {
+            let scale = (avail / cur_total).clamp(0.45, 1.0);
+            for w in &mut out {
+                *w = (*w * scale).max(40.0);
+            }
+        }
+    }
+    out
+}
+
+fn apply_col_layout(mut el: Stateful<Div>, col: &GridColumn, eff_min_w: f32) -> Stateful<Div> {
     if col.width_weight <= 0.01 {
-        el = el.w(px(col.min_width.max(48.0))).flex_shrink_0();
+        el = el.w(px(eff_min_w.max(40.0))).flex_shrink_0();
     } else {
-        el = el.flex_1().min_w(px(col.min_width.max(40.0)));
+        el = el.flex_1().min_w(px(eff_min_w.max(40.0)));
         if let Some(max_w) = col.max_width {
             el = el.max_w(px(max_w));
         }

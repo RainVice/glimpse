@@ -25,7 +25,10 @@ use gpui_kit::{
 
 use crate::{
     SelectAllText, ToggleSearch,
-    islands::{ActivePaneResize, IslandPane, island_card, render_island_workspace},
+    islands::{
+        ActivePaneResize, IslandPane, island_card, render_internal_split_pane,
+        render_island_workspace,
+    },
     navigation::GridCopyMode,
     state::{GlimpseViewer, PANE_INSPECTOR, ViewSurfaceState},
     ui_runtime::{
@@ -46,6 +49,7 @@ impl GlimpseViewer {
         let fg = cx.theme().foreground;
         let muted = cx.theme().muted_foreground;
         let border = cx.theme().border.opacity(0.5);
+        let has_embedded = self.embedded.is_some();
         let is_embedded = self.embedded.as_ref().is_some_and(|e| e.view.is_some());
         let active_view = self.active_view();
 
@@ -104,7 +108,7 @@ impl GlimpseViewer {
             );
         }
 
-        if is_embedded {
+        if has_embedded {
             left_controls = left_controls.child(
                 Button::new("hdr-close-embedded")
                     .with_variant(ButtonVariant::Ghost)
@@ -112,8 +116,7 @@ impl GlimpseViewer {
                     .icon(IconName::ChevronLeft)
                     .tooltip(s.tip_close_split)
                     .on_click(cx.listener(|this, _, window, cx| {
-                        this.clear_embedded_slot(Some(window), cx);
-                        cx.notify();
+                        this.close_embedded_preview(window, cx);
                     })),
             );
         }
@@ -1109,13 +1112,16 @@ impl GlimpseViewer {
             }
             let sec_copy_text = format_section_text(&sec);
             let sec_title_for_toast = sec.title.clone();
+            let sec_grp = SharedString::from(format!("insp-sec-grp-{s_idx}"));
             let mut sec_box = div().flex().flex_col().gap_1().child(
                 div()
                     .flex()
                     .flex_row()
                     .items_center()
                     .justify_between()
+                    .px(px(6.0))
                     .mb(px(2.0))
+                    .group(sec_grp.clone())
                     .child(
                         div()
                             .text_xs()
@@ -1124,20 +1130,31 @@ impl GlimpseViewer {
                             .child(sec.title),
                     )
                     .child(
-                        Button::new(ElementId::Name(
-                            format!("insp-copy-sec-{}-{s_idx}", sec.id).into(),
-                        ))
-                        .with_variant(ButtonVariant::Ghost)
-                        .compact()
-                        .icon(IconName::Copy)
-                        .tooltip(s.inspector_copy_section)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(sec_copy_text.clone()));
-                            let st = this.locale.strings();
-                            this.status_notice =
-                                Some(format!("{} {sec_title_for_toast}", st.toast_copied_prefix));
-                            cx.notify();
-                        })),
+                        div()
+                            .opacity(0.0)
+                            .group_hover(sec_grp, |st| st.opacity(0.65))
+                            .child(
+                                Button::new(ElementId::Name(
+                                    format!("insp-copy-sec-{}-{s_idx}", sec.id).into(),
+                                ))
+                                .with_variant(ButtonVariant::Ghost)
+                                .compact()
+                                .icon(IconName::Copy)
+                                .tooltip(s.inspector_copy_section)
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            sec_copy_text.clone(),
+                                        ));
+                                        let st = this.locale.strings();
+                                        this.status_notice = Some(format!(
+                                            "{} {sec_title_for_toast}",
+                                            st.toast_copied_prefix
+                                        ));
+                                        cx.notify();
+                                    },
+                                )),
+                            ),
                     ),
             );
 
@@ -1147,6 +1164,7 @@ impl GlimpseViewer {
                         let tr_label = s.translate_property_label(&label).to_string();
                         let toast_label = tr_label.clone();
                         let val_copy = value.clone();
+                        let row_grp = SharedString::from(format!("insp-kv-grp-{s_idx}-{f_idx}"));
                         sec_box = sec_box.child(
                             div()
                                 .id(ElementId::Name(
@@ -1159,6 +1177,7 @@ impl GlimpseViewer {
                                 .py(px(4.0))
                                 .rounded_md()
                                 .cursor_pointer()
+                                .group(row_grp.clone())
                                 .hover(move |st| st.bg(hover_bg))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     cx.write_to_clipboard(ClipboardItem::new_string(
@@ -1178,9 +1197,14 @@ impl GlimpseViewer {
                                         .justify_between()
                                         .child(div().text_xs().text_color(muted).child(tr_label))
                                         .child(
-                                            Icon::new(IconName::Copy)
-                                                .size(px(10.0))
-                                                .text_color(muted.opacity(0.65)),
+                                            div()
+                                                .opacity(0.0)
+                                                .group_hover(row_grp, |st| st.opacity(0.5))
+                                                .child(
+                                                    Icon::new(IconName::Copy)
+                                                        .size(px(10.0))
+                                                        .text_color(muted),
+                                                ),
                                         ),
                                 )
                                 .child(div().text_xs().text_color(fg).child(value)),
@@ -1190,6 +1214,7 @@ impl GlimpseViewer {
                         let tr_label = s.translate_property_label(&label).to_string();
                         let toast_label = tr_label.clone();
                         let val_copy = value.clone();
+                        let row_grp = SharedString::from(format!("insp-cp-grp-{s_idx}-{f_idx}"));
                         sec_box = sec_box.child(
                             div()
                                 .id(ElementId::Name(
@@ -1202,6 +1227,7 @@ impl GlimpseViewer {
                                 .py(px(4.0))
                                 .rounded_md()
                                 .cursor_pointer()
+                                .group(row_grp.clone())
                                 .hover(move |st| st.bg(hover_bg))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     cx.write_to_clipboard(ClipboardItem::new_string(
@@ -1221,9 +1247,14 @@ impl GlimpseViewer {
                                         .justify_between()
                                         .child(div().text_xs().text_color(muted).child(tr_label))
                                         .child(
-                                            Icon::new(IconName::Copy)
-                                                .size(px(10.0))
-                                                .text_color(muted.opacity(0.8)),
+                                            div()
+                                                .opacity(0.0)
+                                                .group_hover(row_grp, |st| st.opacity(0.55))
+                                                .child(
+                                                    Icon::new(IconName::Copy)
+                                                        .size(px(10.0))
+                                                        .text_color(muted),
+                                                ),
                                         ),
                                 )
                                 .child(
@@ -1243,6 +1274,7 @@ impl GlimpseViewer {
                             .map(|(t, _)| t.as_str())
                             .collect::<Vec<_>>()
                             .join(", ");
+                        let row_grp = SharedString::from(format!("insp-bg-grp-{s_idx}-{f_idx}"));
                         let mut badge_row = div().flex().flex_row().flex_wrap().gap_1();
                         for (b_idx, (txt, tone)) in badges.into_iter().enumerate() {
                             let col = map_tone(tone, cx);
@@ -1293,6 +1325,7 @@ impl GlimpseViewer {
                                         .justify_between()
                                         .rounded_sm()
                                         .cursor_pointer()
+                                        .group(row_grp.clone())
                                         .hover(move |st| st.bg(hover_bg))
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             cx.write_to_clipboard(ClipboardItem::new_string(
@@ -1306,9 +1339,14 @@ impl GlimpseViewer {
                                         }))
                                         .child(div().text_xs().text_color(muted).child(tr_label))
                                         .child(
-                                            Icon::new(IconName::Copy)
-                                                .size(px(10.0))
-                                                .text_color(muted.opacity(0.65)),
+                                            div()
+                                                .opacity(0.0)
+                                                .group_hover(row_grp, |st| st.opacity(0.5))
+                                                .child(
+                                                    Icon::new(IconName::Copy)
+                                                        .size(px(10.0))
+                                                        .text_color(muted),
+                                                ),
                                         ),
                                 )
                                 .child(badge_row),
@@ -1318,6 +1356,7 @@ impl GlimpseViewer {
                         let tr_label = s.translate_property_label(&label).to_string();
                         let toast_label = tr_label.clone();
                         let url_copy = url.clone();
+                        let row_grp = SharedString::from(format!("insp-ln-grp-{s_idx}-{f_idx}"));
                         sec_box = sec_box.child(
                             div()
                                 .flex()
@@ -1326,6 +1365,7 @@ impl GlimpseViewer {
                                 .px(px(6.0))
                                 .py(px(4.0))
                                 .rounded_md()
+                                .group(row_grp.clone())
                                 .child(
                                     div()
                                         .flex()
@@ -1334,27 +1374,36 @@ impl GlimpseViewer {
                                         .justify_between()
                                         .child(div().text_xs().text_color(muted).child(tr_label))
                                         .child(
-                                            Button::new(ElementId::Name(
-                                                format!(
-                                                    "insp-link-copy-{}-{s_idx}-{f_idx}",
-                                                    sec.id
-                                                )
-                                                .into(),
-                                            ))
-                                            .with_variant(ButtonVariant::Ghost)
-                                            .compact()
-                                            .icon(IconName::Copy)
-                                            .tooltip(s.inspector_copy_url)
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                                    url_copy.clone(),
-                                                ));
-                                                this.status_notice = Some(format!(
-                                                    "{} {toast_label}",
-                                                    this.locale.strings().toast_copied_prefix
-                                                ));
-                                                cx.notify();
-                                            })),
+                                            div()
+                                                .opacity(0.0)
+                                                .group_hover(row_grp, |st| st.opacity(0.65))
+                                                .child(
+                                                    Button::new(ElementId::Name(
+                                                        format!(
+                                                            "insp-link-copy-{}-{s_idx}-{f_idx}",
+                                                            sec.id
+                                                        )
+                                                        .into(),
+                                                    ))
+                                                    .with_variant(ButtonVariant::Ghost)
+                                                    .compact()
+                                                    .icon(IconName::Copy)
+                                                    .tooltip(s.inspector_copy_url)
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        cx.write_to_clipboard(
+                                                            ClipboardItem::new_string(
+                                                                url_copy.clone(),
+                                                            ),
+                                                        );
+                                                        this.status_notice = Some(format!(
+                                                            "{} {toast_label}",
+                                                            this.locale
+                                                                .strings()
+                                                                .toast_copied_prefix
+                                                        ));
+                                                        cx.notify();
+                                                    })),
+                                                ),
                                         ),
                                 )
                                 .child(
@@ -1720,6 +1769,9 @@ impl GlimpseViewer {
             webview_visible: self.webview.is_visible(),
             callbacks: &callbacks,
             render_embedded: (!is_embedded).then_some(&render_emb),
+            active_embedded_slot: (!is_embedded)
+                .then(|| self.embedded.as_ref().map(|e| e.slot_id.as_str()))
+                .flatten(),
             pending_hl_slices: RefCell::new(Vec::new()),
             doc_order_counter: Cell::new(0),
             selection_cursor: Cell::new(0),
@@ -1813,6 +1865,7 @@ impl GlimpseViewer {
                     webview_visible: self.webview.is_visible(),
                     callbacks: &callbacks,
                     render_embedded: None,
+                    active_embedded_slot: None,
                     pending_hl_slices: RefCell::new(Vec::new()),
                     doc_order_counter: Cell::new(10_000),
                     selection_cursor: Cell::new(0),
@@ -2097,17 +2150,41 @@ fn render_embedded_slot_view(
     }
 
     if let Some(err) = &emb.error {
-        let err_color = Hsla::from(rgb(if viewer.dark_mode { 0xF87171 } else { 0xDC2626 }));
+        let is_sys = err.source.is_system_blocked();
+        let err_color = Hsla::from(rgb(if is_sys {
+            if viewer.dark_mode { 0xFBBF24 } else { 0xD97706 }
+        } else if viewer.dark_mode {
+            0xF87171
+        } else {
+            0xDC2626
+        }));
         return div()
             .flex()
+            .flex_col()
             .flex_1()
             .size_full()
             .items_center()
             .justify_center()
-            .p_4()
-            .text_xs()
-            .text_color(err_color)
-            .child(err.summary.clone())
+            .gap_2()
+            .p_6()
+            .child(
+                div()
+                    .text_sm()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(err_color)
+                    .child(if is_sys {
+                        s.error_system_blocked_title
+                    } else {
+                        s.unable_to_preview
+                    }),
+            )
+            .child(
+                div()
+                    .max_w(px(460.0))
+                    .text_xs()
+                    .text_color(muted)
+                    .child(err.summary.clone()),
+            )
             .into_any_element();
     }
 
@@ -2130,17 +2207,87 @@ fn render_embedded_slot_view(
         webview_visible: viewer.webview.is_visible(),
         callbacks,
         render_embedded: None,
+        active_embedded_slot: None,
         pending_hl_slices: RefCell::new(Vec::new()),
         doc_order_counter: Cell::new(50_000),
         selection_cursor: Cell::new(0),
     };
 
-    let el = render_ui_node(&child_view.body, &env, cx);
+    let body_el = render_ui_node(&child_view.body, &env, cx);
     let hl = env.pending_hl_slices.into_inner();
     if !hl.is_empty() {
         pending_hl_out.borrow_mut().extend(hl);
     }
-    el
+
+    // Render any standardized `left_sidebar` contributed by the embedded plugin (e.g. Markdown TOC
+    // or PDF thumbnails) inside the split preview area, synced with the header sidebar toggle.
+    if let Some(sb) = &child_view.left_sidebar
+        && emb.surface.sidebar_open.unwrap_or(sb.default_open)
+    {
+        let sb_env = UiRenderEnv {
+            surface: &emb.surface,
+            pane_widths: &viewer.pane_widths,
+            active_resize: viewer.active_resize.as_ref(),
+            search: &viewer.search.matcher,
+            active_match_index: viewer.active_search_target_index(),
+            word_wrap: viewer.prefs.word_wrap,
+            show_minimap: viewer.prefs.show_minimap,
+            text_font_size: viewer.prefs.text_font_size,
+            strings: s,
+            webview_supported: NativeWebViewHost::is_supported(),
+            webview_error: viewer.webview.last_error(),
+            webview_visible: viewer.webview.is_visible(),
+            callbacks,
+            render_embedded: None,
+            active_embedded_slot: None,
+            pending_hl_slices: RefCell::new(Vec::new()),
+            doc_order_counter: Cell::new(60_000),
+            selection_cursor: Cell::new(0),
+        };
+        let sb_body = render_ui_node(&sb.body, &sb_env, cx);
+        let mut sb_col = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .size_full()
+            .min_h(px(0.0))
+            .bg(cx.theme().secondary.opacity(0.22))
+            .overflow_hidden();
+        if let Some(title) = &sb.title {
+            sb_col = sb_col.child(
+                div()
+                    .px_3()
+                    .py_2()
+                    .border_b_1()
+                    .border_color(cx.theme().border.opacity(0.45))
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(muted)
+                    .child(title.clone()),
+            );
+        }
+        sb_col = sb_col.child(sb_body);
+
+        let pane_id = format!("emb-{}", sb.id);
+        let default_w = sb.default_width.min(200.0).max(sb.min_width);
+        let width = viewer.pane_width(&pane_id, default_w);
+        let start_resize = Rc::clone(&callbacks.on_start_resize);
+        return render_internal_split_pane(
+            pane_id,
+            width,
+            sb.min_width,
+            sb.max_width,
+            sb_col.into_any_element(),
+            body_el,
+            viewer.active_resize.as_ref().map(|r| r.pane_id.as_str()),
+            move |pid, w, min_w, max_w, side, sx, win, cx| {
+                start_resize(pid, w, min_w, max_w, side, sx, win, cx);
+            },
+            cx,
+        );
+    }
+
+    body_el
 }
 
 impl Render for GlimpseViewer {

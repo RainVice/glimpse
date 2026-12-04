@@ -587,8 +587,7 @@ impl GlimpseViewer {
         } else if self.search.show {
             self.close_search_bar(window, cx);
         } else if self.embedded.is_some() {
-            self.clear_embedded_slot(Some(window), cx);
-            cx.notify();
+            self.close_embedded_preview(window, cx);
         } else {
             self.dismiss_or_hide(window, cx);
         }

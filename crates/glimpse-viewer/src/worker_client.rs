@@ -368,6 +368,9 @@ fn build_worker_crash_error(
             ErrorSource::Core { component } => {
                 format!("{component} terminated unexpectedly ({status_desc})")
             }
+            ErrorSource::SystemBlocked { reason } => {
+                format!("OS blocked access to target file ({reason:?})")
+            }
         };
         let mut err = PreviewErrorInfo::core("glimpse-worker", summary, details);
         err.source = source;

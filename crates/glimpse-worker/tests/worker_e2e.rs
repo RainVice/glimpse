@@ -119,9 +119,20 @@ fn worker_returns_structured_error_detail_for_missing_file() {
         WorkerResponse::Error { message, detail } => {
             assert!(!message.is_empty());
             let info = detail.expect("worker must attach structured PreviewErrorInfo");
-            assert!(matches!(info.source, ErrorSource::Core { .. }));
+            assert!(matches!(
+                info.source,
+                ErrorSource::SystemBlocked {
+                    reason: glimpse_core::SystemBlockReason::NotFound
+                }
+            ));
             assert_eq!(info.target_path.as_deref(), Some(missing.as_path()));
-            assert!(matches!(info.issue_target(), IssueTarget::CoreRepo { .. }));
+            assert!(matches!(
+                info.issue_target(),
+                IssueTarget::SystemBlocked {
+                    reason: glimpse_core::SystemBlockReason::NotFound
+                }
+            ));
+            assert!(info.issue_url().is_none());
         }
         other => panic!("expected Error response, got {other:?}"),
     }

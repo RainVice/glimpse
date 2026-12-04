@@ -21,7 +21,8 @@ pub use capabilities::{
 pub use config::{AppConfig, ThemePreference};
 pub use decoder::{Decoder, DecoderRegistry, priority};
 pub use error_report::{
-    CORE_REPO_URL, ErrorSource, IssueTarget, PreviewErrorInfo, normalize_http_url, percent_encode,
+    CORE_REPO_URL, ErrorSource, IssueTarget, PreviewErrorInfo, SystemBlockReason,
+    normalize_http_url, percent_encode,
 };
 pub use i18n::{Locale, Strings};
 pub use plugin::{

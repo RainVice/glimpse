@@ -24,7 +24,7 @@ use gpui_kit::{
 use regex::{Regex, RegexBuilder};
 
 use crate::{
-    islands::{ActivePaneResize, IslandPane, ResizeSide, render_island_workspace},
+    islands::{ActivePaneResize, ResizeSide, render_internal_split_pane},
     selectable_text::SelectableText,
     state::ViewSurfaceState,
     ui_runtime::{
@@ -280,6 +280,9 @@ pub struct UiRenderEnv<'a> {
     pub callbacks: &'a UiRenderCallbacks,
     /// Borrow-safe embedded slot renderer (`None` inside an already embedded slot).
     pub render_embedded: Option<RenderEmbeddedFn<'a>>,
+    /// Active embedded preview `slot_id` (if any); allows `UiNode::Split` to collapse cleanly back
+    /// to full-width `left` the instant the user clicks the host Back button without blank flicker.
+    pub active_embedded_slot: Option<&'a str>,
     /// Collects unhighlighted visible `VirtualText` slices (`(node_id, capability, slice_key)`)
     /// during render so `GlimpseViewer` can dispatch one batched async capability call.
     pub pending_hl_slices: std::cell::RefCell<Vec<(String, String, ViewportSliceKey)>>,
@@ -444,21 +447,22 @@ pub fn render_ui_node(node: &UiNode, env: &UiRenderEnv<'_>, cx: &App) -> AnyElem
             left,
             right,
         } => {
+            if let UiNode::EmbeddedPreview { slot_id, .. } = right.as_ref()
+                && env.active_embedded_slot != Some(slot_id.as_str())
+            {
+                return render_ui_node(left, env, cx);
+            }
             let width = env.pane_widths.get(id).copied().unwrap_or(*left_width);
             let left_el = render_ui_node(left, env, cx);
             let right_el = render_ui_node(right, env, cx);
             let start_resize = Rc::clone(&env.callbacks.on_start_resize);
-            render_island_workspace(
-                vec![
-                    IslandPane::left_sidebar(
-                        id.clone(),
-                        width,
-                        *min_left_width,
-                        *max_left_width,
-                        left_el,
-                    ),
-                    IslandPane::center(format!("{id}-right"), right_el),
-                ],
+            render_internal_split_pane(
+                id.clone(),
+                width,
+                *min_left_width,
+                *max_left_width,
+                left_el,
+                right_el,
                 env.active_resize.map(|r| r.pane_id.as_str()),
                 move |pane_id, w, min_w, max_w, side, sx, window, cx| {
                     start_resize(pane_id, w, min_w, max_w, side, sx, window, cx);
@@ -944,6 +948,7 @@ pub fn render_ui_node(node: &UiNode, env: &UiRenderEnv<'_>, cx: &App) -> AnyElem
             slot_id,
             target,
             title_override,
+            ..
         } => {
             if let Some(render_emb) = env.render_embedded {
                 render_emb(slot_id, target, title_override.as_deref(), cx)

@@ -812,6 +812,8 @@ pub enum UiNode {
         slot_id: String,
         target: EmbeddedTarget,
         title_override: Option<String>,
+        #[serde(default)]
+        on_close: Option<EventTarget>,
     },
     WebFrame {
         id: String,

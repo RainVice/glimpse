@@ -61,7 +61,7 @@ fn error_response_from_anyhow(err: anyhow::Error, path: Option<&Path>) -> Worker
         };
     }
     let summary = err.to_string();
-    let mut info = PreviewErrorInfo::core("glimpse-worker", summary.clone(), format!("{err:#}"));
+    let mut info = PreviewErrorInfo::from_anyhow_or_core("glimpse-worker", &err);
     if let Some(p) = path {
         info = info.with_path(p);
     }

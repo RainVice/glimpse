@@ -7,7 +7,7 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-use crate::{FileProbe, PluginManifest, PluginRuntime, format_bytes};
+use crate::{FileProbe, PluginManifest, PluginRuntime, ProbeError, format_bytes};
 
 /// Core application repository URL used for host/viewer/worker bug reports.
 pub const CORE_REPO_URL: &str = "https://github.com/RainVice/glimpse";
@@ -19,6 +19,51 @@ const MAX_ISSUE_URL_BODY_CHARS: usize = 1200;
 const CRASH_REPORT_MAX_AGE_SECS: u64 = 300;
 /// Maximum characters retained in `details` to keep IPC packets & crash logs bounded.
 const MAX_DETAILS_CHARS: usize = 16_384;
+
+/// Operating-system level restriction that prevented reading a target file (not an app or plugin bug).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SystemBlockReason {
+    /// Windows Defender / third-party antivirus filter driver blocked reading (`os error 225` / `226`).
+    AntivirusBlocked,
+    /// OS rejected read access due to file or ACL permissions (`PermissionDenied` / `os error 5`).
+    PermissionDenied,
+    /// Another process holds an exclusive lock (`os error 32` / `33`).
+    FileLocked,
+    /// Target path disappeared (moved, renamed, or deleted).
+    NotFound,
+}
+
+impl SystemBlockReason {
+    /// Classifies an [`std::io::Error`] if it represents a known OS-level file access restriction.
+    pub fn from_io_error(err: &std::io::Error) -> Option<Self> {
+        match err.raw_os_error() {
+            // Win32 ERROR_VIRUS_INFECTED (225) / ERROR_VIRUS_DELETED (226)
+            Some(225 | 226) => return Some(Self::AntivirusBlocked),
+            // Win32 ERROR_SHARING_VIOLATION (32) / ERROR_LOCK_VIOLATION (33)
+            Some(32 | 33) => return Some(Self::FileLocked),
+            // Win32 ERROR_ACCESS_DENIED (5)
+            Some(5) => return Some(Self::PermissionDenied),
+            _ => {}
+        }
+        match err.kind() {
+            std::io::ErrorKind::PermissionDenied => Some(Self::PermissionDenied),
+            std::io::ErrorKind::NotFound => Some(Self::NotFound),
+            _ => None,
+        }
+    }
+
+    /// Fallback classifier for error chains whose OS error code was flattened into text.
+    pub fn from_error_text(text: &str) -> Option<Self> {
+        if text.contains("(os error 225)") || text.contains("(os error 226)") {
+            Some(Self::AntivirusBlocked)
+        } else if text.contains("(os error 32)") || text.contains("(os error 33)") {
+            Some(Self::FileLocked)
+        } else {
+            None
+        }
+    }
+}
 
 /// Origin of a preview/decode/render failure, used to route bug reports to the right repository.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -33,6 +78,9 @@ pub enum ErrorSource {
         version: String,
         runtime: Option<PluginRuntime>,
         repository: Option<String>,
+    },
+    SystemBlocked {
+        reason: SystemBlockReason,
     },
 }
 
@@ -49,6 +97,10 @@ impl ErrorSource {
 
     pub fn is_core(&self) -> bool {
         matches!(self, Self::Core { .. })
+    }
+
+    pub fn is_system_blocked(&self) -> bool {
+        matches!(self, Self::SystemBlocked { .. })
     }
 }
 
@@ -68,13 +120,16 @@ pub enum IssueTarget {
         plugin_id: String,
         plugin_name: String,
     },
+    SystemBlocked {
+        reason: SystemBlockReason,
+    },
 }
 
 impl IssueTarget {
     pub fn repo_url(&self) -> Option<&str> {
         match self {
             Self::CoreRepo { url } | Self::PluginRepo { url, .. } => Some(url.as_str()),
-            Self::PluginNoRepo { .. } => None,
+            Self::PluginNoRepo { .. } | Self::SystemBlocked { .. } => None,
         }
     }
 }
@@ -173,12 +228,61 @@ impl PreviewErrorInfo {
         Self::with_source(ErrorSource::from_manifest(manifest), summary, details)
     }
 
+    pub fn system_blocked(
+        reason: SystemBlockReason,
+        summary: impl Into<String>,
+        details: impl Into<String>,
+    ) -> Self {
+        Self::with_source(ErrorSource::SystemBlocked { reason }, summary, details)
+    }
+
+    /// Inspects an `anyhow::Error` chain for OS-level file access blocks (Windows Defender
+    /// `os error 225/226`, permissions, sharing lock, or missing path) so system blocks are
+    /// presented calmly instead of being misattributed as Glimpse Core bugs.
+    pub fn from_anyhow_or_core(component: impl Into<String>, err: &anyhow::Error) -> Self {
+        let summary = err.to_string();
+        let details = format!("{err:#}");
+
+        let mut detected: Option<SystemBlockReason> = None;
+        for cause in err.chain() {
+            if let Some(probe_err) = cause.downcast_ref::<ProbeError>() {
+                match probe_err {
+                    ProbeError::NotFound(_) => {
+                        detected = Some(SystemBlockReason::NotFound);
+                        break;
+                    }
+                    ProbeError::Io { source, .. } => {
+                        if let Some(reason) = SystemBlockReason::from_io_error(source) {
+                            detected = Some(reason);
+                            break;
+                        }
+                    }
+                }
+            } else if let Some(io_err) = cause.downcast_ref::<std::io::Error>()
+                && let Some(reason) = SystemBlockReason::from_io_error(io_err)
+            {
+                detected = Some(reason);
+                break;
+            }
+        }
+        if detected.is_none() {
+            detected = SystemBlockReason::from_error_text(&details)
+                .or_else(|| SystemBlockReason::from_error_text(&summary));
+        }
+
+        if let Some(reason) = detected {
+            Self::system_blocked(reason, summary, details)
+        } else {
+            Self::core(component, summary, details)
+        }
+    }
+
     pub fn with_probe(mut self, probe: &FileProbe) -> Self {
         self.file_name = Some(probe.file_name.clone());
         self.file_extension = probe.extension.clone();
         self.file_size = Some(probe.file_size);
         self.target_path = Some(probe.path.clone());
-        self.can_fallback_hex = !probe.is_dir;
+        self.can_fallback_hex = !probe.is_dir && !self.source.is_system_blocked();
         self
     }
 
@@ -200,7 +304,7 @@ impl PreviewErrorInfo {
             if self.file_size.is_none() {
                 self.file_size = Some(meta.len());
             }
-            self.can_fallback_hex = meta.is_file();
+            self.can_fallback_hex = meta.is_file() && !self.source.is_system_blocked();
         }
         self
     }
@@ -235,6 +339,7 @@ impl PreviewErrorInfo {
                     }
                 }
             }
+            ErrorSource::SystemBlocked { reason } => IssueTarget::SystemBlocked { reason: *reason },
         }
     }
 
@@ -265,6 +370,9 @@ impl PreviewErrorInfo {
                 if let Some(repo) = repository.as_deref().and_then(normalize_http_url) {
                     let _ = writeln!(&mut out, "- **Plugin Repository**: {repo}");
                 }
+            }
+            ErrorSource::SystemBlocked { reason } => {
+                let _ = writeln!(&mut out, "- **Source**: OS / System (`{reason:?}`)");
             }
         }
         let _ = writeln!(
@@ -327,6 +435,9 @@ impl PreviewErrorInfo {
                     .unwrap_or_else(|| "Unknown".to_string());
                 let _ = writeln!(&mut out, "Source:   Plugin {name} ({id} v{version}, {rt})");
             }
+            ErrorSource::SystemBlocked { reason } => {
+                let _ = writeln!(&mut out, "Source:   OS / System ({reason:?})");
+            }
         }
         let _ = writeln!(
             &mut out,
@@ -350,7 +461,7 @@ impl PreviewErrorInfo {
     }
 
     /// Builds a safe, pre-filled GitHub New Issue URL for the attributed repository,
-    /// returning `None` for third-party plugins that did not declare a repository URL.
+    /// returning `None` for third-party plugins without a repository URL or OS-level blocks.
     pub fn issue_url(&self) -> Option<String> {
         let repo = self.issue_target().repo_url()?.to_string();
 
@@ -386,6 +497,7 @@ impl PreviewErrorInfo {
         let prefix = match &self.source {
             ErrorSource::Core { component } => format!("[{component}]"),
             ErrorSource::Plugin { id, .. } => format!("[{id}]"),
+            ErrorSource::SystemBlocked { reason } => format!("[system:{reason:?}]"),
         };
         let ext_part = self
             .file_extension
@@ -616,5 +728,34 @@ mod tests {
         assert!(!log_path.exists());
 
         let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn classifies_antivirus_and_permission_io_errors_as_system_blocked() {
+        let av_err: anyhow::Error = ProbeError::Io {
+            path: PathBuf::from("HEU_KMS.zip"),
+            source: std::io::Error::from_raw_os_error(225),
+        }
+        .into();
+        let info = PreviewErrorInfo::from_anyhow_or_core("glimpse-viewer", &av_err);
+        assert_eq!(
+            info.issue_target(),
+            IssueTarget::SystemBlocked {
+                reason: SystemBlockReason::AntivirusBlocked
+            }
+        );
+        assert!(info.issue_url().is_none());
+        assert!(!info.can_fallback_hex);
+
+        let perm_err: anyhow::Error =
+            std::io::Error::new(std::io::ErrorKind::PermissionDenied, "access denied").into();
+        let perm_info = PreviewErrorInfo::from_anyhow_or_core("glimpse-worker", &perm_err);
+        assert_eq!(
+            perm_info.issue_target(),
+            IssueTarget::SystemBlocked {
+                reason: SystemBlockReason::PermissionDenied
+            }
+        );
+        assert!(perm_info.issue_url().is_none());
     }
 }

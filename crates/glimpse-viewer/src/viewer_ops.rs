@@ -140,6 +140,17 @@ impl GlimpseViewer {
         }
     }
 
+    /// Closes the active embedded preview slot immediately (collapsing its split on the current
+    /// frame) and dispatches the parent plugin's declarative `on_close` event, if declared.
+    pub fn close_embedded_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let on_close = self.embedded.as_mut().and_then(|emb| emb.on_close.take());
+        self.clear_embedded_slot(Some(window), cx);
+        if let Some(target) = on_close {
+            self.dispatch_event(target, false, window, cx);
+        }
+        cx.notify();
+    }
+
     pub fn load_current(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.decode_generation = self.decode_generation.wrapping_add(1);
         let generation = self.decode_generation;
@@ -221,12 +232,8 @@ impl GlimpseViewer {
                     Err(err) => {
                         this.view = None;
                         let info = extract_worker_error(&err).cloned().unwrap_or_else(|| {
-                            PreviewErrorInfo::core(
-                                "glimpse-viewer",
-                                err.to_string(),
-                                format!("{err:#}"),
-                            )
-                            .with_path(&target_path)
+                            PreviewErrorInfo::from_anyhow_or_core("glimpse-viewer", &err)
+                                .with_path(&target_path)
                         });
                         this.error_info = Some(info);
                         this.error_scroll_handle.set_offset(point(px(0.0), px(0.0)));
@@ -363,8 +370,9 @@ impl GlimpseViewer {
         }
 
         // Check if this view contains a `UiNode::EmbeddedPreview` and auto-sync its nested slot.
-        if let Some((slot_id, target, title_override)) = find_embedded_preview(&view.body) {
-            self.sync_embedded_slot(slot_id, target, title_override, window, cx);
+        if let Some((slot_id, target, title_override, on_close)) = find_embedded_preview(&view.body)
+        {
+            self.sync_embedded_slot(slot_id, target, title_override, on_close, window, cx);
         } else {
             self.clear_embedded_slot(Some(window), cx);
         }
@@ -374,18 +382,22 @@ impl GlimpseViewer {
         cx.notify();
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn sync_embedded_slot(
         &mut self,
         slot_id: String,
         target: EmbeddedTarget,
         title_override: Option<String>,
+        on_close: Option<EventTarget>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(existing) = &self.embedded
+        if let Some(existing) = &mut self.embedded
             && existing.slot_id == slot_id
             && existing.target == target
         {
+            existing.title_override = title_override;
+            existing.on_close = on_close;
             return;
         }
         self.clear_embedded_slot(Some(window), cx);
@@ -403,6 +415,7 @@ impl GlimpseViewer {
             slot_id: slot_id.clone(),
             target,
             title_override,
+            on_close,
             view: None,
             loading: true,
             error: None,
@@ -451,12 +464,8 @@ impl GlimpseViewer {
                     }
                     Err(err) => {
                         let info = extract_worker_error(&err).cloned().unwrap_or_else(|| {
-                            PreviewErrorInfo::core(
-                                "glimpse-viewer",
-                                err.to_string(),
-                                format!("{err:#}"),
-                            )
-                            .with_path(&open_path)
+                            PreviewErrorInfo::from_anyhow_or_core("glimpse-viewer", &err)
+                                .with_path(&open_path)
                         });
                         if let Some(emb) = &mut this.embedded {
                             emb.loading = false;
@@ -1069,7 +1078,7 @@ impl GlimpseViewer {
                 self.install_plugin_package(PathBuf::from(path), cx);
             }
             HostEffect::OpenEmbeddedPreview { slot_id, target } => {
-                self.sync_embedded_slot(slot_id, target, None, window, cx);
+                self.sync_embedded_slot(slot_id, target, None, None, window, cx);
             }
             HostEffect::CloseEmbeddedPreview { .. } => {
                 self.clear_embedded_slot(Some(window), cx);
@@ -1897,13 +1906,22 @@ fn collect_node_surfaces(
     }
 }
 
-fn find_embedded_preview(node: &UiNode) -> Option<(String, EmbeddedTarget, Option<String>)> {
+#[allow(clippy::type_complexity)]
+fn find_embedded_preview(
+    node: &UiNode,
+) -> Option<(String, EmbeddedTarget, Option<String>, Option<EventTarget>)> {
     match node {
         UiNode::EmbeddedPreview {
             slot_id,
             target,
             title_override,
-        } => Some((slot_id.clone(), target.clone(), title_override.clone())),
+            on_close,
+        } => Some((
+            slot_id.clone(),
+            target.clone(),
+            title_override.clone(),
+            on_close.clone(),
+        )),
         UiNode::Stack { children, .. } => children.iter().find_map(find_embedded_preview),
         UiNode::Scroll { child, .. } => find_embedded_preview(child),
         UiNode::Split { left, right, .. } => {

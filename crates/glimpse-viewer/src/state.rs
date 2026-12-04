@@ -197,6 +197,7 @@ pub struct EmbeddedSlotState {
     pub slot_id: String,
     pub target: EmbeddedTarget,
     pub title_override: Option<String>,
+    pub on_close: Option<glimpse_core::EventTarget>,
     pub view: Option<Arc<PluginView>>,
     pub loading: bool,
     pub error: Option<PreviewErrorInfo>,
