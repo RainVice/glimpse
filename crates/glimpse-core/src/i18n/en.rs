@@ -203,4 +203,6 @@ pub(super) const EN: Strings = Strings {
     pm_batch_progress: "Installing",
     pm_toast_core_installed: "Official core plugins installed",
     fallback_find_plugin: "Find Plugin",
+    toast_saved: "Saved",
+    toast_save_failed: "Save failed:",
 };

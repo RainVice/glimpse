@@ -157,11 +157,13 @@ impl Decoder for PluginPackageDecoder {
                 id: "install-plugin-card-btn".into(),
                 label: Some("Install Plugin".into()),
                 icon: Some(IconToken::Download),
+                custom_svg: None,
                 tooltip: None,
                 primary: true,
                 active: false,
                 ghost: false,
                 disabled: false,
+                binding: None,
                 action: install_target.clone(),
             }],
         });
@@ -202,11 +204,13 @@ impl Decoder for PluginPackageDecoder {
         view.header_items.push(HeaderItem::Button {
             id: "install-plugin-hdr".into(),
             icon: Some(IconToken::Download),
+            custom_svg: None,
             label: Some("Install".into()),
             tooltip: Some("Install Plugin".into()),
             active: false,
             primary: true,
             disabled: false,
+            binding: None,
             action: install_target,
         });
         view.inspector_sections.push(InspectorSection {

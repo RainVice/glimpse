@@ -1,9 +1,11 @@
 use std::{
     borrow::Cow,
+    cell::Cell,
     collections::HashSet,
     fs,
     ops::Range,
     path::{Path, PathBuf},
+    rc::Rc,
     sync::{Arc, atomic::Ordering},
     time::{Duration, Instant},
 };
@@ -11,8 +13,9 @@ use std::{
 use glimpse_core::{
     CacheKey, CancelToken, ContributorActionRequest, ContributorActionResponse, EmbeddedTarget,
     EventTarget, FileProbe, HighlightRequest, HighlightResponse, HostEffect, ImageFormatKind,
-    InspectorField, MediaSource, PageFitMode, PluginView, PreviewErrorInfo, RenderContext, UiNode,
-    VirtualTextSnapshot, build_hex_fallback_view, format_bytes, format_epoch_utc,
+    InspectorField, MediaSource, PageFitMode, PluginView, PreviewErrorInfo, RenderContext,
+    SaveSource, SelectOption, UiNode, VirtualTextSnapshot, build_hex_fallback_view, format_bytes,
+    format_epoch_utc,
 };
 use glimpse_platform::{PlatformBridge, native_platform};
 use gpui_kit::{
@@ -23,6 +26,7 @@ use gpui_kit::{
 
 use crate::{
     ipc_queue::{open_via_worker_cached, open_via_worker_cached_cancellable},
+    native_surface::ActiveNativeSurface,
     state::{
         ActiveWebFrame, BusyContributorJob, EmbeddedSlotState, GlimpseViewer, LightboxState,
         MAX_VIEWPORT_HL_CACHE_ENTRIES, ViewSurfaceState, ViewportHighlightResult,
@@ -30,11 +34,13 @@ use crate::{
     },
     ui_runtime::{
         media_stage::{
-            ImageStageState, sniff_image_format_and_dims, to_gpui_image_format, wrap_rotated_svg,
+            ImageStageState, sniff_image_format_and_dims, to_gpui_image_format,
+            transform_render_image, wrap_transformed_svg,
         },
         page_flow::{PAGE_FLOW_MAX_ZOOM, PAGE_FLOW_MIN_ZOOM, PageFlowState},
         virtual_text::{MAX_TEXT_SELECTION_POOL, PreparedTextView, ViewportSliceKey},
     },
+    webview::decode_base64,
     worker_client::{WorkerDispatchResult, extract_worker_error},
 };
 
@@ -49,6 +55,7 @@ impl GlimpseViewer {
         RenderContext {
             locale: self.locale.to_config_tag().to_string(),
             dark_mode: self.dark_mode,
+            plugin_dir: None,
         }
     }
 
@@ -126,6 +133,9 @@ impl GlimpseViewer {
         for (_, (render_img, _)) in surface.rendered_svgs.drain() {
             let _ = window.drop_image(render_img);
         }
+        for (_, (render_img, _)) in surface.transformed_rasters.drain() {
+            let _ = window.drop_image(render_img);
+        }
         let mut drop_img = |img: Arc<Image>| {
             if let Some(render_img) = img.clone().get_render_image(window, cx) {
                 let _ = window.drop_image(render_img);
@@ -146,6 +156,7 @@ impl GlimpseViewer {
         }
         surface.svg_sources.clear();
         surface.parsed_svgs.clear();
+        surface.media_sources.clear();
     }
 
     pub fn release_surface_images(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -410,6 +421,9 @@ impl GlimpseViewer {
             None
         };
 
+        if !same_scroll_preserve {
+            self.native_surface.reset_view_state();
+        }
         Self::release_surface_images_for(&mut self.surface, window, cx);
         self.surface = ViewSurfaceState::default();
         self.surface.sidebar_open = prev_sidebar_open;
@@ -678,48 +692,55 @@ impl GlimpseViewer {
         }
     }
 
-    /// Dynamically rasterizes all pure-Rust `ParsedSvg`s at exact zoom × DPI (max 4096px),
-    /// immediately evicting obsolete GPU `RenderImage`s via `window.drop_image`.
-    pub fn ensure_svgs_rasterized(&mut self, window: &mut Window, cx: &App) {
+    /// Dynamically rasterizes pure-Rust `ParsedSvg`s at exact zoom × DPI (max 4096px) AND
+    /// materializes transformed raster `RenderImage`s when rotated/flipped, immediately evicting
+    /// obsolete GPU textures via `window.drop_image`.
+    pub fn ensure_media_surfaces_prepared(&mut self, window: &mut Window, cx: &App) {
         let scale_factor = window.scale_factor().max(1.0);
-        Self::rasterize_surface_svgs(&mut self.surface, scale_factor, window, cx);
+        Self::prepare_surface_media(&mut self.surface, scale_factor, window, cx);
         if let Some(emb) = &mut self.embedded {
-            Self::rasterize_surface_svgs(&mut emb.surface, scale_factor, window, cx);
+            Self::prepare_surface_media(&mut emb.surface, scale_factor, window, cx);
         }
     }
 
-    fn rasterize_surface_svgs(
+    fn prepare_surface_media(
         surface: &mut ViewSurfaceState,
         scale_factor: f32,
         window: &mut Window,
         cx: &App,
     ) {
+        // 1. SVG dynamic zoom × DPI rasterization with full D4 transform (rotate + flip)
         let media_ids: Vec<String> = surface.svg_sources.keys().cloned().collect();
         for media_id in media_ids {
-            let rot = surface.media_rotations.get(&media_id).copied().unwrap_or(0) % 4;
+            let tf = surface
+                .media_transforms
+                .get(&media_id)
+                .copied()
+                .unwrap_or_default();
+            let code = tf.canonical_code();
             let Some(raw_bytes) = surface.svg_sources.get(&media_id).cloned() else {
                 continue;
             };
             let needs_reparse = surface
                 .parsed_svgs
                 .get(&media_id)
-                .is_none_or(|(_, r)| *r != rot);
+                .is_none_or(|(_, c)| *c != code);
             if needs_reparse {
-                let rotated = wrap_rotated_svg(&raw_bytes, rot);
-                if let Ok(parsed) = cx.svg_renderer().parse_svg(&rotated) {
+                let transformed = wrap_transformed_svg(&raw_bytes, tf);
+                if let Ok(parsed) = cx.svg_renderer().parse_svg(&transformed) {
                     surface
                         .parsed_svgs
-                        .insert(media_id.clone(), (Arc::new(parsed), rot));
+                        .insert(media_id.clone(), (Arc::new(parsed), code));
                 }
             }
 
-            let Some((parsed, parsed_rot)) = surface.parsed_svgs.get(&media_id).cloned() else {
+            let Some((parsed, parsed_code)) = surface.parsed_svgs.get(&media_id).cloned() else {
                 continue;
             };
             let (raw_w, raw_h) = glimpse_core::parse_svg_dimensions(&raw_bytes);
             let nat_w = raw_w.unwrap_or(800).max(1);
             let nat_h = raw_h.unwrap_or(600).max(1);
-            let (eff_w, eff_h) = if parsed_rot % 2 == 1 {
+            let (eff_w, eff_h) = if tf.swaps_axes() {
                 (nat_h, nat_w)
             } else {
                 (nat_w, nat_h)
@@ -738,12 +759,12 @@ impl GlimpseViewer {
                 dev_w = (dev_w * ratio).round().max(16.0);
                 dev_h = (dev_h * ratio).round().max(16.0);
             }
-            let key = (dev_w as u32, dev_h as u32, parsed_rot);
+            let key = (dev_w as u32, dev_h as u32, parsed_code);
             if surface
                 .rendered_svgs
                 .get(&media_id)
-                .is_some_and(|(_, (pw, ph, pr))| {
-                    *pr == key.2 && pw.abs_diff(key.0) <= 4 && ph.abs_diff(key.1) <= 4
+                .is_some_and(|(_, (pw, ph, pc))| {
+                    *pc == key.2 && pw.abs_diff(key.0) <= 4 && ph.abs_diff(key.1) <= 4
                 })
             {
                 continue;
@@ -755,6 +776,59 @@ impl GlimpseViewer {
                 .render_parsed(&parsed, SvgSize::ExactSize(target_size))
                 && let Some((old_img, _)) =
                     surface.rendered_svgs.insert(media_id, (render_img, key))
+            {
+                let _ = window.drop_image(old_img);
+            }
+        }
+
+        // 2. Raster image D4 transforms (PNG/JPEG/WebP/GIF/BMP/TIFF/ICO)
+        let transformed_ids: Vec<(String, crate::ui_runtime::media_stage::ImageTransform)> =
+            surface
+                .media_transforms
+                .iter()
+                .map(|(k, &tf)| (k.clone(), tf))
+                .collect();
+        for (media_id, tf) in transformed_ids {
+            if surface.svg_sources.contains_key(&media_id) {
+                continue;
+            }
+            if tf.is_identity() {
+                if let Some((old_img, _)) = surface.transformed_rasters.remove(&media_id) {
+                    let _ = window.drop_image(old_img);
+                }
+                continue;
+            }
+            let code = tf.canonical_code();
+            if surface
+                .transformed_rasters
+                .get(&media_id)
+                .is_some_and(|(_, c)| *c == code)
+            {
+                continue;
+            }
+            let base_image = surface
+                .media_sources
+                .get(&media_id)
+                .and_then(|src| match src {
+                    MediaSource::Blob { blob_id, .. } => surface.blob_images.get(blob_id).cloned(),
+                    MediaSource::FilePath { path } => surface
+                        .file_images
+                        .get(path)
+                        .map(|(img, _, _)| Arc::clone(img)),
+                    MediaSource::RemoteUrl { url } => surface
+                        .remote_images
+                        .get(url)
+                        .map(|(img, _, _)| Arc::clone(img)),
+                    MediaSource::SvgMarkup { .. } => None,
+                });
+            let Some(base_img) = base_image else {
+                continue;
+            };
+            if let Ok(decoded) = base_img.to_image_data(cx.svg_renderer())
+                && let Some(transformed) = transform_render_image(&decoded, tf)
+                && let Some((old_img, _)) = surface
+                    .transformed_rasters
+                    .insert(media_id, (transformed, code))
             {
                 let _ = window.drop_image(old_img);
             }
@@ -1121,6 +1195,9 @@ impl GlimpseViewer {
             HostEffect::PageFlowSetFit { flow_id, mode } => {
                 self.set_page_flow_fit(is_embedded, &flow_id, mode, cx);
             }
+            HostEffect::PageFlowToggleDualPage { flow_id } => {
+                self.toggle_page_flow_dual_page(is_embedded, &flow_id, cx);
+            }
             HostEffect::MediaZoom { media_id, delta } => {
                 let (w, h) = self.media_dims_for(is_embedded, &media_id);
                 if let Some(sf) = self.surface_mut_for(is_embedded) {
@@ -1134,17 +1211,56 @@ impl GlimpseViewer {
                 cx.notify();
             }
             HostEffect::MediaReset { media_id } => {
-                if let Some(sf) = self.surface_mut_for(is_embedded)
-                    && let Some(stage) = sf.media_stages.get_mut(&media_id)
-                {
-                    stage.reset();
+                if let Some(sf) = self.surface_mut_for(is_embedded) {
+                    if let Some(stage) = sf.media_stages.get_mut(&media_id) {
+                        stage.reset();
+                    }
+                    sf.media_transforms.remove(&media_id);
+                    if let Some((old_img, _)) = sf.transformed_rasters.remove(&media_id) {
+                        let _ = window.drop_image(old_img);
+                    }
                 }
                 cx.notify();
             }
             HostEffect::MediaRotateCw { media_id } => {
                 if let Some(sf) = self.surface_mut_for(is_embedded) {
-                    let entry = sf.media_rotations.entry(media_id).or_insert(0);
-                    *entry = (*entry + 1) % 4;
+                    sf.media_transforms.entry(media_id).or_default().rotate_cw();
+                }
+                cx.notify();
+            }
+            HostEffect::MediaRotateCcw { media_id } => {
+                if let Some(sf) = self.surface_mut_for(is_embedded) {
+                    sf.media_transforms
+                        .entry(media_id)
+                        .or_default()
+                        .rotate_ccw();
+                }
+                cx.notify();
+            }
+            HostEffect::MediaFlipH { media_id } => {
+                if let Some(sf) = self.surface_mut_for(is_embedded) {
+                    sf.media_transforms
+                        .entry(media_id)
+                        .or_default()
+                        .flip_horizontal();
+                }
+                cx.notify();
+            }
+            HostEffect::MediaFlipV { media_id } => {
+                if let Some(sf) = self.surface_mut_for(is_embedded) {
+                    sf.media_transforms
+                        .entry(media_id)
+                        .or_default()
+                        .flip_vertical();
+                }
+                cx.notify();
+            }
+            HostEffect::MediaZoomOneToOne { media_id } => {
+                if let Some(sf) = self.surface_mut_for(is_embedded) {
+                    sf.media_stages
+                        .entry(media_id)
+                        .or_default()
+                        .toggle_one_to_one();
                 }
                 cx.notify();
             }
@@ -1158,6 +1274,27 @@ impl GlimpseViewer {
             HostEffect::WebEval { script, .. } => {
                 self.webview.eval_script(&script);
                 cx.notify();
+            }
+            HostEffect::SurfaceCommand {
+                surface_id,
+                command,
+                payload,
+            } => {
+                if self
+                    .native_surface
+                    .send_command(&surface_id, &command, payload.as_deref())
+                    && let Some((sid, snap)) = self.native_surface.poll_state(true)
+                    && let Some(sf) = self.surface_mut_for(is_embedded)
+                {
+                    sf.surface_states.insert(sid, snap);
+                    cx.notify();
+                }
+            }
+            HostEffect::SaveFile {
+                suggested_name,
+                source,
+            } => {
+                self.execute_save_file(suggested_name, source, is_embedded, cx);
             }
             HostEffect::ToggleWordWrap => {
                 self.prefs.word_wrap = !self.prefs.word_wrap;
@@ -1193,6 +1330,312 @@ impl GlimpseViewer {
                     }
                     let _ = proc.spawn();
                 }
+            }
+        }
+    }
+
+    fn execute_save_file(
+        &mut self,
+        suggested_name: String,
+        source: SaveSource,
+        is_embedded: bool,
+        cx: &mut Context<Self>,
+    ) {
+        enum ResolvedSave {
+            CopyFrom(PathBuf),
+            Bytes(Vec<u8>),
+        }
+
+        let payload = match source {
+            SaveSource::Path { path } => ResolvedSave::CopyFrom(PathBuf::from(path)),
+            SaveSource::Text { content } => ResolvedSave::Bytes(content.into_bytes()),
+            SaveSource::Blob { blob_id } => {
+                let Some(bytes) = self
+                    .view_for(is_embedded)
+                    .and_then(|v| v.blobs.get(&blob_id))
+                    .cloned()
+                else {
+                    self.status_notice = Some(self.locale.strings().toast_save_failed.into());
+                    cx.notify();
+                    return;
+                };
+                ResolvedSave::Bytes(bytes)
+            }
+        };
+
+        let owner = self.raw_hwnd;
+        cx.spawn(async move |weak_self, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let Some(dest) =
+                        native_platform().pick_save_file_path(owner, &suggested_name)?
+                    else {
+                        return Ok::<Option<PathBuf>, anyhow::Error>(None);
+                    };
+                    if let Some(parent) = dest.parent() {
+                        let _ = fs::create_dir_all(parent);
+                    }
+                    let tmp =
+                        dest.with_extension(format!("glimpse-save-{}.tmp", std::process::id()));
+                    let write_res = match payload {
+                        ResolvedSave::CopyFrom(src) => fs::copy(&src, &tmp).map(|_| ()),
+                        ResolvedSave::Bytes(bytes) => fs::write(&tmp, &bytes),
+                    };
+                    match write_res {
+                        Ok(()) => {
+                            if fs::rename(&tmp, &dest).is_err() {
+                                let _ = fs::copy(&tmp, &dest)?;
+                                let _ = fs::remove_file(&tmp);
+                            }
+                            Ok(Some(dest))
+                        }
+                        Err(err) => {
+                            let _ = fs::remove_file(&tmp);
+                            Err(err.into())
+                        }
+                    }
+                })
+                .await;
+
+            let _ = weak_self.update(cx, |this, cx| {
+                let s = this.locale.strings();
+                match result {
+                    Ok(Some(dest)) => {
+                        let name = dest
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or_default();
+                        this.status_notice = Some(format!("{} {name}", s.toast_saved));
+                        cx.notify();
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        this.status_notice = Some(format!("{}: {err}", s.toast_save_failed));
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn save_raw_bytes(
+        &mut self,
+        suggested_name: String,
+        bytes: Vec<u8>,
+        cx: &mut Context<Self>,
+    ) {
+        let owner = self.raw_hwnd;
+        cx.spawn(async move |weak_self, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let Some(dest) =
+                        native_platform().pick_save_file_path(owner, &suggested_name)?
+                    else {
+                        return Ok::<Option<PathBuf>, anyhow::Error>(None);
+                    };
+                    if let Some(parent) = dest.parent() {
+                        let _ = fs::create_dir_all(parent);
+                    }
+                    fs::write(&dest, &bytes)?;
+                    Ok(Some(dest))
+                })
+                .await;
+
+            let _ = weak_self.update(cx, |this, cx| {
+                let s = this.locale.strings();
+                match result {
+                    Ok(Some(dest)) => {
+                        let name = dest
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or_default();
+                        this.status_notice = Some(format!("{} {name}", s.toast_saved));
+                        cx.notify();
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        this.status_notice = Some(format!("{}: {err}", s.toast_save_failed));
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Handles pointer press, live drag, and release on any pure-GPUI `UiNode::Slider`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn handle_slider_event(
+        &mut self,
+        is_embedded: bool,
+        slider_id: String,
+        value: f64,
+        commit: bool,
+        target: EventTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(sf) = self.surface_mut_for(is_embedded) {
+            if commit {
+                sf.slider_drags.remove(&slider_id);
+            } else {
+                sf.slider_drags.insert(slider_id, value);
+            }
+        }
+        let formatted = if (value - value.round()).abs() < 1e-4 {
+            format!("{:.0}", value.round())
+        } else {
+            format!("{value:.3}")
+        };
+        let resolved = target.with_value(&formatted);
+        // Live-dispatch fast host surface commands on drag + commit; dispatch worker plugin events on commit.
+        let dispatch_now = commit || matches!(resolved, EventTarget::Host { .. });
+        if dispatch_now {
+            self.dispatch_event(resolved, is_embedded, window, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    /// Opens a `Select` dropdown via OS-native popup menu when an OS child surface (`NativeSurface` /
+    /// `WebFrame`) sits on screen (preventing z-order occlusion), or as a pure-GPUI Islands popover.
+    #[allow(clippy::too_many_arguments)]
+    pub fn handle_select_open(
+        &mut self,
+        is_embedded: bool,
+        select_id: String,
+        selected: String,
+        options: Vec<SelectOption>,
+        on_change: EventTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if options.is_empty() {
+            return;
+        }
+        let has_native_child =
+            self.native_surface.has_visible_child_view() || self.webview.is_visible();
+        if has_native_child {
+            let menu_items: Vec<(String, bool)> = options
+                .iter()
+                .map(|o| (o.label.clone(), o.value == selected))
+                .collect();
+            if let Some(idx) = native_platform().show_popup_menu(self.raw_hwnd, &menu_items)
+                && let Some(chosen) = options.get(idx)
+            {
+                let target = on_change.with_value(&chosen.value);
+                self.dispatch_event(target, is_embedded, window, cx);
+                return;
+            }
+            // If native popup was unsupported (e.g. non-Windows), fall through cleanly to cycling
+            // or GPUI popover so the control remains 100% usable.
+            #[cfg(target_os = "windows")]
+            return;
+        }
+
+        if let Some(sf) = self.surface_mut_for(is_embedded) {
+            if sf.open_select_id.as_deref() == Some(select_id.as_str()) {
+                sf.open_select_id = None;
+            } else {
+                sf.open_select_id = Some(select_id);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Toggles single-page / dual-page spread layout on a `UiNode::PageFlow`.
+    pub fn toggle_page_flow_dual_page(
+        &mut self,
+        is_embedded: bool,
+        flow_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(sf) = self.surface_mut_for(is_embedded) else {
+            return;
+        };
+        let handle = sf.scroll_handles.get(flow_id).cloned();
+        let Some(flow) = sf.page_flows.get_mut(flow_id) else {
+            return;
+        };
+        let cur_page = flow.active_page;
+        flow.drag_origin = None;
+        flow.dual_page = !flow.dual_page;
+        flow.pending_jump_page = Some(cur_page);
+        if let Some(h) = &handle {
+            let b = h.bounds().size;
+            flow.recompute_layout(b.width.into(), b.height.into());
+            let target_y = flow.scroll_y_for_page(cur_page);
+            h.set_offset(point(px(0.0), px(-target_y)));
+        }
+        self.last_scroll_activity = Some(Instant::now());
+        cx.notify();
+    }
+
+    /// Activates the declarative `fallback` subtree of a failed `UiNode::NativeSurface` (e.g.
+    /// wiring its nested `UiNode::WebFrame` strictly after native surface initialization fails).
+    pub fn activate_surface_fallback(&mut self, is_embedded: bool, surface_id: &str) {
+        let Some(view) = self.view_for(is_embedded).cloned() else {
+            return;
+        };
+        let fallback_wf = view.body.find_map(&mut |node| match node {
+            UiNode::NativeSurface {
+                id,
+                fallback: Some(fb),
+                ..
+            } if id == surface_id => fb.find_map(&mut |inner| match inner {
+                UiNode::WebFrame {
+                    id,
+                    source,
+                    checkerboard_bg,
+                    wait_ipc_ready,
+                } => Some(ActiveWebFrame {
+                    id: id.clone(),
+                    source: source.clone(),
+                    checkerboard_bg: *checkerboard_bg,
+                    wait_ipc_ready: *wait_ipc_ready,
+                }),
+                _ => None,
+            }),
+            _ => None,
+        });
+        if let Some(wf) = fallback_wf
+            && let Some(sf) = self.surface_mut_for(is_embedded)
+        {
+            sf.active_webframe = Some(wf);
+        }
+    }
+
+    /// Drains bidirectional events emitted from a live WebView via `window.glimpse.emit(...)`.
+    pub fn poll_webview_events(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let events = self.webview.drain_events();
+        if events.is_empty() {
+            return;
+        }
+        let is_embedded = self.embedded.is_some();
+        for (event_id, payload) in events {
+            if event_id == "__save_base64__" {
+                if let Some(raw) = payload
+                    && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
+                    && let Some(name) = val.get("name").and_then(|v| v.as_str())
+                    && let Some(b64) = val.get("base64").and_then(|v| v.as_str())
+                    && let Some(bytes) = decode_base64(b64)
+                {
+                    self.save_raw_bytes(name.to_string(), bytes, cx);
+                }
+            } else if event_id == "__copy_text__" {
+                if let Some(text) = payload {
+                    self.execute_host_effect(
+                        HostEffect::CopyText { text, toast: None },
+                        is_embedded,
+                        window,
+                        cx,
+                    );
+                }
+            } else {
+                self.dispatch_plugin_event(is_embedded, event_id, payload, window, cx);
             }
         }
     }
@@ -2158,6 +2601,7 @@ fn collect_node_surfaces(
         } => {
             if *interactive {
                 surface.media_stages.entry(id.clone()).or_default();
+                surface.media_sources.insert(id.clone(), source.clone());
             }
             prepare_media_source(id, source, view, surface, base_dir, remote_urls, cx);
         }
@@ -2192,6 +2636,12 @@ fn collect_node_surfaces(
                 PageFlowState::new(*default_fit, sync_thumb_list_id.clone(), dims)
             });
         }
+        UiNode::Slider { id, .. } => {
+            surface
+                .slider_bounds
+                .entry(id.clone())
+                .or_insert_with(|| Rc::new(Cell::new(None)));
+        }
         UiNode::Input {
             id,
             value,
@@ -2222,10 +2672,34 @@ fn collect_node_surfaces(
                 });
             }
         }
+        UiNode::NativeSurface {
+            id,
+            plugin_path,
+            config_json,
+            visible,
+            poll_ms,
+            ..
+        } => {
+            if surface.active_native_surface.is_none()
+                && let Some(path) = plugin_path
+            {
+                surface.active_native_surface = Some(ActiveNativeSurface {
+                    id: id.clone(),
+                    plugin_path: path.clone(),
+                    config_json: config_json.clone(),
+                    visible: *visible,
+                    poll_ms: *poll_ms,
+                });
+            }
+        }
         UiNode::VectorCanvas { .. }
         | UiNode::Button { .. }
+        | UiNode::DynamicText { .. }
+        | UiNode::Toggle { .. }
+        | UiNode::Select { .. }
         | UiNode::Badge { .. }
         | UiNode::Icon { .. }
+        | UiNode::SvgIcon { .. }
         | UiNode::Divider
         | UiNode::EmbeddedPreview { .. } => {}
     }

@@ -32,6 +32,9 @@ pub struct RenderContext {
     /// `true` when the active host UI theme is Dark Mode.
     #[serde(default)]
     pub dark_mode: bool,
+    /// Absolute installation directory of the currently invoked plugin (populated by the host).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugin_dir: Option<String>,
 }
 
 fn default_locale_tag() -> String {
@@ -43,6 +46,7 @@ impl Default for RenderContext {
         Self {
             locale: default_locale_tag(),
             dark_mode: false,
+            plugin_dir: None,
         }
     }
 }
@@ -52,7 +56,13 @@ impl RenderContext {
         Self {
             locale: locale.into(),
             dark_mode,
+            plugin_dir: None,
         }
+    }
+
+    pub fn with_plugin_dir(mut self, dir: impl Into<String>) -> Self {
+        self.plugin_dir = Some(dir.into());
+        self
     }
 }
 

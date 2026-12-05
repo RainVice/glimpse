@@ -44,6 +44,9 @@ pub enum IconToken {
     ZoomIn,
     ZoomOut,
     RotateCw,
+    RotateCcw,
+    FlipHorizontal,
+    FlipVertical,
     Grid2x2,
     Copy,
     Search,
@@ -56,15 +59,106 @@ pub enum IconToken {
     Close,
     Sparkles,
     Music,
+    Film,
     Type,
     Package,
     Refresh,
     Download,
+    Save,
     Check,
     ArrowUpDown,
     ChevronsDownUp,
     ArrowLeftRight,
     Maximize,
+    Minimize,
+    Play,
+    Pause,
+    SkipBack,
+    SkipForward,
+    Volume,
+    VolumeMuted,
+    Repeat,
+    Subtitles,
+    Languages,
+    Lock,
+    Unlock,
+    Filter,
+    Clock,
+    Sliders,
+    Columns2,
+    FileText,
+    Camera,
+    BookOpen,
+}
+
+impl IconToken {
+    /// Resolves a snake_case icon name (e.g. from a `SurfaceBinding.icon_key` value) into an [`IconToken`].
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name.trim() {
+            "file" => Some(Self::File),
+            "folder" => Some(Self::Folder),
+            "folder_open" => Some(Self::FolderOpen),
+            "code" => Some(Self::Code),
+            "eye" => Some(Self::Eye),
+            "globe" => Some(Self::Globe),
+            "image" => Some(Self::Image),
+            "archive" => Some(Self::Archive),
+            "table" => Some(Self::Table),
+            "text_wrap" => Some(Self::TextWrap),
+            "map" => Some(Self::Map),
+            "layout_grid" => Some(Self::LayoutGrid),
+            "table_of_contents" => Some(Self::TableOfContents),
+            "zoom_in" => Some(Self::ZoomIn),
+            "zoom_out" => Some(Self::ZoomOut),
+            "rotate_cw" => Some(Self::RotateCw),
+            "rotate_ccw" => Some(Self::RotateCcw),
+            "flip_horizontal" => Some(Self::FlipHorizontal),
+            "flip_vertical" => Some(Self::FlipVertical),
+            "grid2x2" => Some(Self::Grid2x2),
+            "copy" => Some(Self::Copy),
+            "search" => Some(Self::Search),
+            "info" => Some(Self::Info),
+            "external_link" => Some(Self::ExternalLink),
+            "chevron_left" => Some(Self::ChevronLeft),
+            "chevron_right" => Some(Self::ChevronRight),
+            "chevron_up" => Some(Self::ChevronUp),
+            "chevron_down" => Some(Self::ChevronDown),
+            "close" => Some(Self::Close),
+            "sparkles" => Some(Self::Sparkles),
+            "music" => Some(Self::Music),
+            "film" => Some(Self::Film),
+            "type" => Some(Self::Type),
+            "package" => Some(Self::Package),
+            "refresh" => Some(Self::Refresh),
+            "download" => Some(Self::Download),
+            "save" => Some(Self::Save),
+            "check" => Some(Self::Check),
+            "arrow_up_down" => Some(Self::ArrowUpDown),
+            "chevrons_down_up" => Some(Self::ChevronsDownUp),
+            "arrow_left_right" => Some(Self::ArrowLeftRight),
+            "maximize" => Some(Self::Maximize),
+            "minimize" => Some(Self::Minimize),
+            "play" => Some(Self::Play),
+            "pause" => Some(Self::Pause),
+            "skip_back" => Some(Self::SkipBack),
+            "skip_forward" => Some(Self::SkipForward),
+            "volume" => Some(Self::Volume),
+            "volume_muted" => Some(Self::VolumeMuted),
+            "repeat" => Some(Self::Repeat),
+            "subtitles" => Some(Self::Subtitles),
+            "languages" => Some(Self::Languages),
+            "lock" => Some(Self::Lock),
+            "unlock" => Some(Self::Unlock),
+            "filter" => Some(Self::Filter),
+            "clock" => Some(Self::Clock),
+            "sliders" => Some(Self::Sliders),
+            "columns2" => Some(Self::Columns2),
+            "file_text" => Some(Self::FileText),
+            "camera" => Some(Self::Camera),
+            "book_open" => Some(Self::BookOpen),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -299,6 +393,19 @@ pub enum HostEffect {
     MediaRotateCw {
         media_id: String,
     },
+    MediaRotateCcw {
+        media_id: String,
+    },
+    MediaFlipH {
+        media_id: String,
+    },
+    MediaFlipV {
+        media_id: String,
+    },
+    /// Toggles between 1:1 native pixel zoom (`100%`) and fit-to-stage.
+    MediaZoomOneToOne {
+        media_id: String,
+    },
     MediaToggleCheckerboard {
         media_id: String,
     },
@@ -312,9 +419,27 @@ pub enum HostEffect {
         flow_id: String,
         mode: PageFitMode,
     },
+    /// Toggles between single-page flow and side-by-side dual-page spread on a [`UiNode::PageFlow`].
+    PageFlowToggleDualPage {
+        flow_id: String,
+    },
     WebEval {
         frame_id: String,
         script: String,
+    },
+    /// Sends an opaque command to an active [`UiNode::NativeSurface`] instance.
+    /// When triggered from a valued control (`Slider`, `Toggle`, `Select`), any `{{value}}`
+    /// placeholder in `payload` (or `None` payload) is substituted with the control's new value.
+    SurfaceCommand {
+        surface_id: String,
+        command: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        payload: Option<String>,
+    },
+    /// Opens the OS native Save File dialog and writes `source` to the user-selected destination.
+    SaveFile {
+        suggested_name: String,
+        source: SaveSource,
     },
     ToggleWordWrap,
     ToggleMinimap,
@@ -329,6 +454,65 @@ pub enum HostEffect {
     OpenPluginManager {
         query: Option<String>,
     },
+}
+
+/// Source payload written by [`HostEffect::SaveFile`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SaveSource {
+    /// Copies an existing file on disk (e.g. extracted archive entry or temp file).
+    Path { path: String },
+    /// Writes raw bytes from `PluginView::blobs[blob_id]`.
+    Blob { blob_id: String },
+    /// Writes UTF-8 text directly.
+    Text { content: String },
+}
+
+/// Generic live-state binding connecting a host UI control (`Slider`, `Toggle`, `Select`,
+/// `DynamicText`, `Button`) to keys returned by [`UiNode::NativeSurface`] polling.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SurfaceBinding {
+    pub surface_id: String,
+    /// Key in `SurfaceStateSnapshot.values` providing the primary control value.
+    pub value_key: String,
+    /// Optional key in `SurfaceStateSnapshot.values` providing a dynamic upper bound (e.g. Slider max).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_key: Option<String>,
+    /// Optional key in `SurfaceStateSnapshot.options` providing dynamic `Select` options.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub options_key: Option<String>,
+    /// Optional key in `SurfaceStateSnapshot.values` providing a snake_case [`IconToken`] name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon_key: Option<String>,
+}
+
+/// Lightweight option entry used by [`UiNode::Select`], [`HeaderItem::Select`], and
+/// dynamic [`SurfaceStateSnapshot::options`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SelectOption {
+    pub value: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<IconToken>,
+}
+
+impl SelectOption {
+    pub fn new(value: impl Into<String>, label: impl Into<String>) -> Self {
+        Self {
+            value: value.into(),
+            label: label.into(),
+            icon: None,
+        }
+    }
+}
+
+/// Generic JSON-serializable state snapshot polled from a live [`UiNode::NativeSurface`].
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SurfaceStateSnapshot {
+    #[serde(default)]
+    pub values: HashMap<String, serde_json::Value>,
+    #[serde(default)]
+    pub options: HashMap<String, Vec<SelectOption>>,
 }
 
 /// Universal event target attached to any interactive widget, header item, status pill, or menu entry.
@@ -352,6 +536,16 @@ pub enum EventTarget {
     },
     /// Execute a host UI/OS effect directly.
     Host { effect: HostEffect },
+}
+
+fn substitute_event_payload(payload: &Option<String>, value: &str) -> Option<String> {
+    match payload {
+        Some(template) if template.contains("{{value}}") => {
+            Some(template.replace("{{value}}", value))
+        }
+        Some(existing) => Some(existing.clone()),
+        None => Some(value.to_string()),
+    }
 }
 
 impl EventTarget {
@@ -401,6 +595,45 @@ impl EventTarget {
     pub fn host(effect: HostEffect) -> Self {
         Self::Host { effect }
     }
+
+    /// Returns a copy of this target with a valued control's latest value injected into its
+    /// payload (replacing `{{value}}` placeholders or filling an empty payload).
+    pub fn with_value(&self, value: &str) -> Self {
+        match self {
+            Self::Plugin { event_id, payload } => Self::Plugin {
+                event_id: event_id.clone(),
+                payload: substitute_event_payload(payload, value),
+            },
+            Self::Contributor {
+                plugin_id,
+                capability,
+                action_id,
+                payload,
+                busy_label,
+            } => Self::Contributor {
+                plugin_id: plugin_id.clone(),
+                capability: capability.clone(),
+                action_id: action_id.clone(),
+                payload: substitute_event_payload(payload, value),
+                busy_label: busy_label.clone(),
+            },
+            Self::Host {
+                effect:
+                    HostEffect::SurfaceCommand {
+                        surface_id,
+                        command,
+                        payload,
+                    },
+            } => Self::Host {
+                effect: HostEffect::SurfaceCommand {
+                    surface_id: surface_id.clone(),
+                    command: command.clone(),
+                    payload: substitute_event_payload(payload, value),
+                },
+            },
+            other => other.clone(),
+        }
+    }
 }
 
 // ── Standardized Chrome Slots (Header / StatusBar / Sidebar / Inspector / ContextMenu) ──────────
@@ -422,11 +655,15 @@ pub enum HeaderItem {
     Button {
         id: String,
         icon: Option<IconToken>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        custom_svg: Option<String>,
         label: Option<String>,
         tooltip: Option<String>,
         active: bool,
         primary: bool,
         disabled: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        binding: Option<SurfaceBinding>,
         action: EventTarget,
     },
     Segmented {
@@ -447,6 +684,21 @@ pub enum HeaderItem {
     Badge {
         text: String,
         tone: UiTone,
+    },
+    /// Compact dropdown selector in the Header Bar (supports static options or live `SurfaceBinding`).
+    Select {
+        id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        icon: Option<IconToken>,
+        selected: String,
+        options: Vec<SelectOption>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        placeholder: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tooltip: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        binding: Option<SurfaceBinding>,
+        on_change: EventTarget,
     },
     Divider,
 }
@@ -856,6 +1108,8 @@ pub enum UiNode {
         id: String,
         label: Option<String>,
         icon: Option<IconToken>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        custom_svg: Option<String>,
         tooltip: Option<String>,
         primary: bool,
         active: bool,
@@ -863,7 +1117,62 @@ pub enum UiNode {
         #[serde(default)]
         ghost: bool,
         disabled: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        binding: Option<SurfaceBinding>,
         action: EventTarget,
+    },
+    /// Live text bound to a [`NativeSurface`](UiNode::NativeSurface) state key without adding
+    /// overhead to static [`UiNode::Text`] cells.
+    DynamicText {
+        fallback: String,
+        binding: SurfaceBinding,
+        size: TextSize,
+        weight: TextWeight,
+        tone: UiTone,
+        monospace: bool,
+        truncate: bool,
+    },
+    Slider {
+        id: String,
+        value: f64,
+        min: f64,
+        max: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        step: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        width: Option<f32>,
+        #[serde(default)]
+        disabled: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        binding: Option<SurfaceBinding>,
+        on_change: EventTarget,
+    },
+    Toggle {
+        id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+        checked: bool,
+        #[serde(default)]
+        disabled: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        binding: Option<SurfaceBinding>,
+        on_change: EventTarget,
+    },
+    Select {
+        id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        icon: Option<IconToken>,
+        selected: String,
+        options: Vec<SelectOption>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        placeholder: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        width: Option<f32>,
+        #[serde(default)]
+        disabled: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        binding: Option<SurfaceBinding>,
+        on_change: EventTarget,
     },
     Input {
         id: String,
@@ -881,6 +1190,12 @@ pub enum UiNode {
         size: f32,
         tone: UiTone,
     },
+    /// Plugin-supplied inline `<svg>` icon (max 8 KiB, `<script>` stripped/rejected, tinted by `tone`).
+    SvgIcon {
+        svg: String,
+        size: f32,
+        tone: UiTone,
+    },
     Divider,
     EmbeddedPreview {
         slot_id: String,
@@ -894,6 +1209,26 @@ pub enum UiNode {
         source: WebFrameSource,
         checkerboard_bg: bool,
         wait_ipc_ready: bool,
+    },
+    /// Generic OS child view slot (`WS_CHILD` HWND / child `NSView`) rendered directly by a
+    /// plugin exporting the `glimpse_surface_v1` C-ABI. The host stays 100% engine-blind.
+    NativeSurface {
+        id: String,
+        /// Path to the shared library exporting `glimpse_surface_*`. Automatically filled with
+        /// the rendering plugin's own entry library path by `glimpse-plugin` when `None`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        plugin_path: Option<String>,
+        /// Opaque JSON configuration forwarded to `glimpse_surface_create`.
+        config_json: String,
+        /// When `false` (e.g. headless audio), no visible OS child view is mounted (`parent_handle = 0`).
+        #[serde(default = "default_true")]
+        visible: bool,
+        /// Optional state polling interval in milliseconds (`0` disables polling).
+        #[serde(default)]
+        poll_ms: u32,
+        /// Declarative fallback UI subtree rendered automatically if `glimpse_surface_create` fails.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fallback: Option<Box<UiNode>>,
     },
 }
 
@@ -939,6 +1274,9 @@ impl UiNode {
                 .find(|t| &t.id == active)
                 .or_else(|| tabs.first())
                 .and_then(|t| t.body.find_map(f)),
+            Self::NativeSurface {
+                fallback: Some(fb), ..
+            } => fb.find_map(f),
             _ => None,
         }
     }
@@ -963,6 +1301,12 @@ impl UiNode {
                 }
             }
             Self::WebFrame { .. } => push(WidgetKind::WebFrame),
+            Self::NativeSurface { fallback, .. } => {
+                push(WidgetKind::NativeSurface);
+                if let Some(fb) = fallback {
+                    fb.collect_widget_kinds(out);
+                }
+            }
             Self::VectorCanvas { .. } => push(WidgetKind::VectorCanvas),
             Self::Stack { children, .. } => {
                 for c in children {
@@ -977,6 +1321,55 @@ impl UiNode {
             Self::Tabs { active, tabs, .. } => {
                 if let Some(tab) = tabs.iter().find(|t| &t.id == active).or(tabs.first()) {
                     tab.body.collect_widget_kinds(out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Populates omitted `NativeSurface::plugin_path` fields across this UI tree with
+    /// `default_plugin_path` so plugins do not need to compute their own shared-library path.
+    pub fn resolve_surface_paths(&mut self, default_plugin_path: &str) {
+        match self {
+            Self::NativeSurface {
+                plugin_path,
+                fallback,
+                ..
+            } => {
+                if plugin_path.is_none() {
+                    *plugin_path = Some(default_plugin_path.to_string());
+                }
+                if let Some(fb) = fallback {
+                    fb.resolve_surface_paths(default_plugin_path);
+                }
+            }
+            Self::Stack { children, .. } => {
+                for child in children {
+                    child.resolve_surface_paths(default_plugin_path);
+                }
+            }
+            Self::Scroll { child, .. } => child.resolve_surface_paths(default_plugin_path),
+            Self::Split { left, right, .. } => {
+                left.resolve_surface_paths(default_plugin_path);
+                right.resolve_surface_paths(default_plugin_path);
+            }
+            Self::Tabs { tabs, .. } => {
+                for tab in tabs {
+                    tab.body.resolve_surface_paths(default_plugin_path);
+                }
+            }
+            Self::VirtualList { items, .. } => {
+                for item in items {
+                    item.content.resolve_surface_paths(default_plugin_path);
+                }
+            }
+            Self::DataGrid { rows, .. } => {
+                for row in rows {
+                    for cell in &mut row.cells {
+                        if let GridCell::Node { node } = cell {
+                            node.resolve_surface_paths(default_plugin_path);
+                        }
+                    }
                 }
             }
             _ => {}
@@ -1014,6 +1407,7 @@ pub enum WidgetKind {
     DataGrid,
     VirtualList,
     WebFrame,
+    NativeSurface,
     VectorCanvas,
 }
 
@@ -1060,6 +1454,14 @@ impl PluginView {
             redirect_path: None,
             default_copy: None,
             blobs: HashMap::new(),
+        }
+    }
+
+    /// Populates omitted `NativeSurface::plugin_path` fields across `body` and `left_sidebar`.
+    pub fn resolve_surface_paths(&mut self, default_plugin_path: &str) {
+        self.body.resolve_surface_paths(default_plugin_path);
+        if let Some(sidebar) = &mut self.left_sidebar {
+            sidebar.body.resolve_surface_paths(default_plugin_path);
         }
     }
 
@@ -1118,11 +1520,13 @@ pub fn build_hex_fallback_view(probe: &FileProbe, cancel: &CancelToken) -> Resul
                 id: "fallback-find-folder-plugin".to_string(),
                 label: Some(find_plugin_label),
                 icon: Some(IconToken::Package),
+                custom_svg: None,
                 tooltip: None,
                 primary: true,
                 active: false,
                 ghost: false,
                 disabled: false,
+                binding: None,
                 action: EventTarget::host(HostEffect::OpenPluginManager {
                     query: Some("folder".to_string()),
                 }),
@@ -1235,11 +1639,13 @@ pub fn build_hex_fallback_view(probe: &FileProbe, cancel: &CancelToken) -> Resul
     view.header_items.push(HeaderItem::Button {
         id: "fallback-find-plugin".to_string(),
         icon: Some(IconToken::Package),
+        custom_svg: None,
         label: Some(btn_label),
         tooltip: None,
         active: false,
         primary: true,
         disabled: false,
+        binding: None,
         action: EventTarget::host(HostEffect::OpenPluginManager { query: query_ext }),
     });
     view.status_items.push(StatusItem::left(
@@ -1276,5 +1682,90 @@ mod tests {
         view.reattach_blobs(detached);
         assert_eq!(view.blobs.get("b1").unwrap(), &vec![1, 2, 3]);
         assert_eq!(view.blobs.get("b2").unwrap(), &vec![4, 5, 6]);
+    }
+
+    #[test]
+    fn resolves_icon_names_and_event_value_substitution() {
+        assert_eq!(IconToken::from_name("play"), Some(IconToken::Play));
+        assert_eq!(IconToken::from_name("pause"), Some(IconToken::Pause));
+        assert_eq!(
+            IconToken::from_name("volume_muted"),
+            Some(IconToken::VolumeMuted)
+        );
+        assert_eq!(IconToken::from_name("nonexistent"), None);
+
+        let cmd = EventTarget::host(HostEffect::SurfaceCommand {
+            surface_id: "s1".into(),
+            command: "seek".into(),
+            payload: Some("pos={{value}}".into()),
+        });
+        assert_eq!(
+            cmd.with_value("42.5"),
+            EventTarget::host(HostEffect::SurfaceCommand {
+                surface_id: "s1".into(),
+                command: "seek".into(),
+                payload: Some("pos=42.5".into()),
+            })
+        );
+
+        let empty_cmd = EventTarget::host(HostEffect::SurfaceCommand {
+            surface_id: "s1".into(),
+            command: "set_volume".into(),
+            payload: None,
+        });
+        assert_eq!(
+            empty_cmd.with_value("80"),
+            EventTarget::host(HostEffect::SurfaceCommand {
+                surface_id: "s1".into(),
+                command: "set_volume".into(),
+                payload: Some("80".into()),
+            })
+        );
+    }
+
+    #[test]
+    fn resolves_native_surface_paths_and_roundtrips_snapshot() {
+        let mut view = PluginView::new(
+            "dev.glimpse.media",
+            "clip.mp4",
+            UiNode::NativeSurface {
+                id: "player".into(),
+                plugin_path: None,
+                config_json: r#"{"path":"clip.mp4"}"#.into(),
+                visible: true,
+                poll_ms: 100,
+                fallback: Some(Box::new(UiNode::WebFrame {
+                    id: "fb".into(),
+                    source: WebFrameSource::Html {
+                        html: "<video/>".into(),
+                    },
+                    checkerboard_bg: false,
+                    wait_ipc_ready: false,
+                })),
+            },
+        );
+        view.resolve_surface_paths("/plugins/media/lib.so");
+        match &view.body {
+            UiNode::NativeSurface { plugin_path, .. } => {
+                assert_eq!(plugin_path.as_deref(), Some("/plugins/media/lib.so"));
+            }
+            other => panic!("unexpected node: {other:?}"),
+        }
+
+        let mut kinds = Vec::new();
+        view.body.collect_widget_kinds(&mut kinds);
+        assert!(kinds.contains(&WidgetKind::NativeSurface));
+        assert!(kinds.contains(&WidgetKind::WebFrame));
+
+        let mut snap = SurfaceStateSnapshot::default();
+        snap.values
+            .insert("position".into(), serde_json::json!(12.5));
+        snap.options.insert(
+            "audio_tracks".into(),
+            vec![SelectOption::new("1", "English")],
+        );
+        let raw = serde_json::to_string(&snap).unwrap();
+        let back: SurfaceStateSnapshot = serde_json::from_str(&raw).unwrap();
+        assert_eq!(back, snap);
     }
 }

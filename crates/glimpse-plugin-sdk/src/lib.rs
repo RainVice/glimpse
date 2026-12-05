@@ -15,16 +15,21 @@ pub use glimpse_core::{
     HighlightResponse, HostEffect, IconToken, ImageFormatKind, InlineSpan, InspectorExtractRequest,
     InspectorExtractResponse, InspectorField, InspectorSection, Justify, ListItem, Locale,
     MediaSource, PageFitMode, PageFlowItem, PluginManifest, PluginPermission, PluginRuntime,
-    PluginView, RenderContext, SegmentOption, SidebarSlot, StatusAlign, StatusItem, StyledSpan,
-    SurfaceStyle, TabItem, TableAlignment, TargetMatchKind, TextSize, TextWeight, ThemePreference,
-    UiNode, UiTone, VectorShape, VirtualTextContext, VirtualTextSnapshot, WebFrameSource,
-    WidgetKind, cap, format_bytes, format_epoch_utc, parse_svg_dimensions, parse_svg_viewbox,
-    priority, resolve_local_asset_path, spans_plain_text,
+    PluginView, RenderContext, SaveSource, SegmentOption, SelectOption, SidebarSlot, StatusAlign,
+    StatusItem, StyledSpan, SurfaceBinding, SurfaceStateSnapshot, SurfaceStyle, TabItem,
+    TableAlignment, TargetMatchKind, TextSize, TextWeight, ThemePreference, UiNode, UiTone,
+    VectorShape, VirtualTextContext, VirtualTextSnapshot, WebFrameSource, WidgetKind, cap,
+    format_bytes, format_epoch_utc, parse_svg_dimensions, parse_svg_viewbox, priority,
+    resolve_local_asset_path, spans_plain_text,
 };
 
 /// C-ABI version exported by `runtime = "native"` (`.dll` / `.dylib` / `.so`) plugins.
 /// v2 adds `HostVTable` cross-plugin capability callbacks and generic `PluginView` blob sidecars.
 pub const GLIMPSE_NATIVE_ABI_VERSION: u32 = 2;
+
+/// C-ABI version exported by optional hardware-accelerated native surface plugins
+/// (`glimpse_surface_*` symbols consumed generically by `glimpse-viewer`).
+pub const GLIMPSE_SURFACE_ABI_VERSION: u32 = 1;
 
 const MAX_NATIVE_JSON_BYTES: usize = 32 * 1024 * 1024;
 const MAX_NATIVE_TOTAL_BLOB_BYTES: usize = 256 * 1024 * 1024;
@@ -446,9 +451,371 @@ macro_rules! export_native_plugin {
     };
 }
 
+// ── Generic Native Surface C-ABI (`glimpse_surface_v1`) ─────────────────────────────────────────
+
+/// Format-blind and engine-blind trait implemented by plugins that render directly into an OS
+/// child container (`HWND` on Windows, `NSView*` on macOS, or `0` for headless audio playback).
+pub trait NativeSurfaceInstance: Send + 'static {
+    /// Updates the native surface viewport dimensions (in logical pixels and `scale_x100` DPI).
+    fn resize(&mut self, width: u32, height: u32, scale_x100: u32);
+
+    /// Handles an opaque command dispatched from host controls (`HostEffect::SurfaceCommand`).
+    fn command(&mut self, cmd: &str, payload: Option<&str>) -> Result<(), String>;
+
+    /// Returns the latest generic state snapshot (`values` / `options`) for `SurfaceBinding` UI controls.
+    fn poll(&mut self) -> Result<SurfaceStateSnapshot, String>;
+}
+
+fn write_owned_bytes(bytes: Vec<u8>, out_ptr: *mut *mut u8, out_len: *mut usize) {
+    if out_ptr.is_null() || out_len.is_null() || bytes.is_empty() {
+        return;
+    }
+    let boxed: Box<[u8]> = bytes.into_boxed_slice();
+    let len = boxed.len();
+    let ptr = Box::into_raw(boxed) as *mut u8;
+    unsafe {
+        *out_ptr = ptr;
+        *out_len = len;
+    }
+}
+
+/// Panic-safe C-ABI trampoline for `glimpse_surface_create`.
+///
+/// # Safety
+/// `cfg_ptr` must point to `cfg_len` readable bytes (or be null if `cfg_len == 0`).
+/// `err_ptr` / `err_len` may be null or valid writable pointers.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn handle_surface_create<S, F>(
+    parent_handle: isize,
+    width: u32,
+    height: u32,
+    scale_x100: u32,
+    cfg_ptr: *const u8,
+    cfg_len: usize,
+    err_ptr: *mut *mut u8,
+    err_len: *mut usize,
+    factory: F,
+) -> *mut c_void
+where
+    S: NativeSurfaceInstance,
+    F: FnOnce(isize, u32, u32, u32, &str) -> Result<S, String>,
+{
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let cfg = if cfg_ptr.is_null() || cfg_len == 0 {
+            ""
+        } else {
+            let bytes = unsafe { slice::from_raw_parts(cfg_ptr, cfg_len) };
+            std::str::from_utf8(bytes).map_err(|e| format!("invalid UTF-8 surface config: {e}"))?
+        };
+        factory(parent_handle, width, height, scale_x100, cfg)
+    }));
+
+    match res {
+        Ok(Ok(instance)) => Box::into_raw(Box::new(instance)) as *mut c_void,
+        Ok(Err(msg)) => {
+            write_owned_bytes(msg.into_bytes(), err_ptr, err_len);
+            std::ptr::null_mut()
+        }
+        Err(_) => {
+            write_owned_bytes(
+                b"native surface panicked during create".to_vec(),
+                err_ptr,
+                err_len,
+            );
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// Panic-safe C-ABI trampoline for `glimpse_surface_resize`.
+///
+/// # Safety
+/// `inst` must be a live pointer returned by [`handle_surface_create`] for the same type `S`.
+pub unsafe fn handle_surface_resize<S: NativeSurfaceInstance>(
+    inst: *mut c_void,
+    width: u32,
+    height: u32,
+    scale_x100: u32,
+) {
+    if inst.is_null() {
+        return;
+    }
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let surface = unsafe { &mut *(inst as *mut S) };
+        surface.resize(width, height, scale_x100);
+    }));
+}
+
+/// Panic-safe C-ABI trampoline for `glimpse_surface_command`.
+/// Returns `0` on success, `-1` on invalid arguments, `-2` on command error, `-3` on panic.
+///
+/// # Safety
+/// `inst` must be a live pointer returned by [`handle_surface_create`] for the same type `S`.
+pub unsafe fn handle_surface_command<S: NativeSurfaceInstance>(
+    inst: *mut c_void,
+    cmd_ptr: *const u8,
+    cmd_len: usize,
+    pay_ptr: *const u8,
+    pay_len: usize,
+) -> i32 {
+    if inst.is_null() || cmd_ptr.is_null() {
+        return -1;
+    }
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let cmd_bytes = unsafe { slice::from_raw_parts(cmd_ptr, cmd_len) };
+        let cmd = std::str::from_utf8(cmd_bytes).map_err(|e| e.to_string())?;
+        let payload = if pay_ptr.is_null() || pay_len == 0 {
+            None
+        } else {
+            let pay_bytes = unsafe { slice::from_raw_parts(pay_ptr, pay_len) };
+            Some(std::str::from_utf8(pay_bytes).map_err(|e| e.to_string())?)
+        };
+        let surface = unsafe { &mut *(inst as *mut S) };
+        surface.command(cmd, payload)
+    }));
+    match res {
+        Ok(Ok(())) => 0,
+        Ok(Err(_)) => -2,
+        Err(_) => -3,
+    }
+}
+
+/// Panic-safe C-ABI trampoline for `glimpse_surface_poll`.
+/// Returns `0` on success (`*out_ptr`/`*out_len` holds UTF-8 JSON [`SurfaceStateSnapshot`]),
+/// `-1` on invalid arguments, `-2` on poll/serialization error, `-3` on panic.
+///
+/// # Safety
+/// `inst` must be a live pointer returned by [`handle_surface_create`] for `S`;
+/// `out_ptr` and `out_len` must be valid writable pointers.
+pub unsafe fn handle_surface_poll<S: NativeSurfaceInstance>(
+    inst: *mut c_void,
+    out_ptr: *mut *mut u8,
+    out_len: *mut usize,
+) -> i32 {
+    if inst.is_null() || out_ptr.is_null() || out_len.is_null() {
+        return -1;
+    }
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let surface = unsafe { &mut *(inst as *mut S) };
+        let snap = surface.poll()?;
+        serde_json::to_vec(&snap).map_err(|e| e.to_string())
+    }));
+    match res {
+        Ok(Ok(bytes)) => {
+            write_owned_bytes(bytes, out_ptr, out_len);
+            0
+        }
+        Ok(Err(_)) => -2,
+        Err(_) => -3,
+    }
+}
+
+/// Panic-safe C-ABI trampoline for `glimpse_surface_destroy`.
+///
+/// # Safety
+/// `inst` must be null or a live pointer returned by [`handle_surface_create`] for `S`,
+/// and must not be used after this call.
+pub unsafe fn handle_surface_destroy<S: NativeSurfaceInstance>(inst: *mut c_void) {
+    if inst.is_null() {
+        return;
+    }
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        unsafe { drop(Box::from_raw(inst as *mut S)) };
+    }));
+}
+
+/// Exports the generic `glimpse_surface_v1` C-ABI symbols (`glimpse_surface_abi_version`,
+/// `glimpse_surface_create`, `glimpse_surface_resize`, `glimpse_surface_command`,
+/// `glimpse_surface_poll`, `glimpse_surface_destroy`, `glimpse_surface_free`) from a `cdylib`.
+///
+/// Usage: `export_native_surface!(MySurfaceType, create_my_surface);`
+/// where `create_my_surface: fn(isize, u32, u32, u32, &str) -> Result<MySurfaceType, String>`.
+#[macro_export]
+macro_rules! export_native_surface {
+    ($surface_ty:ty, $factory:path) => {
+        #[unsafe(no_mangle)]
+        pub extern "C" fn glimpse_surface_abi_version() -> u32 {
+            $crate::GLIMPSE_SURFACE_ABI_VERSION
+        }
+
+        /// # Safety
+        /// Called by `glimpse-viewer` across the `glimpse_surface_v1` C-ABI boundary.
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn glimpse_surface_create(
+            parent_handle: isize,
+            width: u32,
+            height: u32,
+            scale_x100: u32,
+            cfg_ptr: *const u8,
+            cfg_len: usize,
+            err_ptr: *mut *mut u8,
+            err_len: *mut usize,
+        ) -> *mut ::std::ffi::c_void {
+            unsafe {
+                $crate::handle_surface_create::<$surface_ty, _>(
+                    parent_handle,
+                    width,
+                    height,
+                    scale_x100,
+                    cfg_ptr,
+                    cfg_len,
+                    err_ptr,
+                    err_len,
+                    $factory,
+                )
+            }
+        }
+
+        /// # Safety
+        /// `inst` must be a live instance returned by `glimpse_surface_create`.
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn glimpse_surface_resize(
+            inst: *mut ::std::ffi::c_void,
+            width: u32,
+            height: u32,
+            scale_x100: u32,
+        ) {
+            unsafe { $crate::handle_surface_resize::<$surface_ty>(inst, width, height, scale_x100) }
+        }
+
+        /// # Safety
+        /// `inst` must be a live instance returned by `glimpse_surface_create`.
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn glimpse_surface_command(
+            inst: *mut ::std::ffi::c_void,
+            cmd_ptr: *const u8,
+            cmd_len: usize,
+            pay_ptr: *const u8,
+            pay_len: usize,
+        ) -> i32 {
+            unsafe {
+                $crate::handle_surface_command::<$surface_ty>(
+                    inst, cmd_ptr, cmd_len, pay_ptr, pay_len,
+                )
+            }
+        }
+
+        /// # Safety
+        /// `inst` must be a live instance returned by `glimpse_surface_create`.
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn glimpse_surface_poll(
+            inst: *mut ::std::ffi::c_void,
+            out_ptr: *mut *mut u8,
+            out_len: *mut usize,
+        ) -> i32 {
+            unsafe { $crate::handle_surface_poll::<$surface_ty>(inst, out_ptr, out_len) }
+        }
+
+        /// # Safety
+        /// `inst` must be null or a live instance returned by `glimpse_surface_create`.
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn glimpse_surface_destroy(inst: *mut ::std::ffi::c_void) {
+            unsafe { $crate::handle_surface_destroy::<$surface_ty>(inst) }
+        }
+
+        /// # Safety
+        /// Must only be called with buffers returned by `glimpse_surface_create` / `glimpse_surface_poll`.
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn glimpse_surface_free(ptr: *mut u8, len: usize) {
+            unsafe { $crate::free_native_payload(ptr, len) }
+        }
+    };
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct DummySurface {
+        width: u32,
+        height: u32,
+        volume: f64,
+    }
+
+    impl NativeSurfaceInstance for DummySurface {
+        fn resize(&mut self, width: u32, height: u32, _scale_x100: u32) {
+            self.width = width;
+            self.height = height;
+        }
+
+        fn command(&mut self, cmd: &str, payload: Option<&str>) -> Result<(), String> {
+            match cmd {
+                "set_volume" => {
+                    self.volume = payload
+                        .ok_or_else(|| "missing volume".to_string())?
+                        .parse::<f64>()
+                        .map_err(|e| e.to_string())?;
+                    Ok(())
+                }
+                _ => Err(format!("unknown command {cmd}")),
+            }
+        }
+
+        fn poll(&mut self) -> Result<SurfaceStateSnapshot, String> {
+            let mut snap = SurfaceStateSnapshot::default();
+            snap.values
+                .insert("volume".into(), serde_json::json!(self.volume));
+            snap.values
+                .insert("width".into(), serde_json::json!(self.width));
+            Ok(snap)
+        }
+    }
+
+    #[test]
+    fn surface_v1_ffi_roundtrip_create_resize_command_poll_destroy() {
+        let cfg = r#"{"volume":75}"#;
+        let mut err_ptr: *mut u8 = std::ptr::null_mut();
+        let mut err_len: usize = 0;
+
+        let inst = unsafe {
+            handle_surface_create(
+                0,
+                640,
+                360,
+                100,
+                cfg.as_ptr(),
+                cfg.len(),
+                &mut err_ptr,
+                &mut err_len,
+                |_parent, w, h, _s, raw| {
+                    let parsed: serde_json::Value =
+                        serde_json::from_str(raw).map_err(|e| e.to_string())?;
+                    Ok(DummySurface {
+                        width: w,
+                        height: h,
+                        volume: parsed["volume"].as_f64().unwrap_or(100.0),
+                    })
+                },
+            )
+        };
+        assert!(!inst.is_null());
+        assert!(err_ptr.is_null());
+
+        unsafe { handle_surface_resize::<DummySurface>(inst, 1280, 720, 200) };
+        let rc = unsafe {
+            handle_surface_command::<DummySurface>(
+                inst,
+                b"set_volume".as_ptr(),
+                10,
+                b"42.5".as_ptr(),
+                4,
+            )
+        };
+        assert_eq!(rc, 0);
+
+        let mut out_ptr: *mut u8 = std::ptr::null_mut();
+        let mut out_len: usize = 0;
+        let prc = unsafe { handle_surface_poll::<DummySurface>(inst, &mut out_ptr, &mut out_len) };
+        assert_eq!(prc, 0);
+        let snap: SurfaceStateSnapshot =
+            serde_json::from_slice(unsafe { slice::from_raw_parts(out_ptr, out_len) }).unwrap();
+        unsafe { free_native_payload(out_ptr, out_len) };
+
+        assert_eq!(snap.values.get("volume"), Some(&serde_json::json!(42.5)));
+        assert_eq!(snap.values.get("width"), Some(&serde_json::json!(1280)));
+
+        unsafe { handle_surface_destroy::<DummySurface>(inst) };
+    }
 
     #[test]
     fn native_v2_wire_frame_preserves_keyed_blobs_without_json_bloat() {

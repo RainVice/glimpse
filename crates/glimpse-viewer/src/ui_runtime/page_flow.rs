@@ -8,15 +8,17 @@ use super::{SearchMatcher, media_stage::PreparedMediaSurface};
 pub const PAGE_FLOW_PAD_X: f32 = 24.0;
 pub const PAGE_FLOW_PAD_Y: f32 = 20.0;
 pub const PAGE_FLOW_GAP: f32 = 18.0;
+pub const PAGE_FLOW_SPREAD_GAP: f32 = 12.0;
 pub const PAGE_FLOW_CAPTION_H: f32 = 22.0;
 pub const PAGE_FLOW_SHEET_BORDER: f32 = 2.0;
 pub const PAGE_FLOW_MIN_ZOOM: f32 = 0.25;
 pub const PAGE_FLOW_MAX_ZOOM: f32 = 5.00;
 
-/// Per-`UiNode::PageFlow` live zoom, fit-mode, layout, drag-pan, and thumbnail-sync state.
+/// Per-`UiNode::PageFlow` live zoom, fit-mode, dual-page spread, layout, drag-pan, and thumbnail-sync state.
 #[derive(Debug, Clone)]
 pub struct PageFlowState {
     pub fit_mode: PageFitMode,
+    pub dual_page: bool,
     pub zoom: f32,
     pub active_page: usize,
     pub page_count: usize,
@@ -45,6 +47,7 @@ impl PageFlowState {
         let page_count = page_dims.len();
         Self {
             fit_mode: default_fit,
+            dual_page: false,
             zoom: 1.0,
             active_page: 0,
             page_count,
@@ -60,6 +63,30 @@ impl PageFlowState {
             pending_jump_page: None,
             drag_origin: None,
         }
+    }
+
+    /// Groups page indices into visual rows: singletons in single-page mode, or cover-solo plus
+    /// side-by-side spreads `[0], [1, 2], [3, 4], ...` in dual-page mode.
+    pub fn spread_rows(&self) -> Vec<(usize, Option<usize>)> {
+        let mut rows = Vec::new();
+        if self.page_count == 0 {
+            return rows;
+        }
+        if !self.dual_page || self.page_count <= 1 {
+            for i in 0..self.page_count {
+                rows.push((i, None));
+            }
+            return rows;
+        }
+        // Page 0 (cover) stands centered alone; pages 1+ pair into 2-up spreads.
+        rows.push((0, None));
+        let mut i = 1usize;
+        while i < self.page_count {
+            let right = (i + 1 < self.page_count).then_some(i + 1);
+            rows.push((i, right));
+            i += 2;
+        }
+        rows
     }
 
     /// Resolves `Auto` into `FitPage` for single-page documents and `FitWidth` for multi-page docs.
@@ -80,6 +107,15 @@ impl PageFlowState {
         (vp_w - PAGE_FLOW_PAD_X * 2.0 - PAGE_FLOW_SHEET_BORDER).clamp(240.0, 1080.0)
     }
 
+    fn per_page_ref_width(&self, vp_w: f32) -> f32 {
+        let base = Self::fit_width_ref(vp_w);
+        if self.dual_page && self.page_count > 1 {
+            ((base - PAGE_FLOW_SPREAD_GAP - PAGE_FLOW_SHEET_BORDER) * 0.5).max(160.0)
+        } else {
+            base
+        }
+    }
+
     /// Computes logical display `(width, height)` for a single page at the given viewport size.
     pub fn compute_page_size(&self, w_px: u32, h_px: u32, vp_w: f32, vp_h: f32) -> (f32, f32) {
         let nat_w = w_px.max(1) as f32;
@@ -90,10 +126,15 @@ impl PageFlowState {
         } else {
             PAGE_FLOW_CAPTION_H
         };
-        let avail_w = (vp_w - PAGE_FLOW_PAD_X * 2.0 - PAGE_FLOW_SHEET_BORDER).max(200.0);
+        let total_avail_w = (vp_w - PAGE_FLOW_PAD_X * 2.0 - PAGE_FLOW_SHEET_BORDER).max(200.0);
+        let avail_w = if self.dual_page && self.page_count > 1 {
+            ((total_avail_w - PAGE_FLOW_SPREAD_GAP - PAGE_FLOW_SHEET_BORDER) * 0.5).max(140.0)
+        } else {
+            total_avail_w
+        };
         let avail_h =
             (vp_h - PAGE_FLOW_PAD_Y * 2.0 - PAGE_FLOW_SHEET_BORDER - caption_h).max(200.0);
-        let ref_w = Self::fit_width_ref(vp_w);
+        let ref_w = self.per_page_ref_width(vp_w);
 
         match self.effective_fit() {
             PageFitMode::FitPage => {
@@ -108,7 +149,7 @@ impl PageFlowState {
             PageFitMode::FitWidth | PageFitMode::Auto => (ref_w, ref_w / aspect),
             PageFitMode::Manual => {
                 let z = self.zoom.clamp(PAGE_FLOW_MIN_ZOOM, PAGE_FLOW_MAX_ZOOM);
-                let disp_w = (ref_w * z).max(160.0);
+                let disp_w = (ref_w * z).max(120.0);
                 (disp_w, disp_w / aspect)
             }
         }
@@ -121,13 +162,13 @@ impl PageFlowState {
             .clamp(25.0, 500.0) as u32
     }
 
-    /// Returns the effective zoom factor relative to `fit_width_ref`, used for smooth transitions
-    /// when zooming out of `FitPage` / `FitWidth` into `Manual` without sudden jumps.
+    /// Returns the effective zoom factor relative to the single-page reference width, used for
+    /// smooth transitions when zooming out of `FitPage` / `FitWidth` into `Manual`.
     pub fn effective_zoom_ratio(&self) -> f32 {
         if self.effective_fit() == PageFitMode::Manual {
             return self.zoom.clamp(PAGE_FLOW_MIN_ZOOM, PAGE_FLOW_MAX_ZOOM);
         }
-        let ref_w = Self::fit_width_ref(self.last_viewport_w).max(1.0);
+        let ref_w = self.per_page_ref_width(self.last_viewport_w).max(1.0);
         if let Some(&(w, h)) = self.page_dims.first() {
             let (dw, _) = self.compute_page_size(w, h, self.last_viewport_w, self.last_viewport_h);
             (dw / ref_w).clamp(PAGE_FLOW_MIN_ZOOM, PAGE_FLOW_MAX_ZOOM)
@@ -136,7 +177,7 @@ impl PageFlowState {
         }
     }
 
-    /// Recomputes layout rects for every page and returns `(content_w, total_h)`.
+    /// Recomputes layout rects for every page (single or dual-page spread) and returns `(content_w, total_h)`.
     pub fn recompute_layout(&mut self, vp_w: f32, vp_h: f32) -> (f32, f32) {
         if vp_w.is_finite() && vp_w > 64.0 {
             self.last_viewport_w = vp_w;
@@ -150,24 +191,44 @@ impl PageFlowState {
             PAGE_FLOW_CAPTION_H
         };
         let mut y = PAGE_FLOW_PAD_Y;
-        let mut max_sheet_w: f32 = 0.0;
-        self.layout_rects.clear();
-        self.layout_rects.reserve(self.page_dims.len());
-        for (idx, &(w, h)) in self.page_dims.iter().enumerate() {
-            let (disp_w, disp_h) =
-                self.compute_page_size(w, h, self.last_viewport_w, self.last_viewport_h);
-            let sheet_w = disp_w + PAGE_FLOW_SHEET_BORDER;
-            let sheet_h = disp_h + PAGE_FLOW_SHEET_BORDER;
-            max_sheet_w = max_sheet_w.max(sheet_w);
-            let row_h = sheet_h + caption_h;
-            self.layout_rects.push((y, disp_w, disp_h, row_h));
-            y += row_h;
-            if idx + 1 < self.page_dims.len() {
+        let mut max_row_w: f32 = 0.0;
+        self.layout_rects = vec![(0.0, 0.0, 0.0, 0.0); self.page_dims.len()];
+
+        let rows = self.spread_rows();
+        let row_count = rows.len();
+        for (row_idx, (left_idx, right_opt)) in rows.into_iter().enumerate() {
+            let (lw, lh) = self.page_dims[left_idx];
+            let (l_disp_w, l_disp_h) =
+                self.compute_page_size(lw, lh, self.last_viewport_w, self.last_viewport_h);
+            let l_sheet_w = l_disp_w + PAGE_FLOW_SHEET_BORDER;
+            let l_sheet_h = l_disp_h + PAGE_FLOW_SHEET_BORDER;
+
+            if let Some(right_idx) = right_opt {
+                let (rw, rh) = self.page_dims[right_idx];
+                let (r_disp_w, r_disp_h) =
+                    self.compute_page_size(rw, rh, self.last_viewport_w, self.last_viewport_h);
+                let r_sheet_w = r_disp_w + PAGE_FLOW_SHEET_BORDER;
+                let r_sheet_h = r_disp_h + PAGE_FLOW_SHEET_BORDER;
+                let row_w = l_sheet_w + PAGE_FLOW_SPREAD_GAP + r_sheet_w;
+                let row_h = l_sheet_h.max(r_sheet_h) + caption_h;
+                max_row_w = max_row_w.max(row_w);
+                self.layout_rects[left_idx] = (y, l_disp_w, l_disp_h, row_h);
+                self.layout_rects[right_idx] = (y, r_disp_w, r_disp_h, row_h);
+                y += row_h;
+            } else {
+                let row_h = l_sheet_h + caption_h;
+                max_row_w = max_row_w.max(l_sheet_w);
+                self.layout_rects[left_idx] = (y, l_disp_w, l_disp_h, row_h);
+                y += row_h;
+            }
+
+            if row_idx + 1 < row_count {
                 y += PAGE_FLOW_GAP;
             }
         }
+
         let total_h = y + PAGE_FLOW_PAD_Y;
-        let natural_content_w = max_sheet_w + PAGE_FLOW_PAD_X * 2.0;
+        let natural_content_w = max_row_w + PAGE_FLOW_PAD_X * 2.0;
         let content_w = natural_content_w.max(self.last_viewport_w);
         self.last_natural_content_w = natural_content_w;
         self.last_content_w = content_w;
@@ -331,7 +392,7 @@ pub struct PageFlowCallbacks {
 }
 
 /// Renders a generic `UiNode::PageFlow` document viewport natively in GPUI:
-/// - True horizontal centering for all pages (plus vertical centering for single-page docs)
+/// - True horizontal centering for all pages and dual-page spreads (plus vertical centering for single-page docs)
 /// - Crisp paper sheet elevation on a subtle recessed canvas
 /// - Exact 2D cursor-anchored `Ctrl + Wheel` zoom & smooth mouse drag-to-pan (NO modal lightbox!)
 /// - Bidirectional scroll & active-highlight sync with an optional sidebar thumbnail list
@@ -410,15 +471,6 @@ where
         on_mouse_up,
     } = callbacks;
 
-    // `stack` uses `.flex_shrink_0()` + `.w(natural_content_w).min_w_full()` +
-    // `.h(total_h).min_h_full()` + `.items_center().justify_center()`:
-    // - When content is smaller than the viewport (including Frame 1 before `scroll_handle.bounds()`
-    //   is measured and during live window resizes), Taffy immediately expands `stack` to 100% of
-    //   `viewport` and centers pages dead-center with ZERO top-left flash.
-    // - When content overflows horizontally or vertically, `w`/`h` exceed 100% and `flex_shrink_0()`
-    //   keeps GPUI's `scroll_max` exact for 2D scrolling & drag-panning.
-    // - Placing `.on_scroll(...)` on `stack` (child of `viewport`) ensures Ctrl+Wheel runs FIRST
-    //   during Bubble phase and cleanly suppresses native scrolling via `cx.stop_propagation()`.
     let mut stack = div()
         .id(ElementId::Name(format!("pflow-stack-{id}").into()))
         .flex()
@@ -463,9 +515,9 @@ where
             on_mouse_up(window, cx);
         });
 
-    for (idx, (page, &(_, disp_w, disp_h, _))) in
-        pages.iter().zip(layout.layout_rects.iter()).enumerate()
-    {
+    let build_page_card = |idx: usize| -> AnyElement {
+        let page = &pages[idx];
+        let (_, disp_w, disp_h, _) = layout.layout_rects[idx];
         let is_match = search.is_active() && search.is_match(&page.searchable_text);
         let is_active_match = active_match_idx == Some(idx) && is_match;
 
@@ -536,7 +588,25 @@ where
             );
         }
 
-        stack = stack.child(page_wrap);
+        page_wrap.into_any_element()
+    };
+
+    for (left_idx, right_opt) in layout.spread_rows() {
+        if let Some(right_idx) = right_opt {
+            stack = stack.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_start()
+                    .justify_center()
+                    .gap(px(PAGE_FLOW_SPREAD_GAP))
+                    .flex_shrink_0()
+                    .child(build_page_card(left_idx))
+                    .child(build_page_card(right_idx)),
+            );
+        } else {
+            stack = stack.child(build_page_card(left_idx));
+        }
     }
 
     let viewport = div()
@@ -636,7 +706,6 @@ mod tests {
         assert!(th > 600.0);
 
         flow.begin_drag(point(px(300.0), px(300.0)), 100.0, 200.0);
-        // Dragging mouse left & up by 80px/120px advances scroll_x and scroll_y by +80/+120.
         let (sx, sy) = flow
             .drag_target_scroll(point(px(220.0), px(180.0)))
             .expect("drag active");
@@ -658,5 +727,25 @@ mod tests {
         assert!((row_h - (disp_h + PAGE_FLOW_SHEET_BORDER)).abs() < 0.01);
         assert!((total_h - (disp_h + PAGE_FLOW_SHEET_BORDER + PAGE_FLOW_PAD_Y * 2.0)).abs() < 0.01);
         assert!(total_h <= 900.0 + 0.01);
+    }
+
+    #[test]
+    fn dual_page_spread_pairs_interior_pages_and_halves_vertical_height() {
+        let mut flow = PageFlowState::new(PageFitMode::FitWidth, None, vec![(800, 1100); 5]);
+        let (_, single_h) = flow.recompute_layout(1000.0, 720.0);
+
+        flow.dual_page = true;
+        assert_eq!(
+            flow.spread_rows(),
+            vec![(0, None), (1, Some(2)), (3, Some(4))]
+        );
+        let (_, dual_h) = flow.recompute_layout(1000.0, 720.0);
+        assert!(dual_h < single_h * 0.6);
+
+        // Paired pages share the exact same top Y coordinate.
+        assert!((flow.layout_rects[1].0 - flow.layout_rects[2].0).abs() < 0.01);
+        assert!((flow.layout_rects[3].0 - flow.layout_rects[4].0).abs() < 0.01);
+        assert!(flow.layout_rects[3].0 > flow.layout_rects[1].0);
+        assert_eq!(flow.page_at_scroll(flow.scroll_y_for_page(3), 720.0), 3);
     }
 }

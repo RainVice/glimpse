@@ -13,17 +13,18 @@ use std::{
 };
 
 use glimpse_core::{
-    EmbeddedTarget, Locale, PluginView, PreviewCache, PreviewErrorInfo, StyledSpan,
-    ThemePreference, WebFrameSource,
+    EmbeddedTarget, Locale, MediaSource, PluginView, PreviewCache, PreviewErrorInfo, StyledSpan,
+    SurfaceStateSnapshot, ThemePreference, WebFrameSource,
 };
 use gpui_kit::{base::TextSelectionHandle, component::input::InputState, *};
 
 use crate::{
     ipc_queue::AsyncWakeSignal,
     islands::ActivePaneResize,
+    native_surface::{ActiveNativeSurface, NativeSurfaceHost},
     ui_runtime::{
         SearchMatcher, SearchOptions,
-        media_stage::ImageStageState,
+        media_stage::{ImageStageState, ImageTransform},
         page_flow::PageFlowState,
         virtual_text::{DEFAULT_TEXT_FONT_SIZE, PreparedTextView, ViewportSliceKey},
     },
@@ -123,7 +124,7 @@ pub struct LightboxState {
 
 /// A single viewport-highlighted slice paired with its GPUI style runs.
 pub type ViewportHighlightEntry = (ViewportSliceKey, Vec<(Range<usize>, HighlightStyle)>);
-/// Cached rasterized SVG paired with its `(device_w, device_h, rotation_quarters)` key.
+/// Cached rasterized SVG paired with its `(device_w, device_h, canonical_transform_code)` key.
 pub type RenderedSvgEntry = (Arc<RenderImage>, (u32, u32, u8));
 
 /// Async viewport highlight result returned from `glimpse-worker`'s highlight capability provider.
@@ -144,12 +145,16 @@ pub struct ViewSurfaceState {
     pub pending_remote_images: usize,
     /// Raw SVG bytes keyed by media_id (or blob_id) for dynamic zoom×DPI re-rasterization.
     pub svg_sources: HashMap<String, Vec<u8>>,
-    /// Pure-Rust `usvg` parsed SVG trees keyed by `(media_id, rotation_quarters)`.
+    /// Pure-Rust `usvg` parsed SVG trees keyed by `(media_id, canonical_transform_code)`.
     pub parsed_svgs: HashMap<String, (Arc<ParsedSvg>, u8)>,
-    /// Rasterized GPU `RenderImage` cache keyed by media_id + `(device_w, device_h, rotation)`.
+    /// Rasterized GPU `RenderImage` cache keyed by media_id + `(device_w, device_h, canonical_transform_code)`.
     pub rendered_svgs: HashMap<String, RenderedSvgEntry>,
+    /// Source descriptors of interactive `MediaStage` nodes for on-demand raster rotation/flip.
+    pub media_sources: HashMap<String, MediaSource>,
+    /// Transformed raster GPU `RenderImage` cache keyed by `(media_id -> (RenderImage, canonical_code))`.
+    pub transformed_rasters: HashMap<String, (Arc<RenderImage>, u8)>,
     pub media_stages: HashMap<String, ImageStageState>,
-    pub media_rotations: HashMap<String, u8>,
+    pub media_transforms: HashMap<String, ImageTransform>,
     pub media_checkerboards: HashMap<String, bool>,
     pub page_flows: HashMap<String, PageFlowState>,
     /// Live active item indices synced into sidebar `VirtualList` widgets (e.g. PDF thumbnails).
@@ -162,8 +167,17 @@ pub struct ViewSurfaceState {
     pub input_subscriptions: Vec<Subscription>,
     pub selection_handles: Vec<TextSelectionHandle>,
     pub selection_subscriptions: Vec<Subscription>,
+    /// Layout bounds cells & live drag overrides for pure-GPUI `UiNode::Slider` controls.
+    pub slider_bounds: HashMap<String, Rc<Cell<Option<Bounds<Pixels>>>>>,
+    pub slider_drags: HashMap<String, f64>,
+    /// Currently expanded pure-GPUI `Select` popover ID (dismissed on outside click / selection).
+    pub open_select_id: Option<String>,
     pub webview_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub active_webframe: Option<ActiveWebFrame>,
+    /// Layout bounds probe, active descriptor, and polled live states for `UiNode::NativeSurface`.
+    pub surface_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    pub active_native_surface: Option<ActiveNativeSurface>,
+    pub surface_states: HashMap<String, SurfaceStateSnapshot>,
     pub sidebar_open: Option<bool>,
     pub lightbox: Option<LightboxState>,
     /// Cached host basic Inspector fields computed once on view load (avoids 60fps disk probing).
@@ -276,8 +290,9 @@ pub struct GlimpseViewer {
     pub goto_line: GoToLineState,
     pub prefs: ViewerPreferences,
 
-    // Native WebView (for `UiNode::WebFrame` only) & background async channels
+    // Native child surfaces (WebFrame + generic NativeSurface) & background async channels
     pub webview: NativeWebViewHost,
+    pub native_surface: NativeSurfaceHost,
     pub remote_img_tx: Sender<(u64, bool, String, Vec<u8>)>,
     pub remote_img_rx: Receiver<(u64, bool, String, Vec<u8>)>,
     pub hl_tx: Sender<ViewportHighlightResult>,

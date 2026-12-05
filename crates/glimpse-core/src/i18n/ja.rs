@@ -203,4 +203,6 @@ pub(super) const JA: Strings = Strings {
     pm_batch_progress: "導入中",
     pm_toast_core_installed: "公式コアプラグインを導入しました",
     fallback_find_plugin: "プラグインを探す",
+    toast_saved: "保存しました",
+    toast_save_failed: "保存に失敗しました：",
 };

@@ -377,6 +377,8 @@ pub struct Strings {
     pub pm_batch_progress: &'static str,
     pub pm_toast_core_installed: &'static str,
     pub fallback_find_plugin: &'static str,
+    pub toast_saved: &'static str,
+    pub toast_save_failed: &'static str,
 }
 
 impl Strings {

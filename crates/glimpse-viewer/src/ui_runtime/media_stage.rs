@@ -47,6 +47,19 @@ impl ImageStageState {
         self.drag_origin = None;
     }
 
+    /// Toggles cleanly between native `1:1` pixel zoom (`100%`) and fit-to-stage.
+    pub fn toggle_one_to_one(&mut self) {
+        let is_one_to_one = self.scale.is_some_and(|s| (s - 1.0).abs() < 0.005);
+        self.scale = if is_one_to_one { None } else { Some(1.0) };
+        self.pan_x = 0.0;
+        self.pan_y = 0.0;
+        self.drag_origin = None;
+    }
+
+    pub fn is_one_to_one(&self) -> bool {
+        self.scale.is_some_and(|s| (s - 1.0).abs() < 0.005)
+    }
+
     pub fn zoom_percent(&self) -> Option<u32> {
         self.scale.map(|s| (s * 100.0).round() as u32)
     }
@@ -155,6 +168,124 @@ impl ImageStageState {
     }
 }
 
+/// Dihedral $D_4$ orientation transform applied uniformly to both raster images and SVGs:
+/// source pixels are rotated clockwise by `rot * 90°`, then mirrored in screen space by
+/// `flip_h` / `flip_v` so toolbar flip actions always match visual horizontal/vertical axes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct ImageTransform {
+    pub rot: u8,
+    pub flip_h: bool,
+    pub flip_v: bool,
+}
+
+impl ImageTransform {
+    pub fn is_identity(self) -> bool {
+        let q = self.rot % 4;
+        (q == 0 && !self.flip_h && !self.flip_v) || (q == 2 && self.flip_h && self.flip_v)
+    }
+
+    pub fn swaps_axes(self) -> bool {
+        (self.rot % 2) == 1
+    }
+
+    pub fn rotate_cw(&mut self) {
+        self.rot = (self.rot + 1) % 4;
+        std::mem::swap(&mut self.flip_h, &mut self.flip_v);
+    }
+
+    pub fn rotate_ccw(&mut self) {
+        self.rot = (self.rot + 3) % 4;
+        std::mem::swap(&mut self.flip_h, &mut self.flip_v);
+    }
+
+    pub fn flip_horizontal(&mut self) {
+        self.flip_h = !self.flip_h;
+    }
+
+    pub fn flip_vertical(&mut self) {
+        self.flip_v = !self.flip_v;
+    }
+
+    /// Compact canonical cache key across all 8 distinct $D_4$ orientations.
+    pub fn canonical_code(self) -> u8 {
+        let mut q = self.rot % 4;
+        let mut fh = self.flip_h;
+        let mut fv = self.flip_v;
+        if fh && fv {
+            q = (q + 2) % 4;
+            fh = false;
+            fv = false;
+        }
+        (q & 0x03) | ((fh as u8) << 2) | ((fv as u8) << 3)
+    }
+}
+
+/// Applies [`ImageTransform`] to an RGBA/BGRA 4-byte-per-pixel buffer, returning `(out_w, out_h, dst)`.
+pub fn transform_bgra_pixels(
+    src: &[u8],
+    w: u32,
+    h: u32,
+    transform: ImageTransform,
+) -> (u32, u32, Vec<u8>) {
+    let w_usize = w as usize;
+    let h_usize = h as usize;
+    if w == 0 || h == 0 || src.len() < w_usize.saturating_mul(h_usize).saturating_mul(4) {
+        return (w, h, src.to_vec());
+    }
+    if transform.is_identity() {
+        return (w, h, src[..w_usize * h_usize * 4].to_vec());
+    }
+
+    let q = transform.rot % 4;
+    let (out_w, out_h) = if q % 2 == 1 { (h, w) } else { (w, h) };
+    let ow = out_w as usize;
+    let oh = out_h as usize;
+    let mut dst = vec![0u8; ow * oh * 4];
+
+    for sy in 0..h_usize {
+        for sx in 0..w_usize {
+            let (mut dx, mut dy) = match q {
+                0 => (sx, sy),
+                1 => (h_usize - 1 - sy, sx),
+                2 => (w_usize - 1 - sx, h_usize - 1 - sy),
+                _ => (sy, w_usize - 1 - sx),
+            };
+            if transform.flip_h {
+                dx = ow - 1 - dx;
+            }
+            if transform.flip_v {
+                dy = oh - 1 - dy;
+            }
+            let src_i = (sy * w_usize + sx) * 4;
+            let dst_i = (dy * ow + dx) * 4;
+            dst[dst_i..dst_i + 4].copy_from_slice(&src[src_i..src_i + 4]);
+        }
+    }
+    (out_w, out_h, dst)
+}
+
+/// Transforms every frame of a GPUI [`RenderImage`] (preserving animated GIF/WebP frame delays).
+pub fn transform_render_image(
+    orig: &RenderImage,
+    transform: ImageTransform,
+) -> Option<Arc<RenderImage>> {
+    let count = orig.frame_count();
+    if count == 0 {
+        return None;
+    }
+    let mut frames = Vec::with_capacity(count);
+    for idx in 0..count {
+        let sz = orig.size(idx);
+        let w = sz.width.0.max(0) as u32;
+        let h = sz.height.0.max(0) as u32;
+        let bytes = orig.as_bytes(idx)?;
+        let (nw, nh, out_bytes) = transform_bgra_pixels(bytes, w, h, transform);
+        let buf = image::RgbaImage::from_raw(nw, nh, out_bytes)?;
+        frames.push(image::Frame::from_parts(buf, 0, 0, orig.delay(idx)));
+    }
+    Some(Arc::new(RenderImage::new(frames)))
+}
+
 pub fn to_gpui_image_format(kind: ImageFormatKind) -> ImageFormat {
     match kind {
         ImageFormatKind::Png => ImageFormat::Png,
@@ -235,21 +366,33 @@ pub fn sniff_image_format_and_dims(bytes: &[u8]) -> Option<(ImageFormatKind, u32
     None
 }
 
-/// Wraps a simple SVG payload inside a rotated root `<svg>` viewport when `rotation_quarters % 4 != 0`
-/// so pure-Rust `usvg`/`resvg` re-rasterizes it cleanly at any 90° orientation.
-pub fn wrap_rotated_svg(svg_bytes: &[u8], rotation_quarters: u8) -> Vec<u8> {
-    let q = rotation_quarters % 4;
-    if q == 0 {
+/// Wraps an SVG payload inside a root `<svg>` viewport applying [`ImageTransform`] (90° rotation
+/// + horizontal/vertical mirror) so pure-Rust `usvg`/`resvg` re-rasterizes it cleanly.
+pub fn wrap_transformed_svg(svg_bytes: &[u8], transform: ImageTransform) -> Vec<u8> {
+    if transform.is_identity() {
         return svg_bytes.to_vec();
     }
+    let q = transform.rot % 4;
     let (w, h) = glimpse_core::parse_svg_dimensions(svg_bytes);
     let w = w.unwrap_or(512) as f32;
     let h = h.unwrap_or(512) as f32;
-    let (out_w, out_h, transform) = match q {
+    let (out_w, out_h, rot_tf) = match q {
+        0 => (w, h, String::new()),
         1 => (h, w, format!("translate({h} 0) rotate(90)")),
         2 => (w, h, format!("translate({w} {h}) rotate(180)")),
         _ => (h, w, format!("translate(0 {w}) rotate(270)")),
     };
+    let mut parts = Vec::new();
+    if transform.flip_h {
+        parts.push(format!("translate({out_w} 0) scale(-1 1)"));
+    }
+    if transform.flip_v {
+        parts.push(format!("translate(0 {out_h}) scale(1 -1)"));
+    }
+    if !rot_tf.is_empty() {
+        parts.push(rot_tf);
+    }
+    let combined = parts.join(" ");
     let raw = String::from_utf8_lossy(svg_bytes);
     let inner = raw
         .find("<svg")
@@ -257,7 +400,7 @@ pub fn wrap_rotated_svg(svg_bytes: &[u8], rotation_quarters: u8) -> Vec<u8> {
         .map(|pos| &raw[pos..])
         .unwrap_or(raw.as_ref());
     format!(
-        r#"<svg xmlns="http://www.w3.org/2000/svg" width="{out_w}" height="{out_h}" viewBox="0 0 {out_w} {out_h}"><g transform="{transform}">{inner}</g></svg>"#
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="{out_w}" height="{out_h}" viewBox="0 0 {out_w} {out_h}"><g transform="{combined}">{inner}</g></svg>"#
     )
     .into_bytes()
 }
@@ -317,7 +460,7 @@ pub struct MediaStageCallbacks {
     pub on_mouse_up: MediaUnitFn,
 }
 
-/// Renders an interactive GPU pan/zoom/rotate media stage (`UiNode::MediaStage { interactive: true }`).
+/// Renders an interactive GPU pan/zoom/rotate/flip media stage (`UiNode::MediaStage { interactive: true }`).
 #[allow(clippy::too_many_arguments)]
 pub fn render_interactive_media_stage(
     id: &str,
@@ -325,14 +468,13 @@ pub fn render_interactive_media_stage(
     raw_width: u32,
     raw_height: u32,
     stage: &ImageStageState,
-    rotation_quarters: u8,
+    transform: ImageTransform,
     checkerboard: bool,
     callbacks: MediaStageCallbacks,
     strings: &Strings,
     cx: &App,
 ) -> AnyElement {
-    let is_svg_rendered = matches!(surface, Some(PreparedMediaSurface::RenderedSvg(_)));
-    let (eff_w, eff_h) = if is_svg_rendered && rotation_quarters % 2 == 1 {
+    let (eff_w, eff_h) = if transform.swaps_axes() {
         (raw_height.max(1), raw_width.max(1))
     } else {
         (raw_width.max(1), raw_height.max(1))
@@ -629,7 +771,7 @@ pub fn render_lightbox_overlay(
                     width,
                     height,
                     stage,
-                    0,
+                    ImageTransform::default(),
                     false,
                     callbacks,
                     strings,
@@ -637,4 +779,74 @@ pub fn render_lightbox_overlay(
                 )),
         )
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[::core::prelude::v1::test]
+    fn transforms_raster_bgra_pixels_across_rotations_and_flips() {
+        // 2x2 image: [A, B / C, D]
+        let src = vec![
+            1, 0, 0, 255, // A (0,0)
+            2, 0, 0, 255, // B (1,0)
+            3, 0, 0, 255, // C (0,1)
+            4, 0, 0, 255, // D (1,1)
+        ];
+
+        // Flip horizontal -> [B, A / D, C]
+        let mut tf = ImageTransform::default();
+        tf.flip_horizontal();
+        let (w, h, out) = transform_bgra_pixels(&src, 2, 2, tf);
+        assert_eq!((w, h), (2, 2));
+        assert_eq!([out[0], out[4], out[8], out[12]], [2, 1, 4, 3]);
+
+        // Rotate CW after FlipH -> [D, B / C, A]
+        tf.rotate_cw();
+        let (_, _, out_cw) = transform_bgra_pixels(&src, 2, 2, tf);
+        assert_eq!([out_cw[0], out_cw[4], out_cw[8], out_cw[12]], [4, 2, 3, 1]);
+
+        // Rotate CCW reverses RotateCW -> back to [B, A / D, C]
+        tf.rotate_ccw();
+        let (_, _, out_back) = transform_bgra_pixels(&src, 2, 2, tf);
+        assert_eq!(out_back, out);
+
+        // FlipH + FlipV equals 180° rotation
+        let mut tf_hv = ImageTransform::default();
+        tf_hv.flip_horizontal();
+        tf_hv.flip_vertical();
+        let (_, _, out_hv) = transform_bgra_pixels(&src, 2, 2, tf_hv);
+        assert_eq!([out_hv[0], out_hv[4], out_hv[8], out_hv[12]], [4, 3, 2, 1]);
+
+        // Non-square 3x2 rotated 90° CW becomes 2x3
+        let rect = vec![0u8; 3 * 2 * 4];
+        let mut tf90 = ImageTransform::default();
+        tf90.rotate_cw();
+        let (rw, rh, _) = transform_bgra_pixels(&rect, 3, 2, tf90);
+        assert_eq!((rw, rh), (2, 3));
+    }
+
+    #[::core::prelude::v1::test]
+    fn wraps_transformed_svg_and_toggles_one_to_one_zoom() {
+        let svg = br#"<svg width="200" height="100" viewBox="0 0 200 100"><rect/></svg>"#;
+        let mut tf = ImageTransform::default();
+        assert_eq!(wrap_transformed_svg(svg, tf), svg);
+
+        tf.rotate_cw();
+        tf.flip_horizontal();
+        let wrapped = String::from_utf8(wrap_transformed_svg(svg, tf)).unwrap();
+        assert!(wrapped.contains(r#"width="100" height="200""#));
+        assert!(wrapped.contains("scale(-1 1)"));
+        assert!(wrapped.contains("rotate(90)"));
+
+        let mut stage = ImageStageState::default();
+        assert!(!stage.is_one_to_one());
+        stage.toggle_one_to_one();
+        assert!(stage.is_one_to_one());
+        assert_eq!(stage.zoom_percent(), Some(100));
+        stage.toggle_one_to_one();
+        assert!(!stage.is_one_to_one());
+        assert_eq!(stage.scale, None);
+    }
 }

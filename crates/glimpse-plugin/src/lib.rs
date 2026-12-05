@@ -271,12 +271,6 @@ impl PluginRegistry {
             return Ok(None);
         }
 
-        let req = glimpse_plugin_sdk::PluginRequest::InvokeCapability {
-            capability: capability.to_string(),
-            payload,
-            context: ctx.clone(),
-        };
-
         let mut last_error: Option<anyhow::Error> = None;
         for plugin in candidates {
             let stack_check = CAPABILITY_STACK.with(|stack| {
@@ -299,6 +293,14 @@ impl PluginRegistry {
             });
             stack_check?;
             let _pop_guard = CapabilityStackGuard;
+
+            let req = glimpse_plugin_sdk::PluginRequest::InvokeCapability {
+                capability: capability.to_string(),
+                payload: payload.clone(),
+                context: ctx
+                    .clone()
+                    .with_plugin_dir(plugin.root_dir.to_string_lossy()),
+            };
 
             match self.invoke_plugin_with_bus(host, plugin, &req, ctx, cancel) {
                 Ok(glimpse_plugin_sdk::PluginResponse::Capability { payload }) => {
@@ -349,22 +351,25 @@ impl PluginRegistry {
         ctx: &RenderContext,
         cancel: &CancelToken,
     ) -> Result<Option<PluginView>> {
-        let req = glimpse_plugin_sdk::PluginRequest::Open {
-            path: probe.path.clone(),
-            extension: probe.extension.clone(),
-            mime: probe.mime.clone(),
-            is_dir: probe.is_dir,
-            context: ctx.clone(),
-        };
-
         let mut last_plugin_error: Option<anyhow::Error> = None;
 
         for (plugin, decl) in self.match_for_probe(probe, cap::PREVIEW_OPEN) {
             if decl.priority <= min_priority {
                 continue;
             }
+            let req = glimpse_plugin_sdk::PluginRequest::Open {
+                path: probe.path.clone(),
+                extension: probe.extension.clone(),
+                mime: probe.mime.clone(),
+                is_dir: probe.is_dir,
+                context: ctx
+                    .clone()
+                    .with_plugin_dir(plugin.root_dir.to_string_lossy()),
+            };
             match self.invoke_plugin_with_bus(host, plugin, &req, ctx, cancel) {
-                Ok(glimpse_plugin_sdk::PluginResponse::View { view }) => {
+                Ok(glimpse_plugin_sdk::PluginResponse::View { mut view }) => {
+                    let entry = plugin.entry_path().to_string_lossy().into_owned();
+                    view.resolve_surface_paths(&entry);
                     return Ok(Some(*view));
                 }
                 Ok(glimpse_plugin_sdk::PluginResponse::Error { message }) => {
@@ -438,10 +443,14 @@ impl PluginRegistry {
             session_state,
             event_id: event_id.to_string(),
             payload,
-            context: ctx.clone(),
+            context: ctx
+                .clone()
+                .with_plugin_dir(plugin.root_dir.to_string_lossy()),
         };
         match self.invoke_plugin_with_bus(host, plugin, &req, ctx, cancel) {
             Ok(glimpse_plugin_sdk::PluginResponse::View { mut view }) => {
+                let entry = plugin.entry_path().to_string_lossy().into_owned();
+                view.resolve_surface_paths(&entry);
                 if let Ok(probe) = FileProbe::from_path(path) {
                     self.aggregate_chrome_and_inspectors(host, &probe, &mut view, ctx, cancel);
                 }

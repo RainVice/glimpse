@@ -1,3 +1,4 @@
+pub mod controls;
 pub mod data_grid;
 pub mod error_panel;
 pub mod media_stage;
@@ -29,6 +30,11 @@ use crate::{
     selectable_text::SelectableText,
     state::ViewSurfaceState,
     ui_runtime::{
+        controls::{
+            SelectOpenFn, SliderEventFn, render_custom_svg_icon, render_select, render_slider,
+            render_svg_icon_node, render_toggle, resolve_bound_bool, resolve_bound_f64,
+            resolve_bound_icon, resolve_bound_max, resolve_bound_options, resolve_bound_string,
+        },
         data_grid::render_data_grid,
         media_stage::{
             MediaStageCallbacks, PreparedMediaSurface, render_inline_media,
@@ -62,6 +68,9 @@ pub const fn map_icon(token: IconToken) -> LucideIcon {
         IconToken::ZoomIn => LucideIcon::ZoomIn,
         IconToken::ZoomOut => LucideIcon::ZoomOut,
         IconToken::RotateCw => LucideIcon::RotateCw,
+        IconToken::RotateCcw => LucideIcon::RotateCcw,
+        IconToken::FlipHorizontal => LucideIcon::FlipHorizontal2,
+        IconToken::FlipVertical => LucideIcon::FlipVertical2,
         IconToken::Grid2x2 => LucideIcon::Grid2x2,
         IconToken::Copy => LucideIcon::Copy,
         IconToken::Search => LucideIcon::Search,
@@ -74,15 +83,36 @@ pub const fn map_icon(token: IconToken) -> LucideIcon {
         IconToken::Close => LucideIcon::X,
         IconToken::Sparkles => LucideIcon::Sparkles,
         IconToken::Music => LucideIcon::Music,
+        IconToken::Film => LucideIcon::Film,
         IconToken::Type => LucideIcon::Type,
         IconToken::Package => LucideIcon::Package,
         IconToken::Refresh => LucideIcon::RefreshCw,
         IconToken::Download => LucideIcon::Download,
+        IconToken::Save => LucideIcon::Save,
         IconToken::Check => LucideIcon::Check,
         IconToken::ArrowUpDown => LucideIcon::ArrowUpDown,
         IconToken::ChevronsDownUp => LucideIcon::ChevronsDownUp,
         IconToken::ArrowLeftRight => LucideIcon::ArrowLeftRight,
         IconToken::Maximize => LucideIcon::Maximize,
+        IconToken::Minimize => LucideIcon::Minimize,
+        IconToken::Play => LucideIcon::Play,
+        IconToken::Pause => LucideIcon::Pause,
+        IconToken::SkipBack => LucideIcon::SkipBack,
+        IconToken::SkipForward => LucideIcon::SkipForward,
+        IconToken::Volume => LucideIcon::Volume2,
+        IconToken::VolumeMuted => LucideIcon::VolumeX,
+        IconToken::Repeat => LucideIcon::Repeat,
+        IconToken::Subtitles => LucideIcon::Captions,
+        IconToken::Languages => LucideIcon::Languages,
+        IconToken::Lock => LucideIcon::Lock,
+        IconToken::Unlock => LucideIcon::LockOpen,
+        IconToken::Filter => LucideIcon::Funnel,
+        IconToken::Clock => LucideIcon::Clock,
+        IconToken::Sliders => LucideIcon::SlidersHorizontal,
+        IconToken::Columns2 => LucideIcon::Columns2,
+        IconToken::FileText => LucideIcon::FileText,
+        IconToken::Camera => LucideIcon::Camera,
+        IconToken::BookOpen => LucideIcon::BookOpen,
     }
 }
 
@@ -304,6 +334,8 @@ pub struct UiRenderCallbacks {
     pub on_page_flow_down: PageFlowMouseDownCb,
     pub on_page_flow_move: PageFlowMouseMoveCb,
     pub on_page_flow_up: PageFlowMouseUpCb,
+    pub on_slider_event: SliderEventFn,
+    pub on_select_open: SelectOpenFn,
 }
 
 pub struct UiRenderEnv<'a> {
@@ -319,6 +351,7 @@ pub struct UiRenderEnv<'a> {
     pub webview_supported: bool,
     pub webview_error: Option<&'a str>,
     pub webview_visible: bool,
+    pub failed_surfaces: &'a std::collections::HashSet<String>,
     pub callbacks: &'a UiRenderCallbacks,
     /// Borrow-safe embedded slot renderer (`None` inside an already embedded slot).
     pub render_embedded: Option<RenderEmbeddedFn<'a>>,
@@ -853,7 +886,12 @@ pub fn render_ui_node(node: &UiNode, env: &UiRenderEnv<'_>, cx: &App) -> AnyElem
                     .get(id)
                     .cloned()
                     .unwrap_or_default();
-                let rotation = env.surface.media_rotations.get(id).copied().unwrap_or(0);
+                let transform = env
+                    .surface
+                    .media_transforms
+                    .get(id)
+                    .copied()
+                    .unwrap_or_default();
                 let checkerboard = env
                     .surface
                     .media_checkerboards
@@ -876,7 +914,7 @@ pub fn render_ui_node(node: &UiNode, env: &UiRenderEnv<'_>, cx: &App) -> AnyElem
                     eff_w,
                     eff_h,
                     &stage,
-                    rotation,
+                    transform,
                     checkerboard,
                     MediaStageCallbacks {
                         on_wheel_zoom: Box::new(move |dir, pos, w, cx| {
@@ -981,16 +1019,71 @@ pub fn render_ui_node(node: &UiNode, env: &UiRenderEnv<'_>, cx: &App) -> AnyElem
             id,
             label,
             icon,
+            custom_svg,
             tooltip,
             primary,
             active,
             ghost,
             disabled,
+            binding,
             action,
         } => {
+            let live_active =
+                resolve_bound_bool(&env.surface.surface_states, binding.as_ref(), *active);
+            let live_icon =
+                resolve_bound_icon(&env.surface.surface_states, binding.as_ref(), *icon);
+
+            if let Some(svg_raw) = custom_svg.as_deref() {
+                let (_, accent_fg, accent_bg) = active_accent_colors(cx);
+                let text_col = if *primary || live_active {
+                    accent_fg
+                } else {
+                    fg
+                };
+                let bg_col = if *primary || live_active {
+                    accent_bg
+                } else if *ghost {
+                    gpui_kit::transparent_black()
+                } else {
+                    cx.theme().secondary.opacity(0.6)
+                };
+                let hover_bg = cx.theme().secondary.opacity(0.8);
+                let mut el = div()
+                    .id(ElementId::Name(format!("ui-btn-{id}").into()))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(5.0))
+                    .h(px(26.0))
+                    .px(px(8.0))
+                    .rounded_md()
+                    .bg(bg_col)
+                    .text_xs()
+                    .text_color(text_col)
+                    .flex_shrink_0();
+                if let Some(svg_el) = render_custom_svg_icon(svg_raw, 14.0, text_col, cx) {
+                    el = el.child(svg_el);
+                }
+                if let Some(lbl) = label {
+                    el = el.child(lbl.clone());
+                }
+                if *disabled {
+                    el = el.opacity(0.45);
+                } else {
+                    let target = action.clone();
+                    let dispatch = Rc::clone(&env.callbacks.on_dispatch);
+                    el = el.cursor_pointer().hover(move |s| s.bg(hover_bg)).on_click(
+                        move |_, window, cx| {
+                            dispatch(target.clone(), window, cx);
+                        },
+                    );
+                }
+                return el.into_any_element();
+            }
+
             let variant = if *primary {
                 islands_primary_variant(cx)
-            } else if *active {
+            } else if live_active {
                 active_toggle_variant(true, cx)
             } else if *ghost {
                 ButtonVariant::Ghost
@@ -1004,8 +1097,8 @@ pub fn render_ui_node(node: &UiNode, env: &UiRenderEnv<'_>, cx: &App) -> AnyElem
             } else {
                 btn.compact()
             };
-            if let Some(tok) = icon {
-                btn = btn.icon(map_icon(*tok));
+            if let Some(tok) = live_icon {
+                btn = btn.icon(map_icon(tok));
             }
             if let Some(lbl) = label {
                 btn = btn.label(lbl.clone());
@@ -1023,6 +1116,125 @@ pub fn render_ui_node(node: &UiNode, env: &UiRenderEnv<'_>, cx: &App) -> AnyElem
                 });
             }
             btn.into_any_element()
+        }
+
+        UiNode::DynamicText {
+            fallback,
+            binding,
+            size,
+            weight,
+            tone,
+            monospace,
+            truncate,
+        } => {
+            let live_text =
+                resolve_bound_string(&env.surface.surface_states, Some(binding), fallback);
+            let mut el = apply_text_size(div(), *size).text_color(map_tone(*tone, cx));
+            el = match weight {
+                TextWeight::Normal => el.font_weight(FontWeight::NORMAL),
+                TextWeight::Medium => el.font_weight(FontWeight::MEDIUM),
+                TextWeight::Semibold => el.font_weight(FontWeight::SEMIBOLD),
+                TextWeight::Bold => el.font_weight(FontWeight::BOLD),
+            };
+            if *monospace {
+                el = el.font_family(cx.theme().mono_font_family.clone());
+            }
+            if *truncate {
+                el = el.truncate();
+            }
+            el.flex_shrink_0().child(live_text).into_any_element()
+        }
+
+        UiNode::Slider {
+            id,
+            value,
+            min,
+            max,
+            step,
+            width,
+            disabled,
+            binding,
+            on_change,
+        } => {
+            let drag_val = env.surface.slider_drags.get(id).copied();
+            let live_max = resolve_bound_max(&env.surface.surface_states, binding.as_ref(), *max);
+            let live_val = drag_val.unwrap_or_else(|| {
+                resolve_bound_f64(&env.surface.surface_states, binding.as_ref(), *value)
+            });
+            let bounds_cell = env
+                .surface
+                .slider_bounds
+                .get(id)
+                .cloned()
+                .unwrap_or_else(|| Rc::new(std::cell::Cell::new(None)));
+
+            render_slider(
+                id,
+                live_val,
+                *min,
+                live_max,
+                *step,
+                *width,
+                *disabled,
+                bounds_cell,
+                drag_val.is_some(),
+                on_change.clone(),
+                Rc::clone(&env.callbacks.on_slider_event),
+                cx,
+            )
+        }
+
+        UiNode::Toggle {
+            id,
+            label,
+            checked,
+            disabled,
+            binding,
+            on_change,
+        } => {
+            let live_checked =
+                resolve_bound_bool(&env.surface.surface_states, binding.as_ref(), *checked);
+            render_toggle(
+                id,
+                label.as_deref(),
+                live_checked,
+                *disabled,
+                on_change.clone(),
+                Rc::clone(&env.callbacks.on_dispatch),
+                cx,
+            )
+        }
+
+        UiNode::Select {
+            id,
+            icon,
+            selected,
+            options,
+            placeholder,
+            width,
+            disabled,
+            binding,
+            on_change,
+        } => {
+            let live_selected =
+                resolve_bound_string(&env.surface.surface_states, binding.as_ref(), selected);
+            let live_opts =
+                resolve_bound_options(&env.surface.surface_states, binding.as_ref(), options);
+            let is_open = env.surface.open_select_id.as_deref() == Some(id.as_str());
+            render_select(
+                id,
+                *icon,
+                &live_selected,
+                live_opts,
+                placeholder.as_deref(),
+                *width,
+                *disabled,
+                is_open,
+                on_change.clone(),
+                Rc::clone(&env.callbacks.on_select_open),
+                Rc::clone(&env.callbacks.on_dispatch),
+                cx,
+            )
         }
 
         UiNode::Input { id, .. } => {
@@ -1062,6 +1274,8 @@ pub fn render_ui_node(node: &UiNode, env: &UiRenderEnv<'_>, cx: &App) -> AnyElem
             .size(px(size.max(10.0)))
             .text_color(map_tone(*tone, cx))
             .into_any_element(),
+
+        UiNode::SvgIcon { svg, size, tone } => render_svg_icon_node(svg, *size, *tone, cx),
 
         UiNode::Divider => div()
             .w_full()
@@ -1160,6 +1374,55 @@ pub fn render_ui_node(node: &UiNode, env: &UiRenderEnv<'_>, cx: &App) -> AnyElem
 
             host_box.into_any_element()
         }
+
+        UiNode::NativeSurface {
+            id,
+            visible,
+            fallback,
+            ..
+        } => {
+            if env.failed_surfaces.contains(id) {
+                if let Some(fb) = fallback {
+                    return render_ui_node(fb, env, cx);
+                }
+                return div()
+                    .flex()
+                    .flex_1()
+                    .size_full()
+                    .items_center()
+                    .justify_center()
+                    .text_xs()
+                    .text_color(muted)
+                    .child("Native surface unavailable")
+                    .into_any_element();
+            }
+
+            if !*visible {
+                return div().w(px(0.0)).h(px(0.0)).into_any_element();
+            }
+
+            let bounds_cell = Rc::clone(&env.surface.surface_bounds);
+            let probe = canvas(
+                move |bounds, _, _| {
+                    bounds_cell.set(Some(bounds));
+                },
+                |_, _, _, _| {},
+            )
+            .size_full();
+
+            div()
+                .id(ElementId::Name(format!("native-surface-{id}").into()))
+                .relative()
+                .flex()
+                .flex_1()
+                .size_full()
+                .min_w(px(0.0))
+                .min_h(px(0.0))
+                .overflow_hidden()
+                .bg(gpui_kit::black())
+                .child(div().absolute().inset_0().child(probe))
+                .into_any_element()
+        }
     }
 }
 
@@ -1168,7 +1431,16 @@ fn resolve_media_surface<'a>(
     source: &MediaSource,
     env: &'a UiRenderEnv<'a>,
 ) -> (Option<PreparedMediaSurface<'a>>, Option<u32>, Option<u32>) {
-    // 1. Dynamically rasterized pure-Rust SVG takes precedence when present for this node/blob.
+    // 1. Transformed raster GPU RenderImage takes top precedence when rotated/flipped.
+    if let Some((render_img, _)) = env.surface.transformed_rasters.get(media_id) {
+        return (
+            Some(PreparedMediaSurface::RenderedSvg(render_img)),
+            None,
+            None,
+        );
+    }
+
+    // 2. Dynamically rasterized pure-Rust SVG takes precedence when present for this node/blob.
     if let Some((render_img, _)) = env.surface.rendered_svgs.get(media_id) {
         return (
             Some(PreparedMediaSurface::RenderedSvg(render_img)),
@@ -1199,6 +1471,13 @@ fn resolve_media_surface<'a>(
             }
         }
         MediaSource::RemoteUrl { url } => {
+            if let Some((render_img, _)) = env.surface.rendered_svgs.get(url) {
+                return (
+                    Some(PreparedMediaSurface::RenderedSvg(render_img)),
+                    None,
+                    None,
+                );
+            }
             if let Some((img, w, h)) = env.surface.remote_images.get(url) {
                 (Some(PreparedMediaSurface::Raster(img)), Some(*w), Some(*h))
             } else {

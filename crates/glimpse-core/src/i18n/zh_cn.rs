@@ -203,4 +203,6 @@ pub(super) const ZH_CN: Strings = Strings {
     pm_batch_progress: "正在安装",
     pm_toast_core_installed: "官方基础套件已安装完成",
     fallback_find_plugin: "安装对应插件",
+    toast_saved: "已保存",
+    toast_save_failed: "保存失败：",
 };

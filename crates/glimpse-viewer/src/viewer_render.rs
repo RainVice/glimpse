@@ -33,6 +33,10 @@ use crate::{
     ui_runtime::{
         RenderEmbeddedFn, UiRenderCallbacks, UiRenderEnv, active_accent_colors,
         active_toggle_variant,
+        controls::{
+            render_custom_svg_icon, render_select, resolve_bound_bool, resolve_bound_icon,
+            resolve_bound_options, resolve_bound_string,
+        },
         error_panel::{ErrorPanelProps, render_error_panel},
         islands_primary_variant, map_icon, map_tone,
         media_stage::{MediaStageCallbacks, render_lightbox_overlay},
@@ -385,18 +389,69 @@ impl GlimpseViewer {
             HeaderItem::Button {
                 id,
                 icon,
+                custom_svg,
                 label,
                 tooltip,
                 active,
                 primary,
                 disabled,
+                binding,
                 action,
             } => {
-                // Dynamically hydrate live host toggle states (overriding initial plugin `active`
-                // flag so Fit Width / Fit Page / Word Wrap / Minimap deactivate cleanly when changed).
+                // Dynamically hydrate live host toggle states & SurfaceBindings.
+                let surf = self.surface_for(is_embedded);
                 let live_active = self
                     .is_action_live_active(action, is_embedded)
-                    .unwrap_or(*active);
+                    .unwrap_or_else(|| {
+                        resolve_bound_bool(&surf.surface_states, binding.as_ref(), *active)
+                    });
+                let live_icon = resolve_bound_icon(&surf.surface_states, binding.as_ref(), *icon);
+
+                if let Some(svg_raw) = custom_svg.as_deref() {
+                    let (_, accent_fg, accent_bg) = active_accent_colors(cx);
+                    let text_col = if *primary || live_active {
+                        accent_fg
+                    } else {
+                        cx.theme().foreground
+                    };
+                    let bg_col = if *primary || live_active {
+                        accent_bg
+                    } else {
+                        gpui_kit::transparent_black()
+                    };
+                    let hover_bg = cx.theme().secondary.opacity(0.75);
+                    let mut el = div()
+                        .id(ElementId::Name(format!("hdr-item-{id}").into()))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(5.0))
+                        .h(px(26.0))
+                        .px(px(7.0))
+                        .rounded_md()
+                        .bg(bg_col)
+                        .text_xs()
+                        .text_color(text_col)
+                        .flex_shrink_0();
+                    if let Some(svg_el) = render_custom_svg_icon(svg_raw, 14.0, text_col, cx) {
+                        el = el.child(svg_el);
+                    }
+                    if let Some(lbl) = label {
+                        el = el.child(lbl.clone());
+                    }
+                    if *disabled {
+                        el = el.opacity(0.45);
+                    } else {
+                        let target = action.clone();
+                        el = el.cursor_pointer().hover(move |s| s.bg(hover_bg)).on_click(
+                            cx.listener(move |this, _, window, cx| {
+                                this.dispatch_event(target.clone(), is_embedded, window, cx);
+                            }),
+                        );
+                    }
+                    return el.into_any_element();
+                }
+
                 let variant = if *primary {
                     islands_primary_variant(cx)
                 } else {
@@ -405,8 +460,8 @@ impl GlimpseViewer {
                 let mut btn = Button::new(ElementId::Name(format!("hdr-item-{id}").into()))
                     .with_variant(variant)
                     .compact();
-                if let Some(tok) = icon {
-                    btn = btn.icon(map_icon(*tok));
+                if let Some(tok) = live_icon {
+                    btn = btn.icon(map_icon(tok));
                 }
                 if let Some(lbl) = label {
                     btn = btn.label(lbl.clone());
@@ -587,6 +642,52 @@ impl GlimpseViewer {
                     .into_any_element()
             }
 
+            HeaderItem::Select {
+                id,
+                icon,
+                selected,
+                options,
+                placeholder,
+                binding,
+                on_change,
+                ..
+            } => {
+                let surf = self.surface_for(is_embedded);
+                let live_selected =
+                    resolve_bound_string(&surf.surface_states, binding.as_ref(), selected);
+                let live_opts =
+                    resolve_bound_options(&surf.surface_states, binding.as_ref(), options);
+                let select_key = format!("hdr-{id}");
+                let is_open = surf.open_select_id.as_deref() == Some(select_key.as_str());
+                let entity_open = cx.entity().clone();
+                let entity_disp = cx.entity().clone();
+                render_select(
+                    &select_key,
+                    *icon,
+                    &live_selected,
+                    live_opts,
+                    placeholder.as_deref(),
+                    None,
+                    false,
+                    is_open,
+                    on_change.clone(),
+                    Rc::new(move |sid, cur, opts, tgt, window, cx| {
+                        entity_open.update(cx, |this, cx| {
+                            this.handle_select_open(is_embedded, sid, cur, opts, tgt, window, cx);
+                        });
+                    }),
+                    Rc::new(move |target, window, cx| {
+                        entity_disp.update(cx, |this, cx| {
+                            if let Some(sf) = this.surface_mut_for(is_embedded) {
+                                sf.open_select_id = None;
+                            }
+                            this.dispatch_event(target, is_embedded, window, cx);
+                        });
+                    }),
+                    cx,
+                )
+            }
+
             HeaderItem::Divider => div()
                 .w(px(1.0))
                 .h(px(18.0))
@@ -615,12 +716,44 @@ impl GlimpseViewer {
                     .unwrap_or(false),
             ),
             EventTarget::Host {
+                effect: HostEffect::MediaFlipH { media_id },
+            } => Some(
+                self.surface_for(is_embedded)
+                    .media_transforms
+                    .get(media_id)
+                    .is_some_and(|t| t.flip_h),
+            ),
+            EventTarget::Host {
+                effect: HostEffect::MediaFlipV { media_id },
+            } => Some(
+                self.surface_for(is_embedded)
+                    .media_transforms
+                    .get(media_id)
+                    .is_some_and(|t| t.flip_v),
+            ),
+            EventTarget::Host {
+                effect: HostEffect::MediaZoomOneToOne { media_id },
+            } => Some(
+                self.surface_for(is_embedded)
+                    .media_stages
+                    .get(media_id)
+                    .is_some_and(|s| s.is_one_to_one()),
+            ),
+            EventTarget::Host {
                 effect: HostEffect::PageFlowSetFit { flow_id, mode },
             } => Some(
                 self.surface_for(is_embedded)
                     .page_flows
                     .get(flow_id)
                     .is_some_and(|st| st.effective_fit() == *mode),
+            ),
+            EventTarget::Host {
+                effect: HostEffect::PageFlowToggleDualPage { flow_id },
+            } => Some(
+                self.surface_for(is_embedded)
+                    .page_flows
+                    .get(flow_id)
+                    .is_some_and(|st| st.dual_page),
             ),
             EventTarget::Contributor {
                 plugin_id,
@@ -1589,11 +1722,16 @@ impl GlimpseViewer {
         let e_pfs = entity.clone();
         let e_pfd = entity.clone();
         let e_pfm = entity.clone();
-        let e_pfu = entity;
+        let e_pfu = entity.clone();
+        let e_sld = entity.clone();
+        let e_sel = entity;
 
         UiRenderCallbacks {
             on_dispatch: Rc::new(move |target, window, cx| {
                 e_disp.update(cx, |this, cx| {
+                    if let Some(sf) = this.surface_mut_for(is_embedded) {
+                        sf.open_select_id = None;
+                    }
                     this.dispatch_event(target, is_embedded, window, cx);
                 });
             }),
@@ -1698,6 +1836,32 @@ impl GlimpseViewer {
                     this.end_all_page_flow_drags(cx);
                 });
             }),
+            on_slider_event: Rc::new(move |slider_id, val, commit, target, window, cx| {
+                e_sld.update(cx, |this, cx| {
+                    this.handle_slider_event(
+                        is_embedded,
+                        slider_id,
+                        val,
+                        commit,
+                        target,
+                        window,
+                        cx,
+                    );
+                });
+            }),
+            on_select_open: Rc::new(move |select_id, selected, opts, target, window, cx| {
+                e_sel.update(cx, |this, cx| {
+                    this.handle_select_open(
+                        is_embedded,
+                        select_id,
+                        selected,
+                        opts,
+                        target,
+                        window,
+                        cx,
+                    );
+                });
+            }),
         }
     }
 
@@ -1722,6 +1886,7 @@ impl GlimpseViewer {
             webview_supported: NativeWebViewHost::is_supported(),
             webview_error: self.webview.last_error(),
             webview_visible: self.webview.is_visible(),
+            failed_surfaces: self.native_surface.failed_ids(),
             callbacks,
             render_embedded,
             active_embedded_slot,
@@ -2356,8 +2521,8 @@ impl Render for GlimpseViewer {
             return div().size_full().into_any_element();
         }
 
-        // Rasterize any pure-Rust SVGs at exact zoom × DPI and sync page flows / thumbnails.
-        self.ensure_svgs_rasterized(window, cx);
+        // Prepare pure-Rust SVGs & transformed raster images at exact zoom × DPI, and sync page flows.
+        self.ensure_media_surfaces_prepared(window, cx);
         self.sync_page_flows(window);
 
         // Zero-flash post-present reveal on Windows (alpha=0 -> Frame 1 presented -> alpha=255).
@@ -2413,6 +2578,18 @@ impl Render for GlimpseViewer {
             .on_action(cx.listener(Self::on_zoom_in))
             .on_action(cx.listener(Self::on_zoom_out))
             .on_action(cx.listener(Self::on_zoom_reset))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    let mut closed = this.surface.open_select_id.take().is_some();
+                    if let Some(emb) = &mut this.embedded {
+                        closed |= emb.surface.open_select_id.take().is_some();
+                    }
+                    if closed {
+                        cx.notify();
+                    }
+                }),
+            )
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
                 let left_pressed = ev.pressed_button == Some(MouseButton::Left);
                 if let Some(resize) = &this.active_resize {
@@ -2430,7 +2607,18 @@ impl Render for GlimpseViewer {
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
-                    if this.active_resize.take().is_some() {
+                    let mut changed = this.active_resize.take().is_some();
+                    if !this.surface.slider_drags.is_empty() {
+                        this.surface.slider_drags.clear();
+                        changed = true;
+                    }
+                    if let Some(emb) = &mut this.embedded
+                        && !emb.surface.slider_drags.is_empty()
+                    {
+                        emb.surface.slider_drags.clear();
+                        changed = true;
+                    }
+                    if changed {
                         cx.notify();
                     }
                     this.end_all_page_flow_drags(cx);

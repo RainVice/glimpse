@@ -157,8 +157,46 @@ pub trait PlatformBridge: Send + Sync {
     /// Toggles always-on-top z-order without stealing focus.
     fn set_overlay_topmost(&self, _raw_handle: isize, _topmost: bool) {}
 
+    /// Opens the OS native Save File dialog (`IFileSaveDialog` on Windows, native Save Panel on
+    /// macOS) and returns the destination path, or `Ok(None)` if the user cancelled.
+    fn pick_save_file_path(
+        &self,
+        _owner_handle: isize,
+        _suggested_name: &str,
+    ) -> Result<Option<PathBuf>> {
+        Ok(None)
+    }
+
+    /// Displays an OS-native popup menu at the current pointer position so dropdown controls stay
+    /// visible above hardware-accelerated `WS_CHILD` / `NSView` surfaces. Returns `Some(index)`
+    /// when selected, or `None` when cancelled/unsupported.
+    fn show_popup_menu(&self, _owner_handle: isize, _items: &[(String, bool)]) -> Option<usize> {
+        None
+    }
+
     /// Synchronizes OS window chrome/DWM dark mode (e.g. Windows 11 Mica/border dark tint).
     fn set_overlay_dark_mode(&self, _raw_handle: isize, _dark: bool) {}
+}
+
+/// Strips directory separators, NULs, and OS-disallowed characters from a suggested save filename.
+pub fn sanitize_suggested_filename(name: &str) -> String {
+    let base = Path::new(name)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(name)
+        .trim();
+    let cleaned: String = base
+        .chars()
+        .filter(|&c| {
+            !c.is_control() && !matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches('.');
+    if trimmed.is_empty() {
+        "untitled".to_string()
+    } else {
+        trimmed.to_string()
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -222,4 +260,16 @@ mod unsupported {
 #[cfg(not(any(target_os = "windows", target_os = "macos")))]
 pub fn native_platform() -> unsupported::UnsupportedPlatform {
     unsupported::UnsupportedPlatform
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitizes_suggested_filenames_safely() {
+        assert_eq!(sanitize_suggested_filename("cover.jpg"), "cover.jpg");
+        assert_eq!(sanitize_suggested_filename("../../evil/a:b?.png"), "ab.png");
+        assert_eq!(sanitize_suggested_filename("   ...  "), "untitled");
+    }
 }

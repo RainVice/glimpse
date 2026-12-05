@@ -17,9 +17,9 @@ Glimpse v2 uses a strict **3-process true microkernel architecture** with **0 fo
 ### Hard Rules
 1. **`glimpse-viewer` MUST remain 100% format-blind (0 format views, 0 plugin hardcoding)**:
    - **NEVER** add format-specific view modules (`markdown_view`, `pdf_view`, `image_view`, `folder_view`, `archive_view`, `table_view`, `audio_view`, `font_view`, `html_view`) or format-specific IR/branches (`if is_markdown`, `PluginKind`, `dev.glimpse.*` checks) inside `RainVice/glimpse`.
-   - All plugins emit declarative GPUI `PluginView` trees built from the frozen generic `UiNode` vocabulary (`Stack`, `Scroll`, `Split`, `Tabs`, `Text`, `RichText`, `VirtualText`, `VirtualList`, `DataGrid`, `MediaStage`, `VectorCanvas`, `Button`, `Input`, `Badge`, `Icon`, `Divider`, `EmbeddedPreview`, `WebFrame`) plus standardized Chrome slots (`header_items`, `status_items`, `left_sidebar`, `inspector_sections`, `context_menu`).
-   - Cross-plugin capabilities (`text.highlight`, `text.detect_language`, `text.transform`, `chrome.contribute`, `inspector.extract`, plus arbitrary third-party capability names) are invoked exclusively via the C-ABI v2 `HostVTable` Capability Bus (max recursion depth 4, cycle detection).
-   - Syntax highlighting (`two-face` / `syntect`) lives completely outside the core repository as an independent official plugin (`dev.glimpse.highlight` in `RainVice/glimpse-plugin`), selectable at install time and uninstallable in the unified plugins folder.
+    - All plugins emit declarative GPUI `PluginView` trees built from the frozen generic `UiNode` vocabulary (`Stack`, `Scroll`, `Split`, `Tabs`, `Text`, `DynamicText`, `RichText`, `VirtualText`, `VirtualList`, `DataGrid`, `MediaStage`, `PageFlow`, `VectorCanvas`, `Button`, `Slider`, `Toggle`, `Select`, `Input`, `Badge`, `Icon`, `SvgIcon`, `Divider`, `EmbeddedPreview`, `WebFrame`, `NativeSurface`) plus standardized Chrome slots (`header_items`, `status_items`, `left_sidebar`, `inspector_sections`, `context_menu`) and `SurfaceBinding` live state syncing.
+    - Cross-plugin capabilities (`text.highlight`, `text.detect_language`, `text.transform`, `chrome.contribute`, `inspector.extract`, plus arbitrary third-party capability names) are invoked exclusively via the C-ABI v2 `HostVTable` Capability Bus (max recursion depth 4, cycle detection).
+    - Syntax highlighting (`two-face` / `syntect`) lives completely outside the core repository as an independent official plugin (`dev.glimpse.highlight` in `RainVice/glimpse-plugin`), selectable at install time and uninstallable in the unified plugins folder.
 2. **`glimpse-daemon` MUST remain ultra-slim**:
    - **STRICTLY ZERO** dependency on `gpui-kit`, `glimpse-plugin`, `wasmi`, `zip`, `libloading`, or any decoder/highlighter crate.
    - Shared lightweight path/config utilities (e.g. `default_plugins_dir()`) belong in `glimpse-core`.
@@ -27,7 +27,7 @@ Glimpse v2 uses a strict **3-process true microkernel architecture** with **0 fo
 3. **`glimpse-viewer` MUST use `gpui-fast` (NEVER `gpui-pre`), stay slim (no `wasmi`/`libloading`), evict GPUI image assets, AND embed its Windows `RT_MANIFEST`**:
    - Workspace `Cargo.toml` MUST keep `gpui-kit = { ..., default-features = false, features = ["gpui-fast", "component", "assets", "x11", "web-threads"] }`.
    - `glimpse-viewer/Cargo.toml` MUST depend on `glimpse-plugin = { path = "../glimpse-plugin", default-features = false }` (installer-only) so `wasmi`, `libloading`, and `glimpse-plugin-sdk` are NEVER linked into `glimpse-viewer.exe`.
-   - Always call `release_surface_images(window, cx)` (`cx.drop_image` + `window.drop_image` on SVG `RenderImage`) before resetting `ViewSurfaceState` on switch/hide so GPUI never leaks decoded RGBA buffers or GPU sprite-atlas textures.
+   - Always call `release_surface_images(window, cx)` (`cx.drop_image` + `window.drop_image` on SVG & transformed raster `RenderImage`s) before resetting `ViewSurfaceState` on switch/hide so GPUI never leaks decoded RGBA buffers or GPU sprite-atlas textures.
    - `gpui-kit` enables `gpui-fast/windows-manifest-provided-by-host`, so **`crates/glimpse-viewer/build.rs` MUST always embed `resources/windows/glimpse-viewer.manifest.xml` declaring `Microsoft.Windows.Common-Controls` `6.0.0.0`** (plus `PerMonitorV2` DPI & `SegmentHeap`).
    - While hidden (`!self.visible`) and not awaiting idle exit (`idle_exit_secs == 0`) or WebView reaping, the UI maintenance loop MUST park indefinitely on `AsyncWakeSignal` — **zero periodic timers, zero wakeups, 0% CPU**.
    - Call `native_platform().trim_working_set()` after hiding completes, after hidden pre-warm settles, and whenever an idle WebView is reaped.
@@ -57,15 +57,21 @@ Glimpse v2 uses a strict **3-process true microkernel architecture** with **0 fo
 
 ---
 
-## 3. Native GPUI `MediaStage` & Optional Generic `WebFrame`
+## 3. Native GPUI `MediaStage`, Generic `NativeSurface` & Optional `WebFrame`
 
 1. **Default 0 WebView**:
-   - All normal plugins render 100% natively in GPUI (`MediaStage`, `RichText`, `DataGrid`, `VirtualList`, `VirtualText`, `VectorCanvas`) with 0 WebView processes and millisecond startup.
-   - Simple SVGs rendered via `UiNode::MediaStage` use `gpui-fast`'s built-in pure-Rust `cx.svg_renderer().parse_svg(...)` + dynamic zoom×DPI `render_parsed` (capped at 4096px) with immediate `window.drop_image` eviction and 90° rotation (`wrap_rotated_svg`).
-2. **Optional Generic `UiNode::WebFrame`**:
-   - Created lazily ONLY when a plugin emits `UiNode::WebFrame` (e.g. full `.html` web pages or complex `<foreignObject>`/`var(--)` SVGs) and automatically reaped after 60 seconds idle + `trim_working_set()`.
+   - All normal plugins render 100% natively in GPUI (`MediaStage`, `PageFlow`, `RichText`, `DataGrid`, `VirtualList`, `VirtualText`, `VectorCanvas`, `Slider`, `Toggle`, `Select`, `DynamicText`, `SvgIcon`) with 0 WebView processes and millisecond startup.
+   - Both raster images and pure-Rust SVGs rendered via `UiNode::MediaStage` support full dihedral $D_4$ transforms (`MediaRotateCw`, `MediaRotateCcw`, `MediaFlipH`, `MediaFlipV`) + 1:1 native zoom toggle (`MediaZoomOneToOne`) with immediate `window.drop_image` GPU eviction (`wrap_transformed_svg` + `transform_render_image`).
+   - `UiNode::PageFlow` supports single-page flow and side-by-side dual-page spread (`PageFlowToggleDualPage`) while preserving 2D cursor-anchored zoom, drag-pan, and thumbnail sync.
+2. **Engine-Blind Generic `UiNode::NativeSurface` (`glimpse_surface_v1`)**:
+   - `crates/glimpse-viewer/src/native_surface.rs` MUST stay **100% codec-blind and engine-blind** (zero `mpv`, FFmpeg, media-format, or player UI code in `RainVice/glimpse`). It only allocates an OS child container (`WS_CHILD` HWND / child `NSView` / `0` for headless audio), loads the plugin's `glimpse_surface_*` symbols via OS dynamic loading, forwards resize/commands, and polls generic `SurfaceStateSnapshot` JSON for `SurfaceBinding` controls.
+   - **Strict Unload Rule**: `hide_overlay` (`dismiss_or_hide`), `ReleaseWorkers`, `ReloadPlugins`, idle exit, and `Quit` MUST immediately call `native_surface.destroy_all()` (destroying active instances, OS child views, AND unloading cached DLL/dylib handles via `FreeLibrary` / `dlclose`) so background audio stops instantaneously and Windows plugin updates/uninstalls NEVER hit file locks.
+   - If `glimpse_surface_create` fails (e.g. missing native runtime library), `NativeSurfaceHost` automatically activates the declarative `UiNode::NativeSurface.fallback` subtree.
+3. **Optional Generic `UiNode::WebFrame` & Bidirectional IPC**:
+   - Created lazily ONLY when a plugin emits `UiNode::WebFrame` (e.g. `.html` pages, WebGL 3D scenes, or `NativeSurface` fallback) and automatically reaped after 60 seconds idle + `trim_working_set()`.
    - Zero-flash reveal: created/navigated strictly hidden with background matched pixel-for-pixel to the GPUI stage; reveals on `glimpse:ready` IPC (when `wait_ipc_ready == true`) or `PageLoadEvent::Finished` (with a 260ms safety fallback).
-3. **UTF-8 Safe SVG Parsing (`glimpse-core::parse_svg_dimensions`)**:
+   - Injects `window.glimpse.emit(eventId, payload)` so embedded pages/3D canvases can send events back to plugin `Dispatch` or built-in host helpers (`__save_base64__` → native Save File dialog, `__copy_text__`).
+4. **UTF-8 Safe SVG Parsing (`glimpse-core::parse_svg_dimensions`)**:
    - Always use `from_utf8_lossy` or char-boundary clamping and parse strictly within the root `<svg ...>` tag.
 
 ---

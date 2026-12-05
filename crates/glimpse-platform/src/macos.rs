@@ -64,4 +64,28 @@ impl PlatformBridge for MacOsPlatform {
         );
         let _ = Command::new("osascript").args(["-e", &script]).spawn();
     }
+
+    fn pick_save_file_path(
+        &self,
+        _owner_handle: isize,
+        suggested_name: &str,
+    ) -> Result<Option<std::path::PathBuf>> {
+        let clean = crate::sanitize_suggested_filename(suggested_name);
+        let esc = clean.replace('\\', "\\\\").replace('"', "\\\"");
+        let script = format!("POSIX path of (choose file name default name \"{esc}\")");
+        let output = Command::new("osascript").args(["-e", &script]).output()?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            if stderr.contains("(-128)") || stderr.contains("User canceled") {
+                return Ok(None);
+            }
+            anyhow::bail!("macOS save dialog failed: {}", stderr.trim());
+        }
+        let chosen = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if chosen.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(std::path::PathBuf::from(chosen)))
+        }
+    }
 }

@@ -178,6 +178,100 @@ impl PlatformBridge for WindowsPlatform {
         overlay::set_overlay_topmost(raw_handle, topmost);
     }
 
+    fn pick_save_file_path(
+        &self,
+        owner_handle: isize,
+        suggested_name: &str,
+    ) -> Result<Option<std::path::PathBuf>> {
+        use windows::Win32::{
+            Foundation::{ERROR_CANCELLED, HWND},
+            System::Com::{
+                CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
+                CoTaskMemFree, CoUninitialize,
+            },
+            UI::Shell::{
+                FOS_FORCEFILESYSTEM, FOS_OVERWRITEPROMPT, FileSaveDialog, IFileSaveDialog,
+                SIGDN_FILESYSPATH,
+            },
+        };
+
+        struct ComGuard(bool);
+        impl Drop for ComGuard {
+            fn drop(&mut self) {
+                if self.0 {
+                    // SAFETY: Balanced with CoInitializeEx on the same thread.
+                    unsafe { CoUninitialize() };
+                }
+            }
+        }
+
+        let _com = ComGuard(unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok());
+        let dialog: IFileSaveDialog =
+            unsafe { CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER) }?;
+        let opts = unsafe { dialog.GetOptions()? };
+        unsafe { dialog.SetOptions(opts | FOS_OVERWRITEPROMPT | FOS_FORCEFILESYSTEM)? };
+
+        let clean_name = crate::sanitize_suggested_filename(suggested_name);
+        let wide_name = HSTRING::from(clean_name);
+        unsafe { dialog.SetFileName(&wide_name)? };
+
+        let owner = (owner_handle != 0).then(|| HWND(owner_handle as *mut core::ffi::c_void));
+        match unsafe { dialog.Show(owner) } {
+            Ok(()) => {}
+            Err(err) if err.code() == ERROR_CANCELLED.to_hresult() => return Ok(None),
+            Err(err) => return Err(err.into()),
+        }
+
+        let item = unsafe { dialog.GetResult()? };
+        let pwstr = unsafe { item.GetDisplayName(SIGDN_FILESYSPATH)? };
+        let path_str = unsafe { pwstr.to_string() };
+        unsafe { CoTaskMemFree(Some(pwstr.0 as *const core::ffi::c_void)) };
+        Ok(Some(std::path::PathBuf::from(path_str?)))
+    }
+
+    fn show_popup_menu(&self, owner_handle: isize, items: &[(String, bool)]) -> Option<usize> {
+        use windows::Win32::{
+            Foundation::{HWND, POINT},
+            UI::WindowsAndMessaging::{
+                AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, MF_CHECKED, MF_STRING,
+                TPM_LEFTBUTTON, TPM_NONOTIFY, TPM_RETURNCMD, TrackPopupMenuEx,
+            },
+        };
+
+        if items.is_empty() || owner_handle == 0 {
+            return None;
+        }
+        let hmenu = unsafe { CreatePopupMenu().ok()? };
+        for (idx, (label, checked)) in items.iter().enumerate() {
+            let flags = if *checked {
+                MF_STRING | MF_CHECKED
+            } else {
+                MF_STRING
+            };
+            let wide = HSTRING::from(label.as_str());
+            let _ = unsafe { AppendMenuW(hmenu, flags, idx + 1, &wide) };
+        }
+        let mut pt = POINT::default();
+        let _ = unsafe { GetCursorPos(&mut pt) };
+        let hwnd = HWND(owner_handle as *mut core::ffi::c_void);
+        let chosen = unsafe {
+            TrackPopupMenuEx(
+                hmenu,
+                (TPM_RETURNCMD | TPM_NONOTIFY | TPM_LEFTBUTTON).0,
+                pt.x,
+                pt.y,
+                hwnd,
+                None,
+            )
+        };
+        let _ = unsafe { DestroyMenu(hmenu) };
+        if chosen.0 > 0 {
+            Some((chosen.0 as usize).saturating_sub(1))
+        } else {
+            None
+        }
+    }
+
     fn set_overlay_dark_mode(&self, raw_handle: isize, dark: bool) {
         overlay::set_overlay_dark_mode(raw_handle, dark);
     }

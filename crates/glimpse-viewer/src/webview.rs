@@ -64,9 +64,32 @@ mod local_protocol {
         }
     }
 
+    /// Maximum payload size accepted from `window.glimpse.emit(...)` (16 MiB, e.g. 4K PNG screenshot).
+    pub const MAX_WEBVIEW_IPC_BYTES: usize = 16 * 1024 * 1024;
+    pub const WEBVIEW_EMIT_PREFIX: &str = "glimpse:emit:";
+
+    /// Parses a `glimpse:emit:<json>` IPC message sent via `window.glimpse.emit(eventId, payload)`.
+    pub fn parse_webview_ipc_emit(body: &str) -> Option<(String, Option<String>)> {
+        if body.len() > MAX_WEBVIEW_IPC_BYTES {
+            return None;
+        }
+        let json_str = body.strip_prefix(WEBVIEW_EMIT_PREFIX)?;
+        let val: serde_json::Value = serde_json::from_str(json_str).ok()?;
+        let event_id = val.get("event_id")?.as_str()?.trim();
+        if event_id.is_empty() || event_id.len() > 128 {
+            return None;
+        }
+        let payload = val.get("payload").and_then(|p| match p {
+            serde_json::Value::Null => None,
+            serde_json::Value::String(s) => Some(s.clone()),
+            other => Some(other.to_string()),
+        });
+        Some((event_id.to_string(), payload))
+    }
+
     pub fn inject_local_bridge_script(html: &str, gen_id: u64) -> String {
         let snippet = format!(
-            r#"<script>window.__GLIMPSE_TARGET_URL__="/target?v={gen_id}";window.__GLIMPSE_BASE_URL__="/sibling/";</script>"#
+            r#"<script>window.__GLIMPSE_TARGET_URL__="/target?v={gen_id}";window.__GLIMPSE_BASE_URL__="/sibling/";window.glimpse={{emit:function(e,p){{try{{window.ipc&&window.ipc.postMessage("{WEBVIEW_EMIT_PREFIX}"+JSON.stringify({{event_id:String(e),payload:p==null?null:String(p)}}));}}catch(_){{}}}}}};</script>"#
         );
         if let Some(pos) = html.find("<head>") {
             let insert_at = pos + "<head>".len();
@@ -331,6 +354,7 @@ mod local_protocol {
 mod native {
     use std::{
         borrow::Cow,
+        collections::VecDeque,
         path::{Path, PathBuf},
         sync::{
             Arc, Mutex,
@@ -349,11 +373,14 @@ mod native {
 
     use super::{
         WebViewTarget,
-        local_protocol::{handle_local_request, inject_local_bridge_script},
+        local_protocol::{
+            handle_local_request, inject_local_bridge_script, parse_webview_ipc_emit,
+        },
     };
 
     /// Safety cap before revealing a hidden WebView even if an IPC/navigation callback never fires.
     const WEBVIEW_REVEAL_FALLBACK: Duration = Duration::from_millis(260);
+    const MAX_QUEUED_IPC_EVENTS: usize = 64;
     const LOCAL_SCHEME: &str = "glimpse-local";
 
     fn local_page_url(gen_id: u64) -> String {
@@ -384,6 +411,7 @@ mod native {
         pending_reveal_since: Option<Instant>,
         shared_html: Arc<Mutex<String>>,
         shared_asset: Arc<Mutex<Option<PathBuf>>>,
+        pending_events: Arc<Mutex<VecDeque<(String, Option<String>)>>>,
     }
 
     impl NativeWebViewHost {
@@ -409,6 +437,7 @@ mod native {
                 pending_reveal_since: None,
                 shared_html: Arc::new(Mutex::new(String::new())),
                 shared_asset: Arc::new(Mutex::new(None)),
+                pending_events: Arc::new(Mutex::new(VecDeque::new())),
             }
         }
 
@@ -434,6 +463,14 @@ mod native {
             self.webview.is_some()
         }
 
+        /// Drains pending events emitted from the WebView via `window.glimpse.emit(eventId, payload)`.
+        pub fn drain_events(&self) -> Vec<(String, Option<String>)> {
+            let Ok(mut guard) = self.pending_events.lock() else {
+                return Vec::new();
+            };
+            guard.drain(..).collect()
+        }
+
         /// Executes a short JavaScript snippet in the active embedded WebView (no-op when hidden).
         pub fn eval_script(&self, script: &str) {
             if let Some(wv) = &self.webview
@@ -454,6 +491,9 @@ mod native {
             }
             if let Ok(mut guard) = self.shared_asset.lock() {
                 *guard = None;
+            }
+            if let Ok(mut guard) = self.pending_events.lock() {
+                guard.clear();
             }
             self.last_asset_path = None;
             if let Some(wv) = &self.webview
@@ -488,6 +528,9 @@ mod native {
             }
             if let Ok(mut guard) = self.shared_asset.lock() {
                 *guard = None;
+            }
+            if let Ok(mut guard) = self.pending_events.lock() {
+                guard.clear();
             }
             self.webview = None;
             self.visible = false;
@@ -553,6 +596,9 @@ mod native {
                         let _ = wv.set_visible(false);
                         self.visible = false;
                     }
+                    if let Ok(mut guard) = self.pending_events.lock() {
+                        guard.clear();
+                    }
                     let gen_id = self.load_gen.fetch_add(1, Ordering::AcqRel) + 1;
                     self.expecting_content.store(true, Ordering::Release);
                     self.awaiting_ipc_ready.store(wait_ipc, Ordering::Release);
@@ -602,6 +648,7 @@ mod native {
             let load_ipc = Arc::clone(&self.load_gen);
             let ready_ipc = Arc::clone(&self.ready_gen);
             let exp_ipc = Arc::clone(&self.expecting_content);
+            let events_ipc = Arc::clone(&self.pending_events);
 
             let load_nav = Arc::clone(&self.load_gen);
             let ready_nav = Arc::clone(&self.ready_gen);
@@ -651,9 +698,19 @@ mod native {
                         .unwrap_or_else(|_| Response::new(Cow::Borrowed(&[][..])))
                 })
                 .with_ipc_handler(move |req| {
-                    if req.body().as_str() == "glimpse:ready" && exp_ipc.load(Ordering::Acquire) {
-                        let cur_gen = load_ipc.load(Ordering::Acquire);
-                        ready_ipc.store(cur_gen, Ordering::Release);
+                    let body = req.body().as_str();
+                    if body == "glimpse:ready" {
+                        if exp_ipc.load(Ordering::Acquire) {
+                            let cur_gen = load_ipc.load(Ordering::Acquire);
+                            ready_ipc.store(cur_gen, Ordering::Release);
+                        }
+                    } else if let Some(ev) = parse_webview_ipc_emit(body)
+                        && let Ok(mut queue) = events_ipc.lock()
+                    {
+                        if queue.len() >= MAX_QUEUED_IPC_EVENTS {
+                            queue.pop_front();
+                        }
+                        queue.push_back(ev);
                     }
                 })
                 .with_on_page_load_handler(move |event, _url| {
@@ -771,6 +828,10 @@ mod native {
             false
         }
 
+        pub fn drain_events(&self) -> Vec<(String, Option<String>)> {
+            Vec::new()
+        }
+
         pub fn eval_script(&self, _script: &str) {}
 
         pub fn hide(&mut self) {}
@@ -791,6 +852,45 @@ mod native {
         ) {
         }
     }
+}
+
+/// Zero-dependency RFC 4648 Base64 decoder used for `__save_base64__` WebView screenshot exports.
+pub fn decode_base64(input: &str) -> Option<Vec<u8>> {
+    let raw = input.split_once(",").map_or(input, |(_, b64)| b64);
+    let mut vals = Vec::with_capacity(raw.len());
+    let mut padding = 0usize;
+    for b in raw.bytes() {
+        match b {
+            b'A'..=b'Z' => vals.push(b - b'A'),
+            b'a'..=b'z' => vals.push(b - b'a' + 26),
+            b'0'..=b'9' => vals.push(b - b'0' + 52),
+            b'+' | b'-' => vals.push(62),
+            b'/' | b'_' => vals.push(63),
+            b'=' => {
+                padding += 1;
+                vals.push(0);
+            }
+            b' ' | b'\n' | b'\r' | b'\t' => continue,
+            _ => return None,
+        }
+    }
+    if !vals.len().is_multiple_of(4) || padding > 2 {
+        return None;
+    }
+    let mut out = Vec::with_capacity((vals.len() / 4) * 3);
+    for chunk in vals.as_chunks::<4>().0 {
+        let n = ((chunk[0] as u32) << 18)
+            | ((chunk[1] as u32) << 12)
+            | ((chunk[2] as u32) << 6)
+            | (chunk[3] as u32);
+        out.push(((n >> 16) & 0xFF) as u8);
+        out.push(((n >> 8) & 0xFF) as u8);
+        out.push((n & 0xFF) as u8);
+    }
+    for _ in 0..padding {
+        out.pop();
+    }
+    Some(out)
 }
 
 #[cfg(any(target_os = "windows", target_os = "macos", test))]
@@ -825,10 +925,10 @@ mod tests {
     use gpui_kit::{Hsla, rgb};
 
     use super::{
-        encode_path_to_file_url, hsla_to_bg_rgba_and_hex,
+        decode_base64, encode_path_to_file_url, hsla_to_bg_rgba_and_hex,
         local_protocol::{
             MAX_RANGE_CHUNK_BYTES, handle_local_request, inject_local_bridge_script,
-            parse_byte_range, resolve_sibling_path,
+            parse_byte_range, parse_webview_ipc_emit, resolve_sibling_path,
         },
     };
 
@@ -914,10 +1014,40 @@ mod tests {
     }
 
     #[test]
-    fn injects_local_bridge_script_into_head_with_cache_buster() {
+    fn injects_local_bridge_script_and_parses_bidirectional_ipc_events() {
         let out = inject_local_bridge_script("<html><head><title>x</title></head></html>", 42);
         assert!(out.contains(r#"window.__GLIMPSE_TARGET_URL__="/target?v=42""#));
         assert!(out.contains(r#"window.__GLIMPSE_BASE_URL__="/sibling/""#));
+        assert!(out.contains("window.glimpse={emit:"));
         assert!(out.starts_with("<html><head><script>"));
+
+        let parsed = parse_webview_ipc_emit(
+            r#"glimpse:emit:{"event_id":"__save_base64__","payload":"{\"name\":\"shot.png\"}"}"#,
+        );
+        assert_eq!(
+            parsed,
+            Some((
+                "__save_base64__".to_string(),
+                Some(r#"{"name":"shot.png"}"#.to_string())
+            ))
+        );
+        assert_eq!(parse_webview_ipc_emit("glimpse:ready"), None);
+        assert_eq!(
+            parse_webview_ipc_emit(r#"glimpse:emit:{"event_id":"   "}"#),
+            None
+        );
+    }
+
+    #[test]
+    fn decodes_standard_and_data_url_base64() {
+        assert_eq!(
+            decode_base64("SGVsbG8h").as_deref(),
+            Some(b"Hello!".as_slice())
+        );
+        assert_eq!(
+            decode_base64("data:image/png;base64,SGVsbG8=").as_deref(),
+            Some(b"Hello".as_slice())
+        );
+        assert_eq!(decode_base64("not!valid!b64"), None);
     }
 }

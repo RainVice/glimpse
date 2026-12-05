@@ -27,6 +27,7 @@ use crate::{
     ipc_queue::{
         AsyncIpcQueue, AsyncWakeSignal, extract_raw_window_handle, resolve_navigation_list,
     },
+    native_surface::NativeSurfaceHost,
     state::{
         GlimpseViewer, GoToLineState, PANE_INSPECTOR, PRELOADER_WORKER_IDLE_SECS,
         PRIMARY_WORKER_IDLE_SECS, SearchState, ViewSurfaceState, ViewerPreferences,
@@ -213,6 +214,7 @@ impl GlimpseViewer {
             },
             prefs,
             webview: NativeWebViewHost::new(),
+            native_surface: NativeSurfaceHost::new(),
             remote_img_tx,
             remote_img_rx,
             hl_tx,
@@ -276,7 +278,7 @@ impl GlimpseViewer {
 
         // 2. Adaptive UI maintenance loop:
         //    - 16ms during active scrolling, WebFrame layout sync, or pending remote/highlight tasks
-        //    - 50ms when stationary on virtualized views (snaps back to 16ms on scroll delta)
+        //    - 50ms when stationary on virtualized views or active NativeSurface polling
         //    - 250ms on static visible views
         //    - 500ms while hidden ONLY when awaiting WebView idle reap or optional idle_exit_secs
         //    - PARKED INDEFINITELY (0 timers, 0% CPU) while hidden in resident standby!
@@ -297,7 +299,9 @@ impl GlimpseViewer {
                     .update_in(cx, |this, window, cx| {
                         this.poll_background_results(cx);
                         this.sync_scroll_visuals(cx);
+                        this.sync_native_surface(window, cx);
                         this.sync_native_webview(window, cx);
+                        this.poll_webview_events(window, cx);
                         if this.webview.reap_if_idle(Duration::from_secs(60)) {
                             native_platform().trim_working_set();
                         }
@@ -341,14 +345,26 @@ impl GlimpseViewer {
                 .as_ref()
                 .is_some_and(|e| e.surface.pending_remote_images > 0);
         let has_webframe = self.active_surface().active_webframe.is_some();
+        let has_pending_surface = self
+            .active_surface()
+            .active_native_surface
+            .as_ref()
+            .is_some_and(|s| {
+                !self.native_surface.is_failed(&s.id) && !self.native_surface.has_live_surface()
+            });
 
         if has_inflight_hl
             || has_pending_remote
             || has_webframe
+            || has_pending_surface
             || self.webview.is_visible()
             || self.webview.is_pending_reveal()
         {
             return Some(Duration::from_millis(16));
+        }
+
+        if let Some(surface_poll) = self.native_surface.poll_interval() {
+            return Some(surface_poll.min(Duration::from_millis(100)));
         }
 
         let has_virtual_scroll = !self.surface.virtual_texts.is_empty()
@@ -373,6 +389,43 @@ impl GlimpseViewer {
 
     pub fn pane_width(&self, id: &str, default_w: f32) -> f32 {
         self.pane_widths.get(id).copied().unwrap_or(default_w)
+    }
+
+    /// Synchronizes the generic `UiNode::NativeSurface` child container & polls live `SurfaceBinding`
+    /// state snapshots. Zero codec/player logic; auto-activates declarative `fallback` on init failure.
+    pub fn sync_native_surface(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if !self.visible || self.surface.lightbox.is_some() {
+            if self.native_surface.has_live_surface() {
+                self.native_surface.destroy_all();
+            }
+            return;
+        }
+
+        let is_embedded = self.embedded.is_some();
+        let active_surf = self.active_surface();
+        let spec = active_surf.active_native_surface.clone();
+        let bounds = active_surf.surface_bounds.get();
+
+        let failed_now = self
+            .native_surface
+            .sync(self.raw_hwnd, window, spec.as_ref(), bounds);
+        if failed_now {
+            if let Some(failed_spec) = spec.as_ref() {
+                self.activate_surface_fallback(is_embedded, &failed_spec.id);
+            }
+            cx.notify();
+            return;
+        }
+
+        if let Some((surf_id, snap)) = self.native_surface.poll_state(false)
+            && let Some(sf) = self.surface_mut_for(is_embedded)
+        {
+            let changed = sf.surface_states.get(&surf_id) != Some(&snap);
+            if changed {
+                sf.surface_states.insert(surf_id, snap);
+                cx.notify();
+            }
+        }
     }
 
     /// Synchronizes the optional on-demand child WebView strictly when the active surface contains
@@ -581,12 +634,14 @@ impl GlimpseViewer {
                 true
             }
             DaemonCommand::ReleaseWorkers => {
+                self.native_surface.destroy_all();
                 self.worker.shutdown();
                 self.preloader_worker.shutdown();
                 self.cache.clear();
                 true
             }
             DaemonCommand::ReloadPlugins => {
+                self.native_surface.destroy_all();
                 self.worker.shutdown();
                 self.preloader_worker.shutdown();
                 self.cache.clear();
@@ -597,6 +652,7 @@ impl GlimpseViewer {
             }
             DaemonCommand::OpenPluginManager { .. } | DaemonCommand::RefreshUpdates => true,
             DaemonCommand::Quit => {
+                self.native_surface.destroy_all();
                 self.worker.shutdown();
                 self.preloader_worker.shutdown();
                 self.webview.destroy();
@@ -626,6 +682,7 @@ impl GlimpseViewer {
                 idle_secs = self.idle_exit_secs,
                 "warm viewer idle timeout reached outside file manager; releasing GPU/UI memory"
             );
+            self.native_surface.destroy_all();
             self.worker.shutdown();
             self.preloader_worker.shutdown();
             self.webview.destroy();
@@ -665,6 +722,7 @@ impl GlimpseViewer {
         let reveal_gen = self.reveal_generation;
         self.pending_hide_gen = None;
 
+        self.native_surface.reset_view_state();
         self.webview.hide();
         self.clear_embedded_slot(Some(window), cx);
         if let Some(pos) = same_dir_index {
@@ -716,6 +774,7 @@ impl GlimpseViewer {
         let reveal_gen = self.reveal_generation;
         self.pending_reveal_gen = None;
 
+        self.native_surface.destroy_all();
         self.webview.hide();
         self.loading_target = None;
         self.clear_embedded_slot(Some(window), cx);

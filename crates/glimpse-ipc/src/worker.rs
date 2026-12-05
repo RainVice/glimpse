@@ -215,6 +215,7 @@ mod tests {
             context: RenderContext {
                 locale: "zh-CN".into(),
                 dark_mode: true,
+                plugin_dir: None,
             },
         };
         let mut buf = Vec::new();
