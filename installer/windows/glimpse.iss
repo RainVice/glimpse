@@ -3,7 +3,7 @@
 ; installs, full Chinese / English / Japanese UI, and selectable core official native plugins.
 
 #ifndef AppVersion
-  #define AppVersion "1.0.0-alpha.3"
+  #define AppVersion "1.0.0-alpha.4"
 #endif
 
 [Setup]

@@ -1639,31 +1639,160 @@ impl GlimpseViewer {
         }
     }
 
-    /// Synchronizes all active `UiNode::PageFlow` viewports with their linked sidebar thumbnail
-    /// lists right before rendering (active highlight + automatic thumbnail sidebar scroll-follow).
-    pub fn sync_page_flows(&mut self) {
-        Self::sync_surface_page_flows(&mut self.surface);
-        if let Some(emb) = &mut self.embedded {
-            Self::sync_surface_page_flows(&mut emb.surface);
+    /// Estimates the exact logical `(width, height)` of the primary or embedded preview canvas
+    /// synchronously from `window.viewport_size()` before GPUI paints Frame-1 bounds.
+    pub fn estimate_content_viewport(&self, window: &Window, is_embedded: bool) -> (f32, f32) {
+        let win_sz = window.viewport_size();
+        let raw_w: f32 = win_sz.width.into();
+        let raw_h: f32 = win_sz.height.into();
+        if !raw_w.is_finite() || !raw_h.is_finite() || raw_w < 200.0 || raw_h < 160.0 {
+            return (800.0, 640.0);
+        }
+
+        // Root `p_2` (16px) + header (~44px) + `gap_2` (8px) + status bar (~26px) + card border (2px).
+        let mut w = raw_w - 18.0;
+        let h = (raw_h - 96.0).max(200.0);
+
+        if let Some(primary) = &self.view {
+            if let Some(sb) = &primary.left_sidebar
+                && self.surface.sidebar_open.unwrap_or(sb.default_open)
+            {
+                let sb_w = self
+                    .pane_widths
+                    .get(&sb.id)
+                    .copied()
+                    .unwrap_or(sb.default_width);
+                w -= sb_w + 8.0;
+            }
+            if is_embedded && let UiNode::Split { id, left_width, .. } = &primary.body {
+                let left_w = self.pane_widths.get(id).copied().unwrap_or(*left_width);
+                w -= left_w + 8.0;
+            }
+        }
+
+        if is_embedded
+            && let Some(emb) = &self.embedded
+            && let Some(emb_view) = &emb.view
+            && let Some(sb) = &emb_view.left_sidebar
+            && emb.surface.sidebar_open.unwrap_or(sb.default_open)
+        {
+            let sb_w = self
+                .pane_widths
+                .get(&sb.id)
+                .copied()
+                .unwrap_or(sb.default_width);
+            w -= sb_w + 8.0;
+        }
+
+        if self.prefs.show_spotter {
+            let insp_w = self
+                .pane_widths
+                .get(crate::state::PANE_INSPECTOR)
+                .copied()
+                .unwrap_or(260.0);
+            w -= insp_w + 8.0;
+        }
+
+        (w.max(240.0), h)
+    }
+
+    /// Synchronizes all active `UiNode::PageFlow` & `ImageStage` viewports with real/estimated
+    /// bounds and linked sidebar thumbnails right before rendering.
+    pub fn sync_page_flows(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let primary_est = self.estimate_content_viewport(window, false);
+        let mut need_post_measure_check =
+            Self::sync_surface_viewports(&mut self.surface, primary_est);
+        if self.embedded.is_some() {
+            let emb_est = self.estimate_content_viewport(window, true);
+            if let Some(emb) = &mut self.embedded {
+                need_post_measure_check |= Self::sync_surface_viewports(&mut emb.surface, emb_est);
+            }
+        }
+
+        // If any PageFlow/MediaStage painted with a Frame-1 estimate before GPUI populated real
+        // bounds, check immediately after Frame 1 prepaint and re-render only if actual bounds
+        // differed (e.g. nested split pane), avoiding the 50ms maintenance timer lag.
+        if need_post_measure_check {
+            let entity = cx.entity().clone();
+            window.on_next_frame(move |_, cx| {
+                let needs_refresh = {
+                    let this = entity.read(cx);
+                    Self::surface_bounds_diverged(&this.surface)
+                        || this
+                            .embedded
+                            .as_ref()
+                            .is_some_and(|e| Self::surface_bounds_diverged(&e.surface))
+                };
+                if needs_refresh {
+                    entity.update(cx, |_, cx| cx.notify());
+                }
+            });
         }
     }
 
-    fn sync_surface_page_flows(surface: &mut ViewSurfaceState) {
+    fn surface_bounds_diverged(surface: &ViewSurfaceState) -> bool {
+        for (flow_id, flow) in &surface.page_flows {
+            if !flow.has_measured_bounds
+                && let Some(h) = surface.scroll_handles.get(flow_id)
+            {
+                let b = h.bounds().size;
+                let rw: f32 = b.width.into();
+                let rh: f32 = b.height.into();
+                if rw > 64.0
+                    && rh > 64.0
+                    && ((rw - flow.last_viewport_w).abs() > 2.0
+                        || (rh - flow.last_viewport_h).abs() > 2.0)
+                {
+                    return true;
+                }
+            }
+        }
+        for stage in surface.media_stages.values() {
+            if let (Some(b), Some((ew, eh))) = (stage.bounds.get(), stage.fallback_size) {
+                let rw: f32 = b.size.width.into();
+                let rh: f32 = b.size.height.into();
+                if rw > 64.0 && rh > 64.0 && ((rw - ew).abs() > 2.0 || (rh - eh).abs() > 2.0) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn sync_surface_viewports(surface: &mut ViewSurfaceState, est_vp: (f32, f32)) -> bool {
+        let mut had_unmeasured = false;
+        for stage in surface.media_stages.values_mut() {
+            if stage.bounds.get().is_none() {
+                stage.seed_viewport_hint(est_vp.0, est_vp.1);
+                had_unmeasured = true;
+            } else {
+                stage.fallback_size = None;
+            }
+        }
+
         let flow_ids: Vec<String> = surface.page_flows.keys().cloned().collect();
         for flow_id in flow_ids {
             let Some(handle) = surface.scroll_handles.get(&flow_id).cloned() else {
                 continue;
             };
             let bounds = handle.bounds().size;
-            let vp_w: f32 = bounds.width.into();
-            let vp_h: f32 = bounds.height.into();
+            let raw_w: f32 = bounds.width.into();
+            let raw_h: f32 = bounds.height.into();
+            let measured = raw_w.is_finite() && raw_w > 64.0 && raw_h.is_finite() && raw_h > 64.0;
             let scroll_y: f32 = (-handle.offset().y).into();
 
             let (active_page, thumb_to_scroll) = {
                 let Some(flow) = surface.page_flows.get_mut(&flow_id) else {
                     continue;
                 };
-                flow.recompute_layout(vp_w, vp_h);
+                if measured {
+                    flow.has_measured_bounds = true;
+                    flow.recompute_layout(raw_w, raw_h);
+                } else {
+                    flow.seed_viewport_hint(est_vp.0, est_vp.1);
+                    flow.recompute_layout(flow.last_viewport_w, flow.last_viewport_h);
+                    had_unmeasured = true;
+                }
                 if let Some(jump_idx) = flow.pending_jump_page.take() {
                     let clamped = jump_idx.min(flow.page_count.saturating_sub(1));
                     flow.active_page = clamped;
@@ -1693,6 +1822,7 @@ impl GlimpseViewer {
                 th.scroll_to_item(page_idx);
             }
         }
+        had_unmeasured
     }
 
     /// Adjusts zoom directly inside a `UiNode::PageFlow` viewport (`delta == 0` resets to Auto fit),

@@ -78,7 +78,7 @@ jobs:
           if (-not (Test-Path $iscc)) {
             choco install innosetup -y --no-progress
           }
-          $ver = if ($env:GITHUB_REF_NAME -match '^v(.+)$') { $Matches[1] } else { "1.0.0-alpha.3" }
+          $ver = if ($env:GITHUB_REF_NAME -match '^v(.+)$') { $Matches[1] } else { "1.0.0-alpha.4" }
           & $iscc "/DAppVersion=$ver" installer\windows\glimpse.iss
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           (Get-FileHash dist/Glimpse-Setup-x64.exe -Algorithm SHA256).Hash.ToLowerInvariant() + "  Glimpse-Setup-x64.exe" | Out-File -Encoding ascii dist/Glimpse-Setup-x64.exe.sha256
@@ -144,7 +144,7 @@ jobs:
         run: |
           VER="${GITHUB_REF_NAME#v}"
           if [[ "$GITHUB_REF_NAME" != v* ]]; then
-            VER="1.0.0-alpha.3"
+            VER="1.0.0-alpha.4"
           fi
           CORE_VER="${VER%%-*}"
 

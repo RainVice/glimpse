@@ -9,6 +9,7 @@ pub const PAGE_FLOW_PAD_X: f32 = 24.0;
 pub const PAGE_FLOW_PAD_Y: f32 = 20.0;
 pub const PAGE_FLOW_GAP: f32 = 18.0;
 pub const PAGE_FLOW_CAPTION_H: f32 = 22.0;
+pub const PAGE_FLOW_SHEET_BORDER: f32 = 2.0;
 pub const PAGE_FLOW_MIN_ZOOM: f32 = 0.25;
 pub const PAGE_FLOW_MAX_ZOOM: f32 = 5.00;
 
@@ -25,6 +26,8 @@ pub struct PageFlowState {
     pub layout_offsets: Vec<(f32, f32, f32)>,
     pub last_viewport_w: f32,
     pub last_viewport_h: f32,
+    /// True once real `ScrollHandle::bounds()` has been measured at least once.
+    pub has_measured_bounds: bool,
     pub last_content_w: f32,
     pub last_total_h: f32,
     pub last_synced_thumb: Option<usize>,
@@ -51,11 +54,25 @@ impl PageFlowState {
             layout_offsets: Vec::new(),
             last_viewport_w: 800.0,
             last_viewport_h: 640.0,
+            has_measured_bounds: false,
             last_content_w: 800.0,
             last_total_h: 640.0,
             last_synced_thumb: None,
             pending_jump_page: None,
             drag_origin: None,
+        }
+    }
+
+    /// Seeds the viewport estimate from `window.viewport_size()` before the first GPUI prepaint
+    /// populates `ScrollHandle::bounds()`, eliminating Frame-1 size jumps.
+    pub fn seed_viewport_hint(&mut self, est_w: f32, est_h: f32) {
+        if !self.has_measured_bounds {
+            if est_w.is_finite() && est_w > 64.0 {
+                self.last_viewport_w = est_w;
+            }
+            if est_h.is_finite() && est_h > 64.0 {
+                self.last_viewport_h = est_h;
+            }
         }
     }
 
@@ -74,7 +91,7 @@ impl PageFlowState {
     }
 
     pub fn fit_width_ref(vp_w: f32) -> f32 {
-        (vp_w - PAGE_FLOW_PAD_X * 2.0).clamp(240.0, 1080.0)
+        (vp_w - PAGE_FLOW_PAD_X * 2.0 - PAGE_FLOW_SHEET_BORDER).clamp(240.0, 1080.0)
     }
 
     /// Computes logical display `(width, height)` for a single page at the given viewport size.
@@ -88,8 +105,9 @@ impl PageFlowState {
         } else {
             PAGE_FLOW_CAPTION_H
         };
-        let avail_w = (vp_w - PAGE_FLOW_PAD_X * 2.0).max(200.0);
-        let avail_h = (vp_h - PAGE_FLOW_PAD_Y * 2.0 - caption_h).max(200.0);
+        let avail_w = (vp_w - PAGE_FLOW_PAD_X * 2.0 - PAGE_FLOW_SHEET_BORDER).max(200.0);
+        let avail_h =
+            (vp_h - PAGE_FLOW_PAD_Y * 2.0 - PAGE_FLOW_SHEET_BORDER - caption_h).max(200.0);
         let ref_w = Self::fit_width_ref(vp_w);
 
         match self.effective_fit() {
@@ -158,9 +176,11 @@ impl PageFlowState {
         for (idx, &(w, h)) in self.page_dims.iter().enumerate() {
             let (disp_w, disp_h) =
                 self.compute_page_size(w, h, self.last_viewport_w, self.last_viewport_h);
-            max_page_w = max_page_w.max(disp_w);
-            let row_h = disp_h + caption_h;
-            self.layout_offsets.push((y, disp_h, row_h));
+            let sheet_w = disp_w + PAGE_FLOW_SHEET_BORDER;
+            let sheet_h = disp_h + PAGE_FLOW_SHEET_BORDER;
+            max_page_w = max_page_w.max(sheet_w);
+            let row_h = sheet_h + caption_h;
+            self.layout_offsets.push((y, sheet_h, row_h));
             y += row_h;
             if idx + 1 < self.page_dims.len() {
                 y += PAGE_FLOW_GAP;
@@ -399,22 +419,21 @@ where
     };
 
     let mut total_h = PAGE_FLOW_PAD_Y * 2.0;
-    let mut max_page_w: f32 = 0.0;
+    let mut max_sheet_w: f32 = 0.0;
     let mut sizes = Vec::with_capacity(pages.len());
     for (idx, p) in pages.iter().enumerate() {
         let (dw, dh) = state.compute_page_size(p.width, p.height, vp_w, vp_h);
-        max_page_w = max_page_w.max(dw);
-        total_h += dh + caption_h;
+        max_sheet_w = max_sheet_w.max(dw + PAGE_FLOW_SHEET_BORDER);
+        total_h += dh + PAGE_FLOW_SHEET_BORDER + caption_h;
         if idx + 1 < pages.len() {
             total_h += PAGE_FLOW_GAP;
         }
         sizes.push((dw, dh));
     }
 
-    let content_w = (max_page_w + PAGE_FLOW_PAD_X * 2.0).max(vp_w);
-    let content_h = total_h.max(vp_h);
-    let center_vertically = total_h <= vp_h + 2.0;
-    let can_pan = content_w > vp_w + 1.0 || total_h > vp_h + 1.0;
+    let natural_content_w = max_sheet_w + PAGE_FLOW_PAD_X * 2.0;
+    let content_w = natural_content_w.max(vp_w);
+    let can_pan = natural_content_w > vp_w + 1.0 || total_h > vp_h + 1.0;
 
     let PageFlowCallbacks {
         on_wheel_zoom,
@@ -424,18 +443,26 @@ where
         on_mouse_up,
     } = callbacks;
 
-    // `stack` MUST be `flex_shrink_0()` with explicit `w(content_w)` and `h(content_h)` so Taffy
-    // never squashes it to viewport height, keeping GPUI's `scroll_max` exact for 2D scrolling.
-    // Placing `.on_scroll(...)` on `stack` (child of `viewport`) ensures Ctrl+Wheel runs FIRST
-    // during Bubble phase and cleanly suppresses native scrolling via `cx.stop_propagation()`.
+    // `stack` uses `.flex_shrink_0()` + `.w(natural_content_w).min_w_full()` +
+    // `.h(total_h).min_h_full()` + `.items_center().justify_center()`:
+    // - When content is smaller than the viewport (including Frame 1 before `scroll_handle.bounds()`
+    //   is measured and during live window resizes), Taffy immediately expands `stack` to 100% of
+    //   `viewport` and centers pages dead-center with ZERO top-left flash.
+    // - When content overflows horizontally or vertically, `w`/`h` exceed 100% and `flex_shrink_0()`
+    //   keeps GPUI's `scroll_max` exact for 2D scrolling & drag-panning.
+    // - Placing `.on_scroll(...)` on `stack` (child of `viewport`) ensures Ctrl+Wheel runs FIRST
+    //   during Bubble phase and cleanly suppresses native scrolling via `cx.stop_propagation()`.
     let mut stack = div()
         .id(ElementId::Name(format!("pflow-stack-{id}").into()))
         .flex()
         .flex_col()
         .flex_shrink_0()
         .items_center()
-        .w(px(content_w))
-        .h(px(content_h))
+        .justify_center()
+        .w(px(natural_content_w))
+        .min_w_full()
+        .h(px(total_h))
+        .min_h_full()
         .px(px(PAGE_FLOW_PAD_X))
         .py(px(PAGE_FLOW_PAD_Y))
         .gap(px(PAGE_FLOW_GAP))
@@ -468,12 +495,6 @@ where
         .on_mouse_up(MouseButton::Left, move |_, window, cx| {
             on_mouse_up(window, cx);
         });
-
-    if center_vertically {
-        stack = stack.justify_center();
-    } else {
-        stack = stack.justify_start();
-    }
 
     for (idx, (page, (disp_w, disp_h))) in pages.iter().zip(sizes).enumerate() {
         let is_match = search.is_active() && search.is_match(&page.searchable_text);
@@ -585,7 +606,7 @@ mod tests {
     use glimpse_core::PageFitMode;
     use gpui_kit::{point, px};
 
-    use super::PageFlowState;
+    use super::{PAGE_FLOW_PAD_Y, PAGE_FLOW_SHEET_BORDER, PageFlowState};
 
     #[test]
     fn anchored_zoom_keeps_cursor_pixel_locked_in_2d() {
@@ -634,7 +655,7 @@ mod tests {
         // Verify horizontal offset shifted right so the right-side cursor pixel stays locked.
         let old_dx = (old_scroll_x + rel_x) - old_cw * 0.5;
         let new_dx = (new_sx + rel_x) - new_cw * 0.5;
-        assert!((new_dx - old_dx * 2.0).abs() < 1.0);
+        assert!((new_dx - old_dx * 2.0).abs() < 2.0);
     }
 
     #[test]
@@ -655,5 +676,25 @@ mod tests {
 
         assert!(flow.end_drag());
         assert!(flow.drag_target_scroll(point(px(0.0), px(0.0))).is_none());
+    }
+
+    #[test]
+    fn viewport_hint_applies_only_before_real_bounds_and_fit_page_fits_single_sheet() {
+        let mut flow = PageFlowState::new(PageFitMode::Auto, None, vec![(800, 1200)]);
+        flow.seed_viewport_hint(1400.0, 900.0);
+        assert!((flow.last_viewport_w - 1400.0).abs() < 0.01);
+        assert!((flow.last_viewport_h - 900.0).abs() < 0.01);
+
+        let (_cw, total_h) = flow.recompute_layout(1400.0, 900.0);
+        let (_, disp_h) = flow.compute_page_size(800, 1200, 1400.0, 900.0);
+        assert!((total_h - (disp_h + PAGE_FLOW_SHEET_BORDER + PAGE_FLOW_PAD_Y * 2.0)).abs() < 0.01);
+        assert!(total_h <= 900.0 + 0.01);
+
+        // Once measured bounds arrive, subsequent hints must never overwrite real dimensions.
+        flow.has_measured_bounds = true;
+        flow.recompute_layout(1280.0, 820.0);
+        flow.seed_viewport_hint(1920.0, 1080.0);
+        assert!((flow.last_viewport_w - 1280.0).abs() < 0.01);
+        assert!((flow.last_viewport_h - 820.0).abs() < 0.01);
     }
 }

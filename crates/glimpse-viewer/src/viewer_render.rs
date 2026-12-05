@@ -2486,9 +2486,9 @@ impl Render for GlimpseViewer {
             return div().size_full().into_any_element();
         }
 
-        // Rasterize any pure-Rust SVGs at exact zoom × DPI and sync paged-document scroll/thumbnails.
+        // Rasterize any pure-Rust SVGs at exact zoom × DPI and sync viewport hints / thumbnails.
         self.ensure_svgs_rasterized(window, cx);
-        self.sync_page_flows();
+        self.sync_page_flows(window, cx);
 
         // Zero-flash post-present reveal on Windows (alpha=0 -> Frame 1 presented -> alpha=255).
         if let Some(reveal_gen) = self.pending_reveal_gen.take() {

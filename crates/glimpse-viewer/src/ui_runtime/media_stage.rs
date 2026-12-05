@@ -25,6 +25,8 @@ pub struct ImageStageState {
     pub pan_y: f32,
     pub drag_origin: Option<(f32, f32, f32, f32)>,
     pub bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    /// Estimated viewport size from `window.viewport_size()` used before Frame-1 bounds paint.
+    pub fallback_size: Option<(f32, f32)>,
 }
 
 impl Default for ImageStageState {
@@ -35,11 +37,23 @@ impl Default for ImageStageState {
             pan_y: 0.0,
             drag_origin: None,
             bounds: Rc::new(Cell::new(None)),
+            fallback_size: None,
         }
     }
 }
 
 impl ImageStageState {
+    pub fn seed_viewport_hint(&mut self, est_w: f32, est_h: f32) {
+        if self.bounds.get().is_none()
+            && est_w.is_finite()
+            && est_w > 64.0
+            && est_h.is_finite()
+            && est_h > 64.0
+        {
+            self.fallback_size = Some((est_w, est_h));
+        }
+    }
+
     pub fn reset(&mut self) {
         self.scale = None;
         self.pan_x = 0.0;
@@ -59,7 +73,7 @@ impl ImageStageState {
                 return (w, h);
             }
         }
-        (820.0, 540.0)
+        self.fallback_size.unwrap_or((820.0, 540.0))
     }
 
     pub fn fit_scale(&self, img_w: u32, img_h: u32) -> f32 {
