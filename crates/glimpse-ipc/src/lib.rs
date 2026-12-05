@@ -72,6 +72,8 @@ pub enum DaemonCommand {
     /// Focuses or switches tab on the standalone Plugin Manager & Marketplace window.
     OpenPluginManager {
         tab: PluginManagerTab,
+        #[serde(default)]
+        query: Option<String>,
     },
     /// Instructs the preview viewer to shut down running `glimpse-worker` processes immediately
     /// so native plugin `.dll` handles are released prior to live update or uninstallation.

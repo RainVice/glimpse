@@ -20,40 +20,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Read bundled-plugins.json
-        id: bundled
-        shell: pwsh
-        run: |
-          $cfg = Get-Content bundled-plugins.json -Raw | ConvertFrom-Json
-          "repo=$($cfg.plugin_repo)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
-          "ref=$($cfg.plugin_ref)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
-
-      - name: Checkout official plugins repository
-        uses: actions/checkout@v4
-        with:
-          repository: ${{ steps.bundled.outputs.repo }}
-          ref: ${{ steps.bundled.outputs.ref }}
-          path: _plugins_src
-
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
 
       - name: Build microkernel binaries (daemon + viewer + disposable worker)
         run: cargo build --release -p glimpse-daemon -p glimpse-viewer -p glimpse-worker
 
-      - name: Build bundled plugins from ${{ steps.bundled.outputs.repo }}@${{ steps.bundled.outputs.ref }}
-        shell: pwsh
-        run: |
-          $cfg = Get-Content bundled-plugins.json -Raw | ConvertFrom-Json
-          $pkgArgs = @()
-          foreach ($p in $cfg.bundled) {
-            $pkgArgs += "-p"
-            $pkgArgs += $p.crate
-          }
-          cargo build --release --manifest-path _plugins_src/Cargo.toml @pkgArgs
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-      - name: Stage Windows app layout (Glimpse.exe + bundled plugins)
+      - name: Stage Windows app layout (Glimpse core microkernel)
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist/app/bin, dist/app/assets, dist/app/plugins | Out-Null
@@ -63,14 +36,6 @@ jobs:
           Copy-Item assets/glimpse.ico dist/app/assets/glimpse.ico
           Copy-Item README.md, LICENSE-MIT, LICENSE-APACHE dist/app/
 
-          $cfg = Get-Content bundled-plugins.json -Raw | ConvertFrom-Json
-          foreach ($p in $cfg.bundled) {
-            $dst = "dist/app/plugins/$($p.id)"
-            New-Item -ItemType Directory -Force -Path $dst | Out-Null
-            Copy-Item "_plugins_src/$($p.dir)/manifest.toml" "$dst/manifest.toml"
-            Copy-Item "_plugins_src/target/release/$($p.lib).dll" "$dst/$($p.lib).dll"
-          }
-
       - name: Build Windows Installer (Glimpse-Setup-x64.exe)
         shell: pwsh
         run: |
@@ -78,7 +43,7 @@ jobs:
           if (-not (Test-Path $iscc)) {
             choco install innosetup -y --no-progress
           }
-          $ver = if ($env:GITHUB_REF_NAME -match '^v(.+)$') { $Matches[1] } else { "1.0.0-alpha.4" }
+          $ver = if ($env:GITHUB_REF_NAME -match '^v(.+)$') { $Matches[1] } else { "1.0.0-alpha.5" }
           & $iscc "/DAppVersion=$ver" installer\windows\glimpse.iss
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           (Get-FileHash dist/Glimpse-Setup-x64.exe -Algorithm SHA256).Hash.ToLowerInvariant() + "  Glimpse-Setup-x64.exe" | Out-File -Encoding ascii dist/Glimpse-Setup-x64.exe.sha256
@@ -113,53 +78,25 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Read bundled-plugins.json
-        id: bundled
-        run: |
-          echo "repo=$(jq -r '.plugin_repo' bundled-plugins.json)" >> "$GITHUB_OUTPUT"
-          echo "ref=$(jq -r '.plugin_ref' bundled-plugins.json)" >> "$GITHUB_OUTPUT"
-
-      - name: Checkout official plugins repository
-        uses: actions/checkout@v4
-        with:
-          repository: ${{ steps.bundled.outputs.repo }}
-          ref: ${{ steps.bundled.outputs.ref }}
-          path: _plugins_src
-
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
 
       - name: Build microkernel binaries (daemon + viewer + disposable worker)
         run: cargo build --release -p glimpse-daemon -p glimpse-viewer -p glimpse-worker
 
-      - name: Build bundled plugins from ${{ steps.bundled.outputs.repo }}@${{ steps.bundled.outputs.ref }}
-        run: |
-          PKG_ARGS=()
-          while IFS= read -r crate; do
-            PKG_ARGS+=("-p" "$crate")
-          done < <(jq -r '.bundled[].crate' bundled-plugins.json)
-          cargo build --release --manifest-path _plugins_src/Cargo.toml "${PKG_ARGS[@]}"
-
       - name: Bundle Glimpse.app and create DMG
         run: |
           VER="${GITHUB_REF_NAME#v}"
           if [[ "$GITHUB_REF_NAME" != v* ]]; then
-            VER="1.0.0-alpha.4"
+            VER="1.0.0-alpha.5"
           fi
           CORE_VER="${VER%%-*}"
 
           APP_DIR="dist/dmg_root/Glimpse.app"
-          mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources/bundled-plugins"
+          mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
           cp target/release/glimpse-viewer "$APP_DIR/Contents/MacOS/glimpse-viewer"
           cp target/release/glimpse-daemon "$APP_DIR/Contents/MacOS/glimpse-daemon"
           cp target/release/glimpse-worker "$APP_DIR/Contents/MacOS/glimpse-worker"
-
-          jq -r '.bundled[] | "\(.id)\t\(.dir)\t\(.lib)"' bundled-plugins.json | while IFS=$'\t' read -r pid pdir plib; do
-            DST="$APP_DIR/Contents/Resources/bundled-plugins/$pid"
-            mkdir -p "$DST"
-            cp "_plugins_src/$pdir/manifest.toml" "$DST/manifest.toml"
-            cp "_plugins_src/target/release/lib${plib}.dylib" "$DST/lib${plib}.dylib"
-          done
 
           # Generate native macOS .icns from assets/glimpse-256.png
           ICONSET="dist/Glimpse.iconset"

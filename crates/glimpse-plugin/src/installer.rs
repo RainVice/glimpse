@@ -1,5 +1,4 @@
 use std::{
-    collections::BTreeMap,
     fs::{self, File},
     io::{self, Read},
     path::{Component, Path, PathBuf},
@@ -8,13 +7,11 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
-use glimpse_core::{PluginManifest, compare_semver};
+use glimpse_core::PluginManifest;
 
 use crate::InstalledPlugin;
 
 pub use glimpse_core::default_plugins_dir;
-
-const BUNDLED_STATE_FILE: &str = ".bundled-state.json";
 
 /// Retries directory removal/rename briefly so freshly terminated `glimpse-worker` processes on
 /// Windows finish releasing native `.dll` handles before atomic replacement.
@@ -41,182 +38,6 @@ where
         }
     }
     Err(last_err.unwrap_or_else(|| io::Error::other("filesystem retry exhausted")))
-}
-
-/// Returns candidate read-only template directories shipping bundled official plugins
-/// (e.g. macOS `Glimpse.app/Contents/Resources/bundled-plugins` or `<app>/bundled-plugins`).
-///
-/// Templates are NEVER silently shadow-loaded ahead of user deletions; instead
-/// [`sync_bundled_plugins_into`] seeds them once into the unified user plugins directory
-/// and records seeded plugin IDs in `.bundled-state.json` so user-deleted plugins stay
-/// permanently uninstalled and user-updated plugins are never downgraded.
-pub fn bundled_template_dirs() -> Vec<PathBuf> {
-    let mut dirs = Vec::new();
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(exe_dir) = exe.parent()
-    {
-        if let Some(parent) = exe_dir.parent() {
-            // macOS `Glimpse.app/Contents/MacOS/glimpse-viewer` -> `Contents/Resources/bundled-plugins`
-            let mac_res = parent.join("Resources").join("bundled-plugins");
-            if mac_res.is_dir() {
-                dirs.push(mac_res);
-            }
-            let parent_tpl = parent.join("bundled-plugins");
-            if parent_tpl.is_dir() {
-                dirs.push(parent_tpl);
-            }
-        }
-        let sibling_tpl = exe_dir.join("bundled-plugins");
-        if sibling_tpl.is_dir() {
-            dirs.push(sibling_tpl);
-        }
-    }
-    dirs
-}
-
-/// Synchronizes bundled template plugins into the default unified plugins directory.
-pub fn sync_bundled_plugins_default() -> Result<usize> {
-    let templates = bundled_template_dirs();
-    if templates.is_empty() {
-        return Ok(0);
-    }
-    sync_bundled_plugins_into(&templates, &default_plugins_dir())
-}
-
-/// Seeds bundled plugin templates into `user_plugins_dir` using an anti-resurrection ledger
-/// (`.bundled-state.json`):
-/// 1. First run (plugin ID not in ledger): copies template into `<user_plugins_dir>/<id>` unless
-///    already present, and records `id -> bundled_version`.
-/// 2. User deleted `<user_plugins_dir>/<id>` after seeding: ledger still records `id`, so the
-///    uninstalled plugin is NEVER resurrected on future launches.
-/// 3. App upgrade ships a strictly newer `bundled_version` while `<user_plugins_dir>/<id>` is
-///    still installed: atomically upgrades it ONLY if `bundled_version > installed_version`
-///    (never downgrading a newer `.glimpseplugin` installed manually by the user).
-pub fn sync_bundled_plugins_into(
-    template_dirs: &[PathBuf],
-    user_plugins_dir: &Path,
-) -> Result<usize> {
-    if template_dirs.is_empty() {
-        return Ok(0);
-    }
-    fs::create_dir_all(user_plugins_dir)?;
-
-    let state_path = user_plugins_dir.join(BUNDLED_STATE_FILE);
-    let mut state: BTreeMap<String, String> = fs::read_to_string(&state_path)
-        .ok()
-        .and_then(|raw| serde_json::from_str(&raw).ok())
-        .unwrap_or_default();
-
-    let mut changed = false;
-    let mut synced = 0usize;
-
-    for tpl_root in template_dirs {
-        let Ok(entries) = fs::read_dir(tpl_root) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let src_dir = entry.path();
-            if !src_dir.is_dir() {
-                continue;
-            }
-            let manifest_path = src_dir.join("manifest.toml");
-            if !manifest_path.is_file() {
-                continue;
-            }
-            let Ok(raw_manifest) = fs::read_to_string(&manifest_path) else {
-                continue;
-            };
-            let Ok(manifest) = PluginManifest::from_toml_str(&raw_manifest) else {
-                continue;
-            };
-            let Ok(safe_id) = sanitize_plugin_id(&manifest.id) else {
-                continue;
-            };
-
-            let dest_dir = user_plugins_dir.join(&safe_id);
-            let bundled_ver = manifest.version.clone();
-
-            match state.get(&safe_id).cloned() {
-                None => {
-                    if !dest_dir.exists() {
-                        copy_plugin_dir_atomic(&src_dir, &dest_dir, user_plugins_dir, &safe_id)?;
-                        synced += 1;
-                    }
-                    state.insert(safe_id, bundled_ver);
-                    changed = true;
-                }
-                Some(prev_seeded_ver) => {
-                    if !dest_dir.exists() {
-                        continue;
-                    }
-                    if compare_semver(&bundled_ver, &prev_seeded_ver).is_gt() {
-                        let installed_ver = fs::read_to_string(dest_dir.join("manifest.toml"))
-                            .ok()
-                            .and_then(|s| PluginManifest::from_toml_str(&s).ok())
-                            .map(|m| m.version);
-                        let should_upgrade = installed_ver
-                            .as_deref()
-                            .is_none_or(|cur| compare_semver(&bundled_ver, cur).is_gt());
-                        if should_upgrade {
-                            copy_plugin_dir_atomic(
-                                &src_dir,
-                                &dest_dir,
-                                user_plugins_dir,
-                                &safe_id,
-                            )?;
-                            synced += 1;
-                        }
-                        state.insert(safe_id, bundled_ver);
-                        changed = true;
-                    }
-                }
-            }
-        }
-    }
-
-    if changed {
-        let serialized = serde_json::to_string_pretty(&state)?;
-        let _ = fs::write(&state_path, serialized);
-    }
-
-    Ok(synced)
-}
-
-fn copy_plugin_dir_atomic(
-    src_dir: &Path,
-    dest_dir: &Path,
-    plugins_root: &Path,
-    safe_id: &str,
-) -> Result<()> {
-    let staging_dir = plugins_root.join(format!(".seed-{safe_id}-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&staging_dir);
-    fs::create_dir_all(&staging_dir)?;
-
-    if let Err(err) = copy_dir_recursive(src_dir, &staging_dir) {
-        let _ = fs::remove_dir_all(&staging_dir);
-        return Err(err);
-    }
-
-    if dest_dir.exists() {
-        retry_fs_op(|| fs::remove_dir_all(dest_dir))?;
-    }
-    retry_fs_op(|| fs::rename(&staging_dir, dest_dir))?;
-    Ok(())
-}
-
-fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
-    fs::create_dir_all(dst)?;
-    for entry in fs::read_dir(src)? {
-        let entry = entry?;
-        let path = entry.path();
-        let target = dst.join(entry.file_name());
-        if path.is_dir() {
-            copy_dir_recursive(&path, &target)?;
-        } else {
-            fs::copy(&path, &target)?;
-        }
-    }
-    Ok(())
 }
 
 /// Inspects a `.glimpseplugin` ZIP package and validates its `manifest.toml`
@@ -404,81 +225,6 @@ extensions = ["sample"]
 
         uninstall_plugin("dev.glimpse.sample", &install_root).unwrap();
         assert!(!installed.root_dir.exists());
-
-        let _ = fs::remove_dir_all(&base);
-    }
-
-    #[test]
-    fn bundled_seeding_respects_uninstall_and_never_downgrades_user_updates() {
-        let base = std::env::temp_dir().join(format!("glimpse-seed-test-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&base);
-        let tpl_dir = base.join("bundled-plugins");
-        let user_dir = base.join("user-plugins");
-
-        let write_plugin = |root: &Path, id: &str, ver: &str, payload: &str| {
-            let dir = root.join(id);
-            fs::create_dir_all(&dir).unwrap();
-            fs::write(
-                dir.join("manifest.toml"),
-                format!(
-                    r#"
-id = "{id}"
-name = "{id}"
-version = "{ver}"
-runtime = "wasm"
-entry = "p.wasm"
-
-[[capabilities]]
-name = "preview.open"
-extensions = ["demo"]
-"#
-                ),
-            )
-            .unwrap();
-            fs::write(dir.join("p.wasm"), payload).unwrap();
-        };
-
-        write_plugin(&tpl_dir, "dev.glimpse.a", "0.1.0", "bundled-a-v1");
-        write_plugin(&tpl_dir, "dev.glimpse.b", "0.1.0", "bundled-b-v1");
-
-        // 1. First launch seeds both built-in plugins into user_dir
-        assert_eq!(
-            sync_bundled_plugins_into(std::slice::from_ref(&tpl_dir), &user_dir).unwrap(),
-            2
-        );
-        assert!(user_dir.join("dev.glimpse.a/p.wasm").is_file());
-        assert!(user_dir.join("dev.glimpse.b/p.wasm").is_file());
-
-        // 2. User deletes dev.glimpse.a (uninstall) and manually upgrades dev.glimpse.b to 0.3.0
-        uninstall_plugin("dev.glimpse.a", &user_dir).unwrap();
-        write_plugin(&user_dir, "dev.glimpse.b", "0.3.0", "user-b-v3");
-
-        // 3. App ships newer bundled 0.2.0 for both plugins
-        write_plugin(&tpl_dir, "dev.glimpse.a", "0.2.0", "bundled-a-v2");
-        write_plugin(&tpl_dir, "dev.glimpse.b", "0.2.0", "bundled-b-v2");
-
-        assert_eq!(
-            sync_bundled_plugins_into(std::slice::from_ref(&tpl_dir), &user_dir).unwrap(),
-            0
-        );
-        // Uninstalled plugin MUST NOT be resurrected!
-        assert!(!user_dir.join("dev.glimpse.a").exists());
-        // Newer user-installed plugin (0.3.0) MUST NOT be downgraded to 0.2.0!
-        assert_eq!(
-            fs::read_to_string(user_dir.join("dev.glimpse.b/p.wasm")).unwrap(),
-            "user-b-v3"
-        );
-
-        // 4. App ships 0.4.0 for dev.glimpse.b (> 0.3.0) -> cleanly upgrades in place!
-        write_plugin(&tpl_dir, "dev.glimpse.b", "0.4.0", "bundled-b-v4");
-        assert_eq!(
-            sync_bundled_plugins_into(std::slice::from_ref(&tpl_dir), &user_dir).unwrap(),
-            1
-        );
-        assert_eq!(
-            fs::read_to_string(user_dir.join("dev.glimpse.b/p.wasm")).unwrap(),
-            "bundled-b-v4"
-        );
 
         let _ = fs::remove_dir_all(&base);
     }

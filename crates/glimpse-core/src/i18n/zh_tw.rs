@@ -197,4 +197,10 @@ pub(super) const ZH_TW: Strings = Strings {
     pm_toast_up_to_date: "全部外掛均為最新版本",
     pm_toast_failed: "操作失敗：",
     pm_local_install_hint: "提示：按兩下任意 .glimpseplugin 檔案亦可本機安裝。",
+    pm_core_pack_title: "官方基礎預覽套件",
+    pm_core_pack_desc: "一鍵安裝日常高頻預覽外掛：Office、PDF、Markdown、試算表、電子書、圖片、影音、壓縮檔、字型、資料夾與程式碼高亮。",
+    pm_btn_install_core: "一鍵安裝基礎套件",
+    pm_batch_progress: "正在安裝",
+    pm_toast_core_installed: "官方基礎套件已安裝完成",
+    fallback_find_plugin: "安裝對應外掛",
 };

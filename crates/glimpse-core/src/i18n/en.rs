@@ -197,4 +197,10 @@ pub(super) const EN: Strings = Strings {
     pm_toast_up_to_date: "All plugins are up to date",
     pm_toast_failed: "Operation failed:",
     pm_local_install_hint: "Tip: Double-click any .glimpseplugin file to install locally.",
+    pm_core_pack_title: "Official Core Preview Pack",
+    pm_core_pack_desc: "One-click install for everyday formats: Office, PDF, Markdown, Spreadsheets, E-Books, Images, Video, Audio, Archives, Fonts, Folders & Code Highlighting.",
+    pm_btn_install_core: "Install Core Pack",
+    pm_batch_progress: "Installing",
+    pm_toast_core_installed: "Official core plugins installed",
+    fallback_find_plugin: "Find Plugin",
 };

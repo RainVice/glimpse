@@ -123,10 +123,42 @@ impl ViewerSupervisor {
     }
 }
 
+const BOOTSTRAP_MARKER_FILE: &str = ".bootstrap-prompted";
+
+/// Returns true exactly once on a fresh install when no plugins are installed yet and the user has
+/// never been prompted before, writing a marker file so subsequent launches stay silent.
+fn should_trigger_first_run_bootstrap(plugins_dir: &std::path::Path) -> bool {
+    let marker = plugins_dir.join(BOOTSTRAP_MARKER_FILE);
+    if marker.exists() {
+        return false;
+    }
+    if let Ok(entries) = fs::read_dir(plugins_dir) {
+        let has_any_plugin = entries
+            .flatten()
+            .any(|e| e.path().is_dir() && e.path().join("manifest.toml").is_file());
+        if has_any_plugin {
+            return false;
+        }
+    }
+    if fs::create_dir_all(plugins_dir).is_ok() {
+        let _ = fs::write(&marker, "prompted\n");
+    }
+    true
+}
+
 /// Opens or focuses the standalone Plugin Manager & Marketplace window (`glimpse-viewer --plugins`).
-fn open_plugin_manager_window(tab: PluginManagerTab) {
+fn open_plugin_manager_window(tab: PluginManagerTab, query: Option<&str>) {
+    let clean_query = query.map(str::trim).filter(|q| !q.is_empty());
     let mgr_ep = manager_endpoint();
-    if send_message(&mgr_ep, &DaemonCommand::OpenPluginManager { tab }).is_ok() {
+    if send_message(
+        &mgr_ep,
+        &DaemonCommand::OpenPluginManager {
+            tab,
+            query: clean_query.map(str::to_string),
+        },
+    )
+    .is_ok()
+    {
         return;
     }
 
@@ -136,11 +168,13 @@ fn open_plugin_manager_window(tab: PluginManagerTab) {
         PluginManagerTab::Marketplace => "--tab=marketplace",
     };
     let viewer_bin = resolve_sibling_binary("glimpse-viewer");
-    info!(viewer = %viewer_bin.display(), tab = tab_arg, "launching standalone Plugin Manager window");
-    if let Err(err) = Command::new(&viewer_bin)
-        .args(["--plugins", tab_arg])
-        .spawn()
-    {
+    info!(viewer = %viewer_bin.display(), tab = tab_arg, query = ?clean_query, "launching standalone Plugin Manager window");
+    let mut cmd = Command::new(&viewer_bin);
+    cmd.args(["--plugins", tab_arg]);
+    if let Some(q) = clean_query {
+        cmd.arg(format!("--query={q}"));
+    }
+    if let Err(err) = cmd.spawn() {
         warn!(error = %err, "failed to launch Plugin Manager window");
     }
 }
@@ -199,8 +233,8 @@ fn spawn_ipc_server(
                         native_platform().stop_tray_loop();
                         break;
                     }
-                    DaemonCommand::OpenPluginManager { tab } => {
-                        open_plugin_manager_window(tab);
+                    DaemonCommand::OpenPluginManager { tab, query } => {
+                        open_plugin_manager_window(tab, query.as_deref());
                     }
                     DaemonCommand::RefreshUpdates => {
                         updater.refresh_local_plugins();
@@ -459,7 +493,7 @@ fn main() -> Result<()> {
         return Ok(());
     }
     if raw_args.iter().any(|a| a == "--plugins") {
-        open_plugin_manager_window(PluginManagerTab::Installed);
+        open_plugin_manager_window(PluginManagerTab::Installed, None);
         return Ok(());
     }
 
@@ -519,6 +553,13 @@ fn main() -> Result<()> {
         info!("context-aware foreground watcher active");
     }
 
+    // On a fresh install with zero plugins, guide the user once into the Marketplace
+    // so they can install the Official Core Preview Pack with one click.
+    if should_trigger_first_run_bootstrap(&default_plugins_dir()) {
+        info!("fresh install detected with no plugins; opening Plugin Marketplace");
+        open_plugin_manager_window(PluginManagerTab::Marketplace, None);
+    }
+
     // Release one-time startup/tray initialization pages back to the OS once settled.
     let trim_shutdown = shutdown.clone();
     let _ = std::thread::Builder::new()
@@ -545,7 +586,7 @@ fn main() -> Result<()> {
                 } else {
                     PluginManagerTab::Installed
                 };
-                open_plugin_manager_window(tab);
+                open_plugin_manager_window(tab, None);
                 p.trim_working_set();
             }
             TrayCommand::CheckForUpdates => {
@@ -611,4 +652,35 @@ fn main() -> Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn first_run_bootstrap_prompts_once_for_empty_dir_and_skips_when_plugins_exist() {
+        let base = std::env::temp_dir().join(format!("glimpse-bootstrap-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+
+        // 1. Fresh empty directory triggers bootstrap once and writes marker
+        let fresh = base.join("fresh");
+        assert!(should_trigger_first_run_bootstrap(&fresh));
+        assert!(fresh.join(BOOTSTRAP_MARKER_FILE).is_file());
+        // 2. Second launch does not prompt again even if user skipped installing
+        assert!(!should_trigger_first_run_bootstrap(&fresh));
+
+        // 3. Directory already containing an installed plugin never prompts
+        let existing = base.join("existing");
+        let plugin_dir = existing.join("dev.glimpse.text");
+        fs::create_dir_all(&plugin_dir).unwrap();
+        fs::write(
+            plugin_dir.join("manifest.toml"),
+            "id = \"dev.glimpse.text\"",
+        )
+        .unwrap();
+        assert!(!should_trigger_first_run_bootstrap(&existing));
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }

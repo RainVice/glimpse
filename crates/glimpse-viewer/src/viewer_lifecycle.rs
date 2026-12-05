@@ -57,7 +57,6 @@ impl GlimpseViewer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let _ = glimpse_plugin::sync_bundled_plugins_default();
         let config = AppConfig::load();
         let locale = Locale::from_config_or_system(&config);
         let theme_pref = config.theme;

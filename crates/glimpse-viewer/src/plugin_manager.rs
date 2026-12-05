@@ -84,6 +84,14 @@ impl CategoryFilter {
     }
 }
 
+#[derive(Debug, Clone)]
+struct BatchProgress {
+    done: usize,
+    total: usize,
+    current_name: String,
+    is_core_pack: bool,
+}
+
 #[derive(Debug)]
 enum ManagerAsyncResult {
     CatalogLoaded {
@@ -96,8 +104,10 @@ enum ManagerAsyncResult {
         kind: MutationKind,
         result: Result<String, String>,
     },
-    BatchUpdated {
-        updated_count: usize,
+    BatchProgress(BatchProgress),
+    BatchCompleted {
+        installed_count: usize,
+        is_core_pack: bool,
         errors: Vec<String>,
     },
 }
@@ -143,7 +153,7 @@ pub struct PluginManagerWindow {
     loading_catalog: bool,
     catalog_error: Option<String>,
     busy_plugins: HashSet<String>,
-    updating_all: bool,
+    batch_progress: Option<BatchProgress>,
     status_notice: Option<String>,
     list_scroll_handle: ScrollHandle,
     async_tx: mpsc::Sender<ManagerAsyncResult>,
@@ -154,6 +164,7 @@ pub struct PluginManagerWindow {
 impl PluginManagerWindow {
     pub fn new(
         initial_tab: PluginManagerTab,
+        initial_query: Option<String>,
         ipc_queue: Option<Arc<AsyncIpcQueue>>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -171,8 +182,20 @@ impl PluginManagerWindow {
         let s = locale.strings();
         window.set_window_title(&format!("Glimpse — {}", s.pm_window_title));
 
-        let search_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder(s.pm_search_placeholder));
+        let init_q = initial_query
+            .as_deref()
+            .map(str::trim)
+            .filter(|q| !q.is_empty())
+            .map(str::to_string)
+            .unwrap_or_default();
+
+        let search_input = cx.new(|cx| {
+            let mut st = InputState::new(window, cx).placeholder(s.pm_search_placeholder);
+            if !init_q.is_empty() {
+                st.set_value(init_q.clone(), window, cx);
+            }
+            st
+        });
         let search_sub = cx.subscribe(&search_input, |this, input, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
                 this.search_query = input.read(cx).value().to_string();
@@ -203,13 +226,13 @@ impl PluginManagerWindow {
             active_tab: initial_tab,
             category: CategoryFilter::All,
             search_input,
-            search_query: String::new(),
+            search_query: init_q,
             installed,
             catalog: None,
             loading_catalog: false,
             catalog_error: None,
             busy_plugins: HashSet::new(),
-            updating_all: false,
+            batch_progress: None,
             status_notice: None,
             list_scroll_handle: ScrollHandle::new(),
             async_tx,
@@ -256,6 +279,10 @@ impl PluginManagerWindow {
         mgr
     }
 
+    fn is_batch_running(&self) -> bool {
+        self.batch_progress.is_some()
+    }
+
     fn handle_ipc_command(
         &mut self,
         cmd: DaemonCommand,
@@ -263,8 +290,16 @@ impl PluginManagerWindow {
         cx: &mut Context<Self>,
     ) -> bool {
         match cmd {
-            DaemonCommand::OpenPluginManager { tab } => {
+            DaemonCommand::OpenPluginManager { tab, query } => {
                 self.active_tab = tab;
+                if let Some(q) = query {
+                    let trimmed = q.trim().to_string();
+                    self.search_query = trimmed.clone();
+                    self.category = CategoryFilter::All;
+                    self.search_input.update(cx, |input, cx| {
+                        input.set_value(trimmed, window, cx);
+                    });
+                }
                 native_platform().focus_standard_window(self.raw_hwnd);
                 #[cfg(target_os = "macos")]
                 cx.activate(true);
@@ -381,16 +416,25 @@ impl PluginManagerWindow {
                         }
                     }
                 }
-                ManagerAsyncResult::BatchUpdated {
-                    updated_count,
+                ManagerAsyncResult::BatchProgress(progress) => {
+                    self.installed = load_installed_sorted();
+                    self.batch_progress = Some(progress);
+                }
+                ManagerAsyncResult::BatchCompleted {
+                    installed_count,
+                    is_core_pack,
                     errors,
                 } => {
-                    self.updating_all = false;
+                    self.batch_progress = None;
                     self.busy_plugins.clear();
                     self.installed = load_installed_sorted();
                     if errors.is_empty() {
-                        self.status_notice =
-                            Some(format!("{} ({updated_count})", s.pm_toast_all_updated));
+                        let label = if is_core_pack {
+                            s.pm_toast_core_installed
+                        } else {
+                            s.pm_toast_all_updated
+                        };
+                        self.status_notice = Some(format!("{label} ({installed_count})"));
                     } else {
                         self.status_notice =
                             Some(format!("{} {}", s.pm_toast_failed, errors.join("; ")));
@@ -411,7 +455,7 @@ impl PluginManagerWindow {
         kind: MutationKind,
         cx: &mut Context<Self>,
     ) {
-        if self.busy_plugins.contains(&id) || self.updating_all {
+        if self.busy_plugins.contains(&id) || self.is_batch_running() {
             return;
         }
         self.busy_plugins.insert(id.clone());
@@ -432,7 +476,7 @@ impl PluginManagerWindow {
     }
 
     fn uninstall_plugin(&mut self, id: String, name: String, cx: &mut Context<Self>) {
-        if self.busy_plugins.contains(&id) || self.updating_all {
+        if self.busy_plugins.contains(&id) || self.is_batch_running() {
             return;
         }
         self.busy_plugins.insert(id.clone());
@@ -452,44 +496,74 @@ impl PluginManagerWindow {
         cx.notify();
     }
 
-    fn update_all_plugins(&mut self, cx: &mut Context<Self>) {
-        if self.updating_all {
+    fn run_batch_install(
+        &mut self,
+        targets: Vec<(String, String, ReleaseAsset)>,
+        is_core_pack: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_batch_running() || targets.is_empty() {
             return;
         }
-        let rows = self.build_merged_rows();
-        let targets: Vec<(String, ReleaseAsset)> = rows
-            .into_iter()
-            .filter(|r| r.has_update)
-            .filter_map(|r| r.download_asset.map(|a| (r.id, a)))
-            .collect();
-        if targets.is_empty() {
-            return;
-        }
-        self.updating_all = true;
-        for (id, _) in &targets {
+        let total = targets.len();
+        let first_name = targets[0].1.clone();
+        self.batch_progress = Some(BatchProgress {
+            done: 0,
+            total,
+            current_name: first_name,
+            is_core_pack,
+        });
+        for (id, _, _) in &targets {
             self.busy_plugins.insert(id.clone());
         }
         let tx = self.async_tx.clone();
         std::thread::Builder::new()
-            .name("glimpse-pm-update-all".to_string())
+            .name("glimpse-pm-batch".to_string())
             .spawn(move || {
                 release_preview_workers();
-                let mut updated = 0usize;
+                let mut succeeded = 0usize;
                 let mut errors = Vec::new();
-                for (id, asset) in targets {
+                for (idx, (id, name, asset)) in targets.into_iter().enumerate() {
+                    let _ = tx.send(ManagerAsyncResult::BatchProgress(BatchProgress {
+                        done: idx,
+                        total,
+                        current_name: name,
+                        is_core_pack,
+                    }));
                     match download_and_extract_single(&id, &asset) {
-                        Ok(_) => updated += 1,
+                        Ok(_) => succeeded += 1,
                         Err(err) => errors.push(format!("{id}: {err}")),
                     }
                 }
                 notify_plugins_reloaded();
-                let _ = tx.send(ManagerAsyncResult::BatchUpdated {
-                    updated_count: updated,
+                let _ = tx.send(ManagerAsyncResult::BatchCompleted {
+                    installed_count: succeeded,
+                    is_core_pack,
                     errors,
                 });
             })
             .ok();
         cx.notify();
+    }
+
+    fn update_all_plugins(&mut self, cx: &mut Context<Self>) {
+        let targets: Vec<(String, String, ReleaseAsset)> = self
+            .build_merged_rows()
+            .into_iter()
+            .filter(|r| r.has_update)
+            .filter_map(|r| r.download_asset.map(|a| (r.id, r.name, a)))
+            .collect();
+        self.run_batch_install(targets, false, cx);
+    }
+
+    fn install_core_pack(&mut self, cx: &mut Context<Self>) {
+        let targets: Vec<(String, String, ReleaseAsset)> = self
+            .build_merged_rows()
+            .into_iter()
+            .filter(|r| r.bundled && r.installed_version.is_none())
+            .filter_map(|r| r.download_asset.map(|a| (r.id, r.name, a)))
+            .collect();
+        self.run_batch_install(targets, true, cx);
     }
 
     fn build_merged_rows(&self) -> Vec<DisplayPluginRow> {
@@ -640,13 +714,24 @@ impl PluginManagerWindow {
             );
 
         if update_count > 0 {
+            let label = if let Some(bp) = self.batch_progress.as_ref().filter(|b| !b.is_core_pack) {
+                format!(
+                    "{} ({}/{}) · {}",
+                    s.pm_batch_progress,
+                    bp.done + 1,
+                    bp.total,
+                    bp.current_name
+                )
+            } else {
+                format!("{} ({update_count})", s.pm_btn_update_all)
+            };
             actions = actions.child(
                 Button::new("pm-btn-update-all")
                     .with_variant(ButtonVariant::Primary)
                     .compact()
                     .icon(LucideIcon::Download)
-                    .label(format!("{} ({update_count})", s.pm_btn_update_all))
-                    .disabled(self.updating_all)
+                    .label(label)
+                    .disabled(self.is_batch_running())
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.update_all_plugins(cx);
                     })),
@@ -917,6 +1002,121 @@ impl PluginManagerWindow {
             .into_any_element()
     }
 
+    fn render_core_pack_banner(
+        &self,
+        all_rows: &[DisplayPluginRow],
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let missing_core: Vec<&DisplayPluginRow> = all_rows
+            .iter()
+            .filter(|r| r.bundled && r.installed_version.is_none() && r.download_asset.is_some())
+            .collect();
+        let active_core_batch = self.batch_progress.as_ref().filter(|b| b.is_core_pack);
+        if missing_core.is_empty() && active_core_batch.is_none() {
+            return None;
+        }
+
+        let s = self.locale.strings();
+        let fg = cx.theme().foreground;
+        let muted = cx.theme().muted_foreground;
+        let (_, accent_fg, accent_bg) = active_accent_colors(cx);
+        let total_size: u64 = missing_core
+            .iter()
+            .filter_map(|r| r.download_asset.as_ref().map(|a| a.size))
+            .sum();
+
+        let btn_label = if let Some(bp) = active_core_batch {
+            format!(
+                "{} ({}/{}) · {}",
+                s.pm_batch_progress,
+                bp.done + 1,
+                bp.total,
+                bp.current_name
+            )
+        } else if total_size > 0 {
+            format!(
+                "{} ({} · {})",
+                s.pm_btn_install_core,
+                missing_core.len(),
+                format_bytes(total_size)
+            )
+        } else {
+            format!("{} ({})", s.pm_btn_install_core, missing_core.len())
+        };
+
+        Some(
+            div()
+                .id("pm-core-pack-banner")
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .w_full()
+                .px_3()
+                .py_3()
+                .rounded(px(10.0))
+                .bg(accent_bg)
+                .border_1()
+                .border_color(accent_fg.opacity(0.28))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_start()
+                        .gap_3()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .child(
+                            div()
+                                .w(px(34.0))
+                                .h(px(34.0))
+                                .rounded(px(9.0))
+                                .bg(accent_fg.opacity(0.16))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .flex_shrink_0()
+                                .child(
+                                    Icon::new(LucideIcon::Sparkles)
+                                        .size(px(16.0))
+                                        .text_color(accent_fg),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(3.0))
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(fg)
+                                        .child(s.pm_core_pack_title),
+                                )
+                                .child(
+                                    div().text_xs().text_color(muted).child(s.pm_core_pack_desc),
+                                ),
+                        ),
+                )
+                .child(
+                    Button::new("pm-btn-install-core-pack")
+                        .with_variant(ButtonVariant::Primary)
+                        .compact()
+                        .icon(LucideIcon::Download)
+                        .label(btn_label)
+                        .disabled(self.is_batch_running())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.install_core_pack(cx);
+                        })),
+                )
+                .into_any_element(),
+        )
+    }
+
     fn render_plugin_list(
         &self,
         all_rows: &[DisplayPluginRow],
@@ -1043,19 +1243,34 @@ impl PluginManagerWindow {
                     PluginManagerTab::Marketplace => s.pm_empty_marketplace,
                 }
             };
-            div()
+            let core_banner = if self.active_tab == PluginManagerTab::Installed && q.is_empty() {
+                self.render_core_pack_banner(all_rows, cx)
+            } else {
+                None
+            };
+            let mut empty_col = div()
                 .flex()
+                .flex_col()
                 .flex_1()
                 .size_full()
                 .items_center()
                 .justify_center()
+                .gap_4()
                 .p_6()
-                .text_sm()
-                .text_color(muted)
-                .child(empty_msg)
-                .into_any_element()
+                .child(div().text_sm().text_color(muted).child(empty_msg));
+            if let Some(banner) = core_banner {
+                empty_col = empty_col.child(div().w_full().max_w(px(560.0)).child(banner));
+            }
+            empty_col.into_any_element()
         } else {
             let mut list = div().flex().flex_col().gap_2().p_3().w_full();
+            if self.active_tab == PluginManagerTab::Marketplace
+                && q.is_empty()
+                && self.category == CategoryFilter::All
+                && let Some(banner) = self.render_core_pack_banner(all_rows, cx)
+            {
+                list = list.child(banner);
+            }
             let card_bg = cx
                 .theme()
                 .secondary
@@ -1202,7 +1417,7 @@ impl PluginManagerWindow {
                             } else {
                                 s.pm_btn_update
                             })
-                            .disabled(is_busy || self.updating_all)
+                            .disabled(is_busy || self.is_batch_running())
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.install_or_update_plugin(
                                     pid.clone(),
@@ -1246,7 +1461,7 @@ impl PluginManagerWindow {
                             } else {
                                 s.pm_btn_install
                             })
-                            .disabled(is_busy || self.updating_all)
+                            .disabled(is_busy || self.is_batch_running())
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.install_or_update_plugin(
                                     pid.clone(),
@@ -1268,7 +1483,7 @@ impl PluginManagerWindow {
                             .compact()
                             .icon(LucideIcon::Trash)
                             .tooltip(s.pm_btn_uninstall)
-                            .disabled(is_busy || self.updating_all)
+                            .disabled(is_busy || self.is_batch_running())
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.uninstall_plugin(pid.clone(), pname.clone(), cx);
                             })),

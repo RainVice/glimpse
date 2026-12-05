@@ -197,4 +197,10 @@ pub(super) const ZH_CN: Strings = Strings {
     pm_toast_up_to_date: "全部插件均为最新版本",
     pm_toast_failed: "操作失败：",
     pm_local_install_hint: "提示：双击任意 .glimpseplugin 文件也可本地安装插件。",
+    pm_core_pack_title: "官方基础预览套件",
+    pm_core_pack_desc: "一键安装日常高频预览插件：Office、PDF、Markdown、表格、电子书、图片、音视频、压缩包、字体、文件夹与代码高亮。",
+    pm_btn_install_core: "一键安装基础套件",
+    pm_batch_progress: "正在安装",
+    pm_toast_core_installed: "官方基础套件已安装完成",
+    fallback_find_plugin: "安装对应插件",
 };

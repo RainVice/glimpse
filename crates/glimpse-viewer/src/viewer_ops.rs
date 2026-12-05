@@ -1177,6 +1177,23 @@ impl GlimpseViewer {
                 self.status_notice = Some(message);
                 cx.notify();
             }
+            HostEffect::OpenPluginManager { query } => {
+                let cmd = glimpse_ipc::DaemonCommand::OpenPluginManager {
+                    tab: glimpse_core::PluginManagerTab::Marketplace,
+                    query: query.clone(),
+                };
+                if glimpse_ipc::send_message(&glimpse_ipc::daemon_endpoint(), &cmd).is_err()
+                    && glimpse_ipc::send_message(&glimpse_ipc::manager_endpoint(), &cmd).is_err()
+                    && let Ok(exe) = std::env::current_exe()
+                {
+                    let mut proc = std::process::Command::new(exe);
+                    proc.args(["--plugins", "--tab=marketplace"]);
+                    if let Some(q) = query.as_deref().map(str::trim).filter(|q| !q.is_empty()) {
+                        proc.arg(format!("--query={q}"));
+                    }
+                    let _ = proc.spawn();
+                }
+            }
         }
     }
 

@@ -371,6 +371,12 @@ pub struct Strings {
     pub pm_toast_up_to_date: &'static str,
     pub pm_toast_failed: &'static str,
     pub pm_local_install_hint: &'static str,
+    pub pm_core_pack_title: &'static str,
+    pub pm_core_pack_desc: &'static str,
+    pub pm_btn_install_core: &'static str,
+    pub pm_batch_progress: &'static str,
+    pub pm_toast_core_installed: &'static str,
+    pub fallback_find_plugin: &'static str,
 }
 
 impl Strings {

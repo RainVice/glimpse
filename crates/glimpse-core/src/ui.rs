@@ -325,6 +325,10 @@ pub enum HostEffect {
     Toast {
         message: String,
     },
+    /// Opens the standalone Plugin Marketplace window, optionally pre-filtered by a search query.
+    OpenPluginManager {
+        query: Option<String>,
+    },
 }
 
 /// Universal event target attached to any interactive widget, header item, status pill, or menu entry.
@@ -1083,6 +1087,11 @@ impl PluginView {
 /// Builds the built-in universal Hex / info fallback [`PluginView`] for unknown binary files or
 /// directories when no format plugin is installed.
 pub fn build_hex_fallback_view(probe: &FileProbe, cancel: &CancelToken) -> Result<PluginView> {
+    let find_plugin_label = crate::Locale::from_config_or_system(&crate::AppConfig::load())
+        .strings()
+        .fallback_find_plugin
+        .to_string();
+
     if probe.is_dir {
         let mut card_children = vec![
             UiNode::Text {
@@ -1104,6 +1113,19 @@ pub fn build_hex_fallback_view(probe: &FileProbe, cancel: &CancelToken) -> Resul
                 font_family: None,
                 selectable: false,
                 truncate: false,
+            },
+            UiNode::Button {
+                id: "fallback-find-folder-plugin".to_string(),
+                label: Some(find_plugin_label),
+                icon: Some(IconToken::Package),
+                tooltip: None,
+                primary: true,
+                active: false,
+                ghost: false,
+                disabled: false,
+                action: EventTarget::host(HostEffect::OpenPluginManager {
+                    query: Some("folder".to_string()),
+                }),
             },
         ];
         card_children.push(UiNode::Divider);
@@ -1200,6 +1222,26 @@ pub fn build_hex_fallback_view(probe: &FileProbe, cancel: &CancelToken) -> Resul
         probe.mime.as_deref().unwrap_or("Binary / Unknown"),
         format_bytes(probe.file_size)
     ));
+    let query_ext = probe
+        .extension
+        .as_deref()
+        .map(str::trim)
+        .filter(|e| !e.is_empty())
+        .map(str::to_string);
+    let btn_label = match &query_ext {
+        Some(ext) => format!("{find_plugin_label} (.{ext})"),
+        None => find_plugin_label,
+    };
+    view.header_items.push(HeaderItem::Button {
+        id: "fallback-find-plugin".to_string(),
+        icon: Some(IconToken::Package),
+        label: Some(btn_label),
+        tooltip: None,
+        active: false,
+        primary: true,
+        disabled: false,
+        action: EventTarget::host(HostEffect::OpenPluginManager { query: query_ext }),
+    });
     view.status_items.push(StatusItem::left(
         "hex-summary",
         format!(

@@ -53,6 +53,7 @@ fn main() -> Result<()> {
     if cli.plugins {
         let cmd = DaemonCommand::OpenPluginManager {
             tab: PluginManagerTab::Installed,
+            query: None,
         };
         if send_message(&manager_endpoint(), &cmd).is_ok() {
             return Ok(());

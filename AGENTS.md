@@ -31,11 +31,11 @@ Glimpse v2 uses a strict **3-process true microkernel architecture** with **0 fo
    - `gpui-kit` enables `gpui-fast/windows-manifest-provided-by-host`, so **`crates/glimpse-viewer/build.rs` MUST always embed `resources/windows/glimpse-viewer.manifest.xml` declaring `Microsoft.Windows.Common-Controls` `6.0.0.0`** (plus `PerMonitorV2` DPI & `SegmentHeap`).
    - While hidden (`!self.visible`) and not awaiting idle exit (`idle_exit_secs == 0`) or WebView reaping, the UI maintenance loop MUST park indefinitely on `AsyncWakeSignal` — **zero periodic timers, zero wakeups, 0% CPU**.
    - Call `native_platform().trim_working_set()` after hiding completes, after hidden pre-warm settles, and whenever an idle WebView is reaped.
-4. **Unified Single Plugin Directory (Visible, Uninstallable & Updatable Built-in Plugins)**:
-   - NEVER silently shadow-load a second hidden copy of built-in plugins ahead of user deletions.
-   - **Windows Installer (`glimpse.iss`)**: installs selected official plugins (including selectable `dev.glimpse.highlight` and `dev.glimpse.formatter`) directly into `{localappdata}\Glimpse\plugins\dev.glimpse.*`.
+4. **Unified Single Plugin Directory & Decoupled Online Core Pack Bootstrap**:
+   - NEVER bundle plugin binaries into `RainVice/glimpse` installers or silently shadow-load hidden built-in copies ahead of user deletions.
+   - **Windows Installer (`glimpse.iss`)** & **macOS (`Glimpse.app`)**: ship ONLY the 3-process core microkernel; plugins live exclusively in `{localappdata}\Glimpse\plugins` (Windows) or `~/Library/Application Support/Glimpse/plugins` (macOS).
    - **Windows Portable (`.zip`)**: ships `portable.mode` next to `Glimpse.exe`; `default_plugins_dir()` routes ALL plugin loading, installation, and tray "Open Plugins Folder" directly to `<portable_root>/plugins`.
-   - **macOS (`Glimpse.app`)**: ships read-only templates in `Contents/Resources/bundled-plugins/` and seeds them once into `~/Library/Application Support/Glimpse/plugins/` tracked by `.bundled-state.json`.
+   - **First-Run & On-Demand Bootstrap**: on a fresh install with zero plugins, `glimpse-daemon` opens the Marketplace once (`.bootstrap-prompted` marker prevents re-prompting) offering one-click installation of the Official Core Preview Pack from `index.json` (`bundled = true`), and fallback previews expose a direct "Find Plugin" action pre-filtered by file extension.
 5. **Zero Pre-Release Backward-Compatibility Baggage**:
    - Glimpse has NOT shipped a formal v1.0 release yet. **DO NOT** write backward-compatibility aliases, duplicated legacy IR fields, `#[serde(default)]` shims for old internal schemas, or old-install migration scripts.
    - Evolve `glimpse-core` IR, C-ABI v2, IPC schemas, and `RainVice/glimpse-plugin` cleanly in lockstep and delete obsolete fields/helpers immediately.
@@ -103,14 +103,10 @@ Glimpse v2 uses a strict **3-process true microkernel architecture** with **0 fo
    cargo clippy --workspace --all-targets -- -D warnings
    ```
    Keep all checks 100% green with zero warnings.
-2. **Dual-Repo Sync & Mandatory Plugin Packaging**:
-   - `RainVice/glimpse-plugin` pins `glimpse-core` / `glimpse-plugin-sdk` / `glimpse-plugin` to a specific commit `rev` of `RainVice/glimpse`.
-   - `RainVice/glimpse` bundles plugins from `bundled-plugins.json` (`RainVice/glimpse-plugin` @ `main`).
-   - Whenever `glimpse-core` or any plugin changes, ALWAYS execute in exact order:
-     1. Commit & push `RainVice/glimpse` → wait for `CI` green.
-     2. Update pinned `rev` in `glimpse-plugin/Cargo.toml`, commit & push `RainVice/glimpse-plugin` → wait for `CI` green.
-     3. **ALWAYS trigger `glimpse-plugin`'s `Release Plugins` workflow** (`.github/workflows/release.yml`) so standalone `.glimpseplugin` packages + SHA256 are built and published.
-     4. Trigger `glimpse`'s `Release Build` workflow (`.github/workflows/release.yml`) so the Windows installer (`Glimpse-Setup-x64.exe`), Windows portable (`Glimpse-Portable-x64.zip`), macOS DMG (`Glimpse-macos-arm64.dmg`), `.sha256` files, and `update-manifest.json` are uploaded as **separate** top-level Release assets (never bundled together inside a single archive).
+2. **Decoupled Dual-Repo Release Workflow**:
+   - `RainVice/glimpse-plugin` pins `glimpse-core` / `glimpse-plugin-sdk` / `glimpse-plugin` to a specific commit `rev` of `RainVice/glimpse` and independently publishes standalone `.glimpseplugin` + `.sha256` packages + `index.json` (source of truth for Official Core Pack & Marketplace).
+   - `RainVice/glimpse` releases ONLY the slim 3-process core microkernel (`Glimpse-Setup-x64.exe`, `Glimpse-Portable-x64.zip`, `Glimpse-macos-arm64.dmg`, `.sha256`, `update-manifest.json` as separate top-level assets) — plugin updates and core pack changes NEVER require re-releasing the main app.
+   - Only when `glimpse-core` IR / C-ABI changes do we sync `glimpse-plugin`'s pinned `rev` and re-release plugins.
 3. **Documentation Integrity**:
    - Preserve existing unrelated comments and docstrings. Keep changes clean, minimal, and unit-tested.
 

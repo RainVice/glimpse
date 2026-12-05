@@ -197,4 +197,10 @@ pub(super) const JA: Strings = Strings {
     pm_toast_up_to_date: "すべてのプラグインは最新です",
     pm_toast_failed: "操作に失敗しました：",
     pm_local_install_hint: "ヒント：.glimpseplugin ファイルをダブルクリックしてローカル導入できます。",
+    pm_core_pack_title: "公式コアプレビューパック",
+    pm_core_pack_desc: "Office・PDF・Markdown・表計算・電子書籍・画像・動画・音声・アーカイブ・フォント・フォルダ・コード強調を一括導入します。",
+    pm_btn_install_core: "コアパックを一括導入",
+    pm_batch_progress: "導入中",
+    pm_toast_core_installed: "公式コアプラグインを導入しました",
+    fallback_find_plugin: "プラグインを探す",
 };

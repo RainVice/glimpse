@@ -15,10 +15,7 @@ use glimpse_core::{CapabilityDecl, FileProbe, PluginManifest, PreviewErrorInfo};
 use tracing::{debug, warn};
 
 pub use glimpse_core::default_plugins_dir;
-pub use installer::{
-    bundled_template_dirs, inspect_package, install_package, sync_bundled_plugins_default,
-    sync_bundled_plugins_into, uninstall_plugin,
-};
+pub use installer::{inspect_package, install_package, uninstall_plugin};
 #[cfg(feature = "runtime")]
 pub use runtime::{CapabilityBusCallbacks, PluginHost, PluginLifecycleHook};
 
@@ -103,7 +100,6 @@ impl PluginRegistry {
 
     /// Loads plugins exclusively from the single unified plugins directory (`default_plugins_dir()`).
     pub fn load_default() -> Self {
-        let _ = sync_bundled_plugins_default();
         let mut registry = Self::new();
         let _ = registry.scan_dir(default_plugins_dir());
         registry

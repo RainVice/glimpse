@@ -183,7 +183,7 @@ fn init_gpui_theme(cx: &mut App) {
     Theme::set_scrollbar_mode(ScrollbarMode::Always, cx);
 }
 
-fn run_plugin_manager_window(initial_tab: PluginManagerTab) {
+fn run_plugin_manager_window(initial_tab: PluginManagerTab, initial_query: Option<String>) {
     let ep = manager_endpoint();
     let ipc_queue = match IpcServer::bind(&ep) {
         Ok(server) => {
@@ -191,7 +191,13 @@ fn run_plugin_manager_window(initial_tab: PluginManagerTab) {
             Some(spawn_viewer_ipc_listener(server))
         }
         Err(IpcError::Io(err)) if err.kind() == ErrorKind::AddrInUse => {
-            let _ = send_message(&ep, &DaemonCommand::OpenPluginManager { tab: initial_tab });
+            let _ = send_message(
+                &ep,
+                &DaemonCommand::OpenPluginManager {
+                    tab: initial_tab,
+                    query: initial_query,
+                },
+            );
             return;
         }
         Err(err) => {
@@ -201,10 +207,12 @@ fn run_plugin_manager_window(initial_tab: PluginManagerTab) {
     };
 
     let ipc_queue_cell = std::cell::RefCell::new(ipc_queue);
+    let query_cell = std::cell::RefCell::new(initial_query);
     application().with_assets(GlimpseAssets).run(move |cx| {
         init_gpui_theme(cx);
         let bounds = Bounds::centered(None, size(px(940.0), px(640.0)), cx);
         let queue = ipc_queue_cell.borrow_mut().take();
+        let query = query_cell.borrow_mut().take();
 
         #[cfg(target_os = "windows")]
         let backdrop = WindowBackgroundAppearance::MicaBackdrop;
@@ -229,7 +237,9 @@ fn run_plugin_manager_window(initial_tab: PluginManagerTab) {
                 ..Default::default()
             },
             cx,
-            move |window, cx| cx.new(|cx| PluginManagerWindow::new(initial_tab, queue, window, cx)),
+            move |window, cx| {
+                cx.new(|cx| PluginManagerWindow::new(initial_tab, query, queue, window, cx))
+            },
         )
         .expect("failed to open Glimpse Plugin Manager window");
     });
@@ -249,6 +259,7 @@ fn main() {
     let mut hidden_mode = false;
     let mut plugins_mode = false;
     let mut manager_tab = PluginManagerTab::Installed;
+    let mut manager_query: Option<String> = None;
     let mut initial_paths = Vec::new();
     for arg in std::env::args_os().skip(1) {
         let s = arg.to_string_lossy();
@@ -264,13 +275,18 @@ fn main() {
                 "marketplace" => PluginManagerTab::Marketplace,
                 _ => PluginManagerTab::Installed,
             };
+        } else if let Some(q_val) = s.strip_prefix("--query=") {
+            let trimmed = q_val.trim();
+            if !trimmed.is_empty() {
+                manager_query = Some(trimmed.to_string());
+            }
         } else {
             initial_paths.push(PathBuf::from(arg));
         }
     }
 
     if plugins_mode {
-        run_plugin_manager_window(manager_tab);
+        run_plugin_manager_window(manager_tab, manager_query);
         return;
     }
 
