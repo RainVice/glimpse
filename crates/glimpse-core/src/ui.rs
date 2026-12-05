@@ -894,38 +894,6 @@ pub enum UiNode {
 }
 
 impl UiNode {
-    pub fn column(children: Vec<UiNode>) -> Self {
-        Self::Stack {
-            direction: Direction::Column,
-            gap: 8.0,
-            padding: 0.0,
-            align: Align::Stretch,
-            justify: Justify::Start,
-            surface: SurfaceStyle::None,
-            border: false,
-            rounded: false,
-            fill: false,
-            max_width: None,
-            children,
-        }
-    }
-
-    pub fn row(children: Vec<UiNode>) -> Self {
-        Self::Stack {
-            direction: Direction::Row,
-            gap: 8.0,
-            padding: 0.0,
-            align: Align::Center,
-            justify: Justify::Start,
-            surface: SurfaceStyle::None,
-            border: false,
-            rounded: false,
-            fill: false,
-            max_width: None,
-            children,
-        }
-    }
-
     pub fn text(text: impl Into<String>) -> Self {
         Self::Text {
             text: text.into(),
@@ -949,6 +917,25 @@ impl UiNode {
             font_family: None,
             selectable: false,
             truncate: true,
+        }
+    }
+
+    /// Depth-first search across the active UI tree (visiting `Split::right` before `left` and
+    /// only the active `Tabs` panel), returning the first non-`None` result.
+    pub fn find_map<'a, T>(&'a self, f: &mut impl FnMut(&'a UiNode) -> Option<T>) -> Option<T> {
+        if let Some(found) = f(self) {
+            return Some(found);
+        }
+        match self {
+            Self::Stack { children, .. } => children.iter().find_map(|c| c.find_map(f)),
+            Self::Scroll { child, .. } => child.find_map(f),
+            Self::Split { left, right, .. } => right.find_map(f).or_else(|| left.find_map(f)),
+            Self::Tabs { active, tabs, .. } => tabs
+                .iter()
+                .find(|t| &t.id == active)
+                .or_else(|| tabs.first())
+                .and_then(|t| t.body.find_map(f)),
+            _ => None,
         }
     }
 
@@ -995,7 +982,7 @@ impl UiNode {
     /// Finds the primary `VirtualText` node in this UI tree (if any), used generically by host
     /// chrome/search/contributor/GoToLine utilities without knowing any plugin format.
     pub fn find_virtual_text(&self) -> Option<(&str, &str, Option<&str>, &str)> {
-        match self {
+        self.find_map(&mut |node| match node {
             Self::VirtualText {
                 id,
                 content,
@@ -1008,18 +995,8 @@ impl UiNode {
                 language.as_deref(),
                 file_name.as_str(),
             )),
-            Self::Stack { children, .. } => children.iter().find_map(Self::find_virtual_text),
-            Self::Scroll { child, .. } => child.find_virtual_text(),
-            Self::Split { left, right, .. } => right
-                .find_virtual_text()
-                .or_else(|| left.find_virtual_text()),
-            Self::Tabs { active, tabs, .. } => tabs
-                .iter()
-                .find(|t| &t.id == active)
-                .or_else(|| tabs.first())
-                .and_then(|t| t.body.find_virtual_text()),
             _ => None,
-        }
+        })
     }
 }
 

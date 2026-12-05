@@ -136,6 +136,7 @@ pub struct ViewportHighlightResult {
 
 /// Generic, 100% format-blind GPUI rendering state for any [`PluginView`] tree.
 /// Resetting `ViewSurfaceState::default()` guarantees zero state leak across file switches.
+#[derive(Default)]
 pub struct ViewSurfaceState {
     pub blob_images: HashMap<String, Arc<Image>>,
     pub file_images: HashMap<String, (Arc<Image>, u32, u32)>,
@@ -165,37 +166,8 @@ pub struct ViewSurfaceState {
     pub active_webframe: Option<ActiveWebFrame>,
     pub sidebar_open: Option<bool>,
     pub lightbox: Option<LightboxState>,
-}
-
-impl Default for ViewSurfaceState {
-    fn default() -> Self {
-        Self {
-            blob_images: HashMap::new(),
-            file_images: HashMap::new(),
-            remote_images: HashMap::new(),
-            pending_remote_images: 0,
-            svg_sources: HashMap::new(),
-            parsed_svgs: HashMap::new(),
-            rendered_svgs: HashMap::new(),
-            media_stages: HashMap::new(),
-            media_rotations: HashMap::new(),
-            media_checkerboards: HashMap::new(),
-            page_flows: HashMap::new(),
-            synced_list_active: HashMap::new(),
-            scroll_handles: HashMap::new(),
-            virtual_texts: HashMap::new(),
-            busy_contributor: None,
-            grid_selections: HashMap::new(),
-            text_inputs: HashMap::new(),
-            input_subscriptions: Vec::new(),
-            selection_handles: Vec::new(),
-            selection_subscriptions: Vec::new(),
-            webview_bounds: Rc::new(Cell::new(None)),
-            active_webframe: None,
-            sidebar_open: None,
-            lightbox: None,
-        }
-    }
+    /// Cached host basic Inspector fields computed once on view load (avoids 60fps disk probing).
+    pub host_basic_fields: Vec<glimpse_core::InspectorField>,
 }
 
 /// Nested preview state mounted inside a container plugin's `UiNode::EmbeddedPreview` slot.

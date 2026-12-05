@@ -22,12 +22,11 @@ pub struct PageFlowState {
     pub page_count: usize,
     pub sync_thumb_list_id: Option<String>,
     pub page_dims: Vec<(u32, u32)>,
-    /// Cached `(top_y, page_disp_h, row_height)` for each page under the latest viewport & zoom.
-    pub layout_offsets: Vec<(f32, f32, f32)>,
+    /// Cached `(top_y, disp_w, disp_h, row_height)` for each page under the latest viewport & zoom.
+    pub layout_rects: Vec<(f32, f32, f32, f32)>,
     pub last_viewport_w: f32,
     pub last_viewport_h: f32,
-    /// True once real `ScrollHandle::bounds()` has been measured at least once.
-    pub has_measured_bounds: bool,
+    pub last_natural_content_w: f32,
     pub last_content_w: f32,
     pub last_total_h: f32,
     pub last_synced_thumb: Option<usize>,
@@ -51,28 +50,15 @@ impl PageFlowState {
             page_count,
             sync_thumb_list_id,
             page_dims,
-            layout_offsets: Vec::new(),
+            layout_rects: Vec::new(),
             last_viewport_w: 800.0,
             last_viewport_h: 640.0,
-            has_measured_bounds: false,
+            last_natural_content_w: 800.0,
             last_content_w: 800.0,
             last_total_h: 640.0,
             last_synced_thumb: None,
             pending_jump_page: None,
             drag_origin: None,
-        }
-    }
-
-    /// Seeds the viewport estimate from `window.viewport_size()` before the first GPUI prepaint
-    /// populates `ScrollHandle::bounds()`, eliminating Frame-1 size jumps.
-    pub fn seed_viewport_hint(&mut self, est_w: f32, est_h: f32) {
-        if !self.has_measured_bounds {
-            if est_w.is_finite() && est_w > 64.0 {
-                self.last_viewport_w = est_w;
-            }
-            if est_h.is_finite() && est_h > 64.0 {
-                self.last_viewport_h = est_h;
-            }
         }
     }
 
@@ -99,8 +85,7 @@ impl PageFlowState {
         let nat_w = w_px.max(1) as f32;
         let nat_h = h_px.max(1) as f32;
         let aspect = (nat_w / nat_h).clamp(0.15, 6.0);
-        let single_page = self.page_count <= 1;
-        let caption_h = if single_page {
+        let caption_h = if self.page_count <= 1 {
             0.0
         } else {
             PAGE_FLOW_CAPTION_H
@@ -120,24 +105,20 @@ impl PageFlowState {
                 }
                 (disp_w.max(120.0), disp_h.max(120.0))
             }
-            PageFitMode::FitWidth | PageFitMode::Auto => {
-                let disp_w = ref_w;
-                let disp_h = disp_w / aspect;
-                (disp_w, disp_h)
-            }
+            PageFitMode::FitWidth | PageFitMode::Auto => (ref_w, ref_w / aspect),
             PageFitMode::Manual => {
                 let z = self.zoom.clamp(PAGE_FLOW_MIN_ZOOM, PAGE_FLOW_MAX_ZOOM);
                 let disp_w = (ref_w * z).max(160.0);
-                let disp_h = disp_w / aspect;
-                (disp_w, disp_h)
+                (disp_w, disp_w / aspect)
             }
         }
     }
 
     /// Returns the effective zoom percentage shown in the header stepper (`25..=500`).
     pub fn effective_zoom_pct(&self) -> u32 {
-        let ratio = self.effective_zoom_ratio();
-        (ratio * 100.0).round().clamp(25.0, 500.0) as u32
+        (self.effective_zoom_ratio() * 100.0)
+            .round()
+            .clamp(25.0, 500.0) as u32
     }
 
     /// Returns the effective zoom factor relative to `fit_width_ref`, used for smooth transitions
@@ -155,7 +136,7 @@ impl PageFlowState {
         }
     }
 
-    /// Recomputes layout offsets for every page and returns `(content_w, total_h)`.
+    /// Recomputes layout rects for every page and returns `(content_w, total_h)`.
     pub fn recompute_layout(&mut self, vp_w: f32, vp_h: f32) -> (f32, f32) {
         if vp_w.is_finite() && vp_w > 64.0 {
             self.last_viewport_w = vp_w;
@@ -163,31 +144,32 @@ impl PageFlowState {
         if vp_h.is_finite() && vp_h > 64.0 {
             self.last_viewport_h = vp_h;
         }
-        let single_page = self.page_count <= 1;
-        let caption_h = if single_page {
+        let caption_h = if self.page_count <= 1 {
             0.0
         } else {
             PAGE_FLOW_CAPTION_H
         };
         let mut y = PAGE_FLOW_PAD_Y;
-        let mut max_page_w: f32 = 0.0;
-        self.layout_offsets.clear();
-        self.layout_offsets.reserve(self.page_dims.len());
+        let mut max_sheet_w: f32 = 0.0;
+        self.layout_rects.clear();
+        self.layout_rects.reserve(self.page_dims.len());
         for (idx, &(w, h)) in self.page_dims.iter().enumerate() {
             let (disp_w, disp_h) =
                 self.compute_page_size(w, h, self.last_viewport_w, self.last_viewport_h);
             let sheet_w = disp_w + PAGE_FLOW_SHEET_BORDER;
             let sheet_h = disp_h + PAGE_FLOW_SHEET_BORDER;
-            max_page_w = max_page_w.max(sheet_w);
+            max_sheet_w = max_sheet_w.max(sheet_w);
             let row_h = sheet_h + caption_h;
-            self.layout_offsets.push((y, sheet_h, row_h));
+            self.layout_rects.push((y, disp_w, disp_h, row_h));
             y += row_h;
             if idx + 1 < self.page_dims.len() {
                 y += PAGE_FLOW_GAP;
             }
         }
         let total_h = y + PAGE_FLOW_PAD_Y;
-        let content_w = (max_page_w + PAGE_FLOW_PAD_X * 2.0).max(self.last_viewport_w);
+        let natural_content_w = max_sheet_w + PAGE_FLOW_PAD_X * 2.0;
+        let content_w = natural_content_w.max(self.last_viewport_w);
+        self.last_natural_content_w = natural_content_w;
         self.last_content_w = content_w;
         self.last_total_h = total_h;
         (content_w, total_h)
@@ -199,7 +181,7 @@ impl PageFlowState {
     pub fn compute_anchored_scroll(
         old_content_w: f32,
         old_total_h: f32,
-        old_offsets: &[(f32, f32, f32)],
+        old_rects: &[(f32, f32, f32, f32)],
         old_zoom_ratio: f32,
         old_scroll_x: f32,
         old_scroll_y: f32,
@@ -209,7 +191,7 @@ impl PageFlowState {
         rel_y: f32,
         new_content_w: f32,
         new_total_h: f32,
-        new_offsets: &[(f32, f32, f32)],
+        new_rects: &[(f32, f32, f32, f32)],
         new_zoom_ratio: f32,
     ) -> (f32, f32) {
         let max_scroll_x = (new_content_w - vp_w).max(0.0);
@@ -220,7 +202,7 @@ impl PageFlowState {
         let old_content_x = old_scroll_x.max(0.0) + rel_x;
         let old_content_y = old_scroll_y.max(0.0) + rel_y;
 
-        if old_offsets.is_empty() || new_offsets.len() != old_offsets.len() {
+        if old_rects.is_empty() || new_rects.len() != old_rects.len() {
             let ratio = (new_zoom_ratio / old_zoom_ratio.max(0.01)).max(0.01);
             let dx = old_content_x - old_content_w * 0.5;
             let new_cx = new_content_w * 0.5 + dx * ratio;
@@ -236,7 +218,7 @@ impl PageFlowState {
         // never introduce vertical drift while zooming in/out on later pages.
         let mut anchor_idx = 0usize;
         let mut best_dist = f32::MAX;
-        for (idx, &(top, _disp_h, row_h)) in old_offsets.iter().enumerate() {
+        for (idx, &(top, _dw, _dh, row_h)) in old_rects.iter().enumerate() {
             let page_top = old_v_pad + top;
             let page_bottom = page_top + row_h;
             if old_content_y >= page_top && old_content_y <= page_bottom {
@@ -254,8 +236,10 @@ impl PageFlowState {
             }
         }
 
-        let (old_top, old_page_h, _) = old_offsets[anchor_idx];
-        let (new_top, new_page_h, _) = new_offsets[anchor_idx];
+        let (old_top, _, old_dh, _) = old_rects[anchor_idx];
+        let (new_top, _, new_dh, _) = new_rects[anchor_idx];
+        let old_page_h = old_dh + PAGE_FLOW_SHEET_BORDER;
+        let new_page_h = new_dh + PAGE_FLOW_SHEET_BORDER;
         let scale_ratio = if old_page_h > 0.5 {
             new_page_h / old_page_h
         } else {
@@ -299,13 +283,13 @@ impl PageFlowState {
 
     /// Resolves the 0-based page index crossing the viewport focus line (`scroll_y + 0.40 * vp_h`).
     pub fn page_at_scroll(&self, scroll_y: f32, vp_h: f32) -> usize {
-        if self.layout_offsets.is_empty() {
+        if self.layout_rects.is_empty() {
             return 0;
         }
         let anchor = (scroll_y.max(0.0)) + vp_h.max(100.0) * 0.40;
         let mut best_idx = 0usize;
         let mut best_dist = f32::MAX;
-        for (idx, &(top, _disp_h, row_h)) in self.layout_offsets.iter().enumerate() {
+        for (idx, &(top, _dw, _dh, row_h)) in self.layout_rects.iter().enumerate() {
             let bottom = top + row_h;
             if anchor >= top && anchor <= bottom {
                 return idx;
@@ -325,7 +309,7 @@ impl PageFlowState {
 
     /// Returns the target vertical scroll offset (`>= 0.0`) to align page `index` near the top.
     pub fn scroll_y_for_page(&self, index: usize) -> f32 {
-        let Some(&(top, _, _)) = self.layout_offsets.get(index) else {
+        let Some(&(top, _, _, _)) = self.layout_rects.get(index) else {
             return 0.0;
         };
         (top - PAGE_FLOW_PAD_Y).max(0.0)
@@ -397,42 +381,25 @@ where
             .into_any_element();
     }
 
-    let bounds_size = scroll_handle.bounds().size;
-    let raw_w: f32 = bounds_size.width.into();
-    let raw_h: f32 = bounds_size.height.into();
-    let vp_w = if raw_w.is_finite() && raw_w > 64.0 {
-        raw_w
+    let fallback_state;
+    let layout = if state.layout_rects.len() == pages.len() {
+        state
     } else {
-        state.last_viewport_w
+        fallback_state = {
+            let mut s = state.clone();
+            s.page_dims = pages.iter().map(|p| (p.width, p.height)).collect();
+            s.page_count = pages.len();
+            s.recompute_layout(s.last_viewport_w, s.last_viewport_h);
+            s
+        };
+        &fallback_state
     };
-    let vp_h = if raw_h.is_finite() && raw_h > 64.0 {
-        raw_h
-    } else {
-        state.last_viewport_h
-    };
-
     let single_page = pages.len() <= 1;
-    let caption_h = if single_page {
-        0.0
-    } else {
-        PAGE_FLOW_CAPTION_H
-    };
-
-    let mut total_h = PAGE_FLOW_PAD_Y * 2.0;
-    let mut max_sheet_w: f32 = 0.0;
-    let mut sizes = Vec::with_capacity(pages.len());
-    for (idx, p) in pages.iter().enumerate() {
-        let (dw, dh) = state.compute_page_size(p.width, p.height, vp_w, vp_h);
-        max_sheet_w = max_sheet_w.max(dw + PAGE_FLOW_SHEET_BORDER);
-        total_h += dh + PAGE_FLOW_SHEET_BORDER + caption_h;
-        if idx + 1 < pages.len() {
-            total_h += PAGE_FLOW_GAP;
-        }
-        sizes.push((dw, dh));
-    }
-
-    let natural_content_w = max_sheet_w + PAGE_FLOW_PAD_X * 2.0;
-    let content_w = natural_content_w.max(vp_w);
+    let vp_w = layout.last_viewport_w;
+    let vp_h = layout.last_viewport_h;
+    let natural_content_w = layout.last_natural_content_w;
+    let content_w = layout.last_content_w;
+    let total_h = layout.last_total_h;
     let can_pan = natural_content_w > vp_w + 1.0 || total_h > vp_h + 1.0;
 
     let PageFlowCallbacks {
@@ -496,7 +463,9 @@ where
             on_mouse_up(window, cx);
         });
 
-    for (idx, (page, (disp_w, disp_h))) in pages.iter().zip(sizes).enumerate() {
+    for (idx, (page, &(_, disp_w, disp_h, _))) in
+        pages.iter().zip(layout.layout_rects.iter()).enumerate()
+    {
         let is_match = search.is_active() && search.is_match(&page.searchable_text);
         let is_active_match = active_match_idx == Some(idx) && is_match;
 
@@ -614,7 +583,7 @@ mod tests {
         let vp_w = 848.0;
         let vp_h = 700.0;
         let (old_cw, old_th) = flow.recompute_layout(vp_w, vp_h);
-        let old_offsets = flow.layout_offsets.clone();
+        let old_rects = flow.layout_rects.clone();
         let old_ratio = flow.effective_zoom_ratio();
 
         // Scroll to page 3 and hover near its bottom-right quadrant.
@@ -631,7 +600,7 @@ mod tests {
         let (new_sx, new_sy) = PageFlowState::compute_anchored_scroll(
             old_cw,
             old_th,
-            &old_offsets,
+            &old_rects,
             old_ratio,
             old_scroll_x,
             old_scroll_y,
@@ -641,15 +610,15 @@ mod tests {
             rel_y,
             new_cw,
             new_th,
-            &flow.layout_offsets,
+            &flow.layout_rects,
             new_ratio,
         );
 
         // Verify the page-relative Y coordinate under rel_y matches before and after zoom.
-        let (old_top, old_ph, _) = old_offsets[2];
-        let (new_top, new_ph, _) = flow.layout_offsets[2];
-        let old_frac_y = (old_scroll_y + rel_y - old_top) / old_ph;
-        let new_frac_y = (new_sy + rel_y - new_top) / new_ph;
+        let (old_top, _, old_dh, _) = old_rects[2];
+        let (new_top, _, new_dh, _) = flow.layout_rects[2];
+        let old_frac_y = (old_scroll_y + rel_y - old_top) / (old_dh + PAGE_FLOW_SHEET_BORDER);
+        let new_frac_y = (new_sy + rel_y - new_top) / (new_dh + PAGE_FLOW_SHEET_BORDER);
         assert!((old_frac_y - new_frac_y).abs() < 1e-3);
 
         // Verify horizontal offset shifted right so the right-side cursor pixel stays locked.
@@ -679,22 +648,15 @@ mod tests {
     }
 
     #[test]
-    fn viewport_hint_applies_only_before_real_bounds_and_fit_page_fits_single_sheet() {
+    fn recompute_layout_caches_rects_and_fits_single_page_without_overflow() {
         let mut flow = PageFlowState::new(PageFitMode::Auto, None, vec![(800, 1200)]);
-        flow.seed_viewport_hint(1400.0, 900.0);
-        assert!((flow.last_viewport_w - 1400.0).abs() < 0.01);
-        assert!((flow.last_viewport_h - 900.0).abs() < 0.01);
-
         let (_cw, total_h) = flow.recompute_layout(1400.0, 900.0);
-        let (_, disp_h) = flow.compute_page_size(800, 1200, 1400.0, 900.0);
+        assert_eq!(flow.layout_rects.len(), 1);
+        let (top_y, disp_w, disp_h, row_h) = flow.layout_rects[0];
+        assert!((top_y - PAGE_FLOW_PAD_Y).abs() < 0.01);
+        assert!(disp_w > 0.0 && disp_h > 0.0);
+        assert!((row_h - (disp_h + PAGE_FLOW_SHEET_BORDER)).abs() < 0.01);
         assert!((total_h - (disp_h + PAGE_FLOW_SHEET_BORDER + PAGE_FLOW_PAD_Y * 2.0)).abs() < 0.01);
         assert!(total_h <= 900.0 + 0.01);
-
-        // Once measured bounds arrive, subsequent hints must never overwrite real dimensions.
-        flow.has_measured_bounds = true;
-        flow.recompute_layout(1280.0, 820.0);
-        flow.seed_viewport_hint(1920.0, 1080.0);
-        assert!((flow.last_viewport_w - 1280.0).abs() < 0.01);
-        assert!((flow.last_viewport_h - 820.0).abs() < 0.01);
     }
 }

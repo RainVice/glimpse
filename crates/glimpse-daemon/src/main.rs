@@ -277,79 +277,27 @@ fn spawn_keyboard_worker(
                         if !supervisor.is_running() || !platform.is_file_manager_ready() {
                             continue;
                         }
-                        std::thread::sleep(ARROW_DEBOUNCE);
-                        let mut latest_was_cancel = false;
-                        while let Ok(next_key) = rx.try_recv() {
-                            if matches!(next_key, HookKey::Escape | HookKey::Enter) {
-                                latest_was_cancel = true;
-                            }
-                        }
-                        if latest_was_cancel {
-                            if platform.is_file_manager_ready() {
-                                let _ = supervisor.send_if_running(&DaemonCommand::Close);
-                            }
-                            continue;
-                        }
-
-                        if let Ok(Some(snapshot)) = platform.resolve_selection()
-                            && !snapshot.selected.is_empty()
-                        {
-                            let cmd = DaemonCommand::Preview {
-                                req_id: req_gen.next_id(),
-                                paths: snapshot.selected,
-                                only_if_visible: true,
-                                respect_pin: true,
-                            };
-                            let _ = supervisor.send_if_running(&cmd);
-                        }
+                        follow_explorer_selection(
+                            ARROW_DEBOUNCE,
+                            false,
+                            &rx,
+                            &platform,
+                            &supervisor,
+                            &req_gen,
+                        );
                     }
                     HookKey::MouseClick => {
                         if !supervisor.is_running() || !platform.is_foreground_file_manager() {
                             continue;
                         }
-                        // Allow File Explorer / Desktop to settle its selection after mouse-up.
-                        std::thread::sleep(Duration::from_millis(55));
-                        let mut saw_space = false;
-                        let mut saw_cancel = false;
-                        while let Ok(next_key) = rx.try_recv() {
-                            match next_key {
-                                HookKey::Space => saw_space = true,
-                                HookKey::Escape | HookKey::Enter => saw_cancel = true,
-                                _ => {}
-                            }
-                        }
-                        if saw_cancel {
-                            if platform.is_file_manager_ready() {
-                                let _ = supervisor.send_if_running(&DaemonCommand::Close);
-                            }
-                            continue;
-                        }
-                        if saw_space {
-                            if let Ok(Some(snapshot)) = platform.resolve_selection()
-                                && !snapshot.selected.is_empty()
-                            {
-                                let cmd = DaemonCommand::Toggle {
-                                    req_id: req_gen.next_id(),
-                                    paths: snapshot.selected,
-                                };
-                                let _ = supervisor.dispatch(&cmd);
-                            }
-                            continue;
-                        }
-                        if !platform.is_file_manager_ready() {
-                            continue;
-                        }
-                        if let Ok(Some(snapshot)) = platform.resolve_selection()
-                            && !snapshot.selected.is_empty()
-                        {
-                            let cmd = DaemonCommand::Preview {
-                                req_id: req_gen.next_id(),
-                                paths: snapshot.selected,
-                                only_if_visible: true,
-                                respect_pin: true,
-                            };
-                            let _ = supervisor.send_if_running(&cmd);
-                        }
+                        follow_explorer_selection(
+                            Duration::from_millis(55),
+                            true,
+                            &rx,
+                            &platform,
+                            &supervisor,
+                            &req_gen,
+                        );
                     }
                     HookKey::Escape | HookKey::Enter => {
                         if platform.is_file_manager_ready() {
@@ -360,6 +308,58 @@ fn spawn_keyboard_worker(
             }
         })?;
     Ok(())
+}
+
+fn follow_explorer_selection(
+    debounce: Duration,
+    preserve_space: bool,
+    rx: &Receiver<HookKey>,
+    platform: &dyn PlatformBridge,
+    supervisor: &ViewerSupervisor,
+    req_gen: &RequestIdGenerator,
+) {
+    std::thread::sleep(debounce);
+    let mut saw_space = false;
+    let mut saw_cancel = false;
+    while let Ok(next_key) = rx.try_recv() {
+        match next_key {
+            HookKey::Space if preserve_space => saw_space = true,
+            HookKey::Escape | HookKey::Enter => saw_cancel = true,
+            _ => {}
+        }
+    }
+    if saw_cancel {
+        if platform.is_file_manager_ready() {
+            let _ = supervisor.send_if_running(&DaemonCommand::Close);
+        }
+        return;
+    }
+    if saw_space {
+        if let Ok(Some(snapshot)) = platform.resolve_selection()
+            && !snapshot.selected.is_empty()
+        {
+            let cmd = DaemonCommand::Toggle {
+                req_id: req_gen.next_id(),
+                paths: snapshot.selected,
+            };
+            let _ = supervisor.dispatch(&cmd);
+        }
+        return;
+    }
+    if preserve_space && !platform.is_file_manager_ready() {
+        return;
+    }
+    if let Ok(Some(snapshot)) = platform.resolve_selection()
+        && !snapshot.selected.is_empty()
+    {
+        let cmd = DaemonCommand::Preview {
+            req_id: req_gen.next_id(),
+            paths: snapshot.selected,
+            only_if_visible: true,
+            respect_pin: true,
+        };
+        let _ = supervisor.send_if_running(&cmd);
+    }
 }
 
 fn spawn_foreground_worker(

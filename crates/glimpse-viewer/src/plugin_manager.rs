@@ -21,7 +21,7 @@ use gpui_kit::{
         ActiveTheme, Icon, Sizable,
         button::{Button, ButtonVariant, ButtonVariants},
         input::{Input, InputEvent, InputState},
-        theme::{Theme, ThemeMode},
+        theme::Theme,
     },
     prelude::FluentBuilder as _,
     *,
@@ -34,15 +34,8 @@ use crate::{
         IslandPane, island_canvas_bg, island_card, island_panel_header, render_island_workspace,
     },
     ui_runtime::active_accent_colors,
+    viewer_lifecycle::resolve_theme_mode,
 };
-
-fn resolve_theme_mode(pref: ThemePreference, appearance: WindowAppearance) -> ThemeMode {
-    match pref {
-        ThemePreference::System => ThemeMode::from(appearance),
-        ThemePreference::Light => ThemeMode::Light,
-        ThemePreference::Dark => ThemeMode::Dark,
-    }
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CategoryFilter {

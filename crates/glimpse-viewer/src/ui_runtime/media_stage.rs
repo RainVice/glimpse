@@ -25,8 +25,6 @@ pub struct ImageStageState {
     pub pan_y: f32,
     pub drag_origin: Option<(f32, f32, f32, f32)>,
     pub bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
-    /// Estimated viewport size from `window.viewport_size()` used before Frame-1 bounds paint.
-    pub fallback_size: Option<(f32, f32)>,
 }
 
 impl Default for ImageStageState {
@@ -37,23 +35,11 @@ impl Default for ImageStageState {
             pan_y: 0.0,
             drag_origin: None,
             bounds: Rc::new(Cell::new(None)),
-            fallback_size: None,
         }
     }
 }
 
 impl ImageStageState {
-    pub fn seed_viewport_hint(&mut self, est_w: f32, est_h: f32) {
-        if self.bounds.get().is_none()
-            && est_w.is_finite()
-            && est_w > 64.0
-            && est_h.is_finite()
-            && est_h > 64.0
-        {
-            self.fallback_size = Some((est_w, est_h));
-        }
-    }
-
     pub fn reset(&mut self) {
         self.scale = None;
         self.pan_x = 0.0;
@@ -73,7 +59,7 @@ impl ImageStageState {
                 return (w, h);
             }
         }
-        self.fallback_size.unwrap_or((820.0, 540.0))
+        (820.0, 540.0)
     }
 
     pub fn fit_scale(&self, img_w: u32, img_h: u32) -> f32 {
@@ -352,6 +338,7 @@ pub fn render_interactive_media_stage(
         (raw_width.max(1), raw_height.max(1))
     };
 
+    let native_fit = stage.scale.is_none() && stage.pan_x.abs() < 0.5 && stage.pan_y.abs() < 0.5;
     let scale = stage.effective_scale(eff_w, eff_h);
     let draw_w = (eff_w as f32 * scale).max(12.0);
     let draw_h = (eff_h as f32 * scale).max(12.0);
@@ -365,22 +352,23 @@ pub fn render_interactive_media_stage(
     )
     .size_full();
 
+    let style_img = |el: Img| -> AnyElement {
+        let el = if native_fit {
+            el.w(px(eff_w as f32))
+                .h(px(eff_h as f32))
+                .max_w_full()
+                .max_h_full()
+        } else {
+            el.w(px(draw_w)).h(px(draw_h))
+        };
+        el.object_fit(ObjectFit::Contain).into_any_element()
+    };
+
     let media_el: AnyElement = match surface {
-        Some(PreparedMediaSurface::Raster(image)) => {
-            let mut im = img(Arc::clone(image))
-                .w(px(draw_w))
-                .h(px(draw_h))
-                .object_fit(ObjectFit::Contain);
-            if !rotation_quarters.is_multiple_of(4) {
-                im = im.w(px(draw_w)).h(px(draw_h));
-            }
-            im.into_any_element()
+        Some(PreparedMediaSurface::Raster(image)) => style_img(img(Arc::clone(image))),
+        Some(PreparedMediaSurface::RenderedSvg(render_img)) => {
+            style_img(img(Arc::clone(render_img)))
         }
-        Some(PreparedMediaSurface::RenderedSvg(render_img)) => img(Arc::clone(render_img))
-            .w(px(draw_w))
-            .h(px(draw_h))
-            .object_fit(ObjectFit::Contain)
-            .into_any_element(),
         None => div()
             .text_sm()
             .text_color(cx.theme().muted_foreground)
@@ -442,17 +430,27 @@ pub fn render_interactive_media_stage(
         );
     }
 
+    let content_wrap = if native_fit {
+        div()
+            .flex()
+            .size_full()
+            .p_3()
+            .items_center()
+            .justify_center()
+            .child(media_el)
+    } else {
+        div()
+            .flex()
+            .items_center()
+            .justify_center()
+            .ml(px(stage.pan_x * 2.0))
+            .mt(px(stage.pan_y * 2.0))
+            .child(media_el)
+    };
+
     root = root
         .child(div().absolute().inset_0().child(bounds_probe))
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_center()
-                .ml(px(stage.pan_x * 2.0))
-                .mt(px(stage.pan_y * 2.0))
-                .child(media_el),
-        );
+        .child(content_wrap);
 
     root.into_any_element()
 }

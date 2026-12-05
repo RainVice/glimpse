@@ -39,7 +39,7 @@ use crate::{
     worker_client::WorkerClient,
 };
 
-fn resolve_theme_mode(pref: ThemePreference, appearance: WindowAppearance) -> ThemeMode {
+pub(crate) fn resolve_theme_mode(pref: ThemePreference, appearance: WindowAppearance) -> ThemeMode {
     match pref {
         ThemePreference::System => ThemeMode::from(appearance),
         ThemePreference::Light => ThemeMode::Light,

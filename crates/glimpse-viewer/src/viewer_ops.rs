@@ -11,8 +11,8 @@ use std::{
 use glimpse_core::{
     CacheKey, CancelToken, ContributorActionRequest, ContributorActionResponse, EmbeddedTarget,
     EventTarget, FileProbe, HighlightRequest, HighlightResponse, HostEffect, ImageFormatKind,
-    MediaSource, PageFitMode, PluginView, PreviewErrorInfo, RenderContext, UiNode,
-    VirtualTextSnapshot, build_hex_fallback_view,
+    InspectorField, MediaSource, PageFitMode, PluginView, PreviewErrorInfo, RenderContext, UiNode,
+    VirtualTextSnapshot, build_hex_fallback_view, format_bytes, format_epoch_utc,
 };
 use glimpse_platform::{PlatformBridge, native_platform};
 use gpui_kit::{
@@ -89,6 +89,30 @@ impl GlimpseViewer {
             &mut self.embedded.as_mut().unwrap().surface
         } else {
             &mut self.surface
+        }
+    }
+
+    pub fn view_for(&self, is_embedded: bool) -> Option<&Arc<PluginView>> {
+        if is_embedded {
+            self.embedded.as_ref().and_then(|e| e.view.as_ref())
+        } else {
+            self.view.as_ref()
+        }
+    }
+
+    pub fn surface_opt(&self, is_embedded: bool) -> Option<&ViewSurfaceState> {
+        if is_embedded {
+            self.embedded.as_ref().map(|e| &e.surface)
+        } else {
+            Some(&self.surface)
+        }
+    }
+
+    pub fn surface_mut_for(&mut self, is_embedded: bool) -> Option<&mut ViewSurfaceState> {
+        if is_embedded {
+            self.embedded.as_mut().map(|e| &mut e.surface)
+        } else {
+            Some(&mut self.surface)
         }
     }
 
@@ -322,13 +346,7 @@ impl GlimpseViewer {
                             emb.error = None;
                             emb.view = Some(child_view.clone());
                         }
-                        this.prepare_view_surfaces(
-                            &child_view,
-                            true,
-                            open_path.parent(),
-                            window,
-                            cx,
-                        );
+                        this.prepare_view_surfaces(&child_view, true, &open_path, window, cx);
                         this.refresh_search_matches();
                         this.maintenance_wake.notify();
                         cx.notify();
@@ -399,7 +417,7 @@ impl GlimpseViewer {
         self.error_info = None;
         window.set_window_title(&format!("Glimpse — {}", view.title));
 
-        self.prepare_view_surfaces(&view, false, path.parent(), window, cx);
+        self.prepare_view_surfaces(&view, false, path, window, cx);
 
         for (k, off) in prev_scrolls {
             if let Some(h) = self.surface.scroll_handles.get(&k) {
@@ -489,13 +507,7 @@ impl GlimpseViewer {
                             emb.error = None;
                             emb.view = Some(child_view.clone());
                         }
-                        this.prepare_view_surfaces(
-                            &child_view,
-                            true,
-                            open_path.parent(),
-                            window,
-                            cx,
-                        );
+                        this.prepare_view_surfaces(&child_view, true, &open_path, window, cx);
                         this.refresh_search_matches();
                         this.maintenance_wake.notify();
                         cx.notify();
@@ -523,7 +535,7 @@ impl GlimpseViewer {
         &mut self,
         view: &PluginView,
         is_embedded: bool,
-        base_dir: Option<&Path>,
+        target_path: &Path,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -542,16 +554,12 @@ impl GlimpseViewer {
         let mut selectable_count = 0usize;
         let mut has_virtual_text = false;
 
+        let base_dir = target_path.parent();
         let search = self.search.matcher.clone();
-        let surface = if is_embedded {
-            &mut self
-                .embedded
-                .as_mut()
-                .expect("embedded slot active")
-                .surface
-        } else {
-            &mut self.surface
-        };
+        let surface = self
+            .surface_mut_for(is_embedded)
+            .expect("target surface active");
+        surface.host_basic_fields = build_host_basic_fields(target_path);
 
         let mut roots = vec![&view.body];
         if let Some(sb) = &view.left_sidebar {
@@ -610,12 +618,7 @@ impl GlimpseViewer {
                         this.last_ime_composing_at = Some(Instant::now());
                     }
                     let val = input.read(cx).value().to_string();
-                    let surf = if is_embedded {
-                        this.embedded.as_mut().map(|e| &mut e.surface)
-                    } else {
-                        Some(&mut this.surface)
-                    };
-                    if let Some(s) = surf
+                    if let Some(s) = this.surface_mut_for(is_embedded)
                         && let Some((_, stored)) = s.text_inputs.get_mut(&id_for_sub)
                     {
                         *stored = val.clone();
@@ -639,11 +642,7 @@ impl GlimpseViewer {
                     }
                 },
             );
-            let target_surface = if is_embedded {
-                &mut self.embedded.as_mut().unwrap().surface
-            } else {
-                &mut self.surface
-            };
+            let target_surface = self.surface_mut_for(is_embedded).unwrap();
             target_surface
                 .text_inputs
                 .insert(input_id, (entity, initial_val));
@@ -660,12 +659,9 @@ impl GlimpseViewer {
                 .collect();
             let img_gen = self.remote_image_gen.load(Ordering::Relaxed);
             let tx = self.remote_img_tx.clone();
-            let target_surface = if is_embedded {
-                &mut self.embedded.as_mut().unwrap().surface
-            } else {
-                &mut self.surface
-            };
-            target_surface.pending_remote_images = unique_urls.len();
+            self.surface_mut_for(is_embedded)
+                .unwrap()
+                .pending_remote_images = unique_urls.len();
 
             for url in unique_urls {
                 let tx_one = tx.clone();
@@ -774,12 +770,7 @@ impl GlimpseViewer {
             if img_gen != cur_img_gen {
                 continue;
             }
-            let surf = if is_embedded {
-                self.embedded.as_mut().map(|e| &mut e.surface)
-            } else {
-                Some(&mut self.surface)
-            };
-            if let Some(surface) = surf {
+            if let Some(surface) = self.surface_mut_for(is_embedded) {
                 surface.pending_remote_images = surface.pending_remote_images.saturating_sub(1);
                 if let Some((fmt, w, h)) = sniff_image_format_and_dims(&bytes) {
                     if fmt == ImageFormatKind::Svg {
@@ -797,12 +788,7 @@ impl GlimpseViewer {
             if res.generation != self.decode_generation {
                 continue;
             }
-            let surf = if res.is_embedded {
-                self.embedded.as_mut().map(|e| &mut e.surface)
-            } else {
-                Some(&mut self.surface)
-            };
-            if let Some(surface) = surf
+            if let Some(surface) = self.surface_mut_for(res.is_embedded)
                 && let Some(vt) = surface.virtual_texts.get_mut(&res.node_id)
             {
                 if vt.viewport_hl_cache.len() + res.entries.len() > MAX_VIEWPORT_HL_CACHE_ENTRIES {
@@ -832,27 +818,20 @@ impl GlimpseViewer {
         if requests.is_empty() {
             return;
         }
-        let view_opt = if is_embedded {
-            self.embedded.as_ref().and_then(|e| e.view.clone())
-        } else {
-            self.view.clone()
-        };
-        let Some(view) = view_opt else {
+        let Some(view) = self.view_for(is_embedded).cloned() else {
             return;
         };
 
         let dark_mode = self.dark_mode;
         let base_render_ctx = self.render_context();
+        let base_worker = Arc::clone(&self.worker);
+        let base_tx = self.hl_tx.clone();
+        let generation = self.decode_generation;
 
         let mut grouped: std::collections::HashMap<(String, String), Vec<ViewportSliceKey>> =
             std::collections::HashMap::new();
-        let surf = if is_embedded {
-            match self.embedded.as_mut() {
-                Some(e) => &mut e.surface,
-                None => return,
-            }
-        } else {
-            &mut self.surface
+        let Some(surf) = self.surface_mut_for(is_embedded) else {
+            return;
         };
 
         for (node_id, cap_name, key) in requests {
@@ -903,9 +882,8 @@ impl GlimpseViewer {
                 continue;
             }
 
-            let worker = Arc::clone(&self.worker);
-            let tx = self.hl_tx.clone();
-            let generation = self.decode_generation;
+            let worker = Arc::clone(&base_worker);
+            let tx = base_tx.clone();
             let lang = lang_hint.map(str::to_string);
             let fname = file_name.to_string();
             let render_ctx = base_render_ctx.clone();
@@ -1041,20 +1019,16 @@ impl GlimpseViewer {
                 cx.notify();
             }
             HostEffect::CopyBlobImage { blob_id, format } => {
-                let view = if is_embedded {
-                    self.embedded.as_ref().and_then(|e| e.view.as_ref())
-                } else {
-                    self.view.as_ref()
-                };
-                let surf = if is_embedded {
-                    self.embedded.as_ref().map(|e| &e.surface)
-                } else {
-                    Some(&self.surface)
-                };
-                if let Some(img) = surf.and_then(|sf| sf.blob_images.get(&blob_id)) {
+                if let Some(img) = self
+                    .surface_opt(is_embedded)
+                    .and_then(|sf| sf.blob_images.get(&blob_id))
+                {
                     cx.write_to_clipboard(ClipboardItem::new_image(img.as_ref()));
                     self.status_notice = Some(s.toast_image_copied.into());
-                } else if let Some(bytes) = view.and_then(|v| v.blobs.get(&blob_id)) {
+                } else if let Some(bytes) = self
+                    .view_for(is_embedded)
+                    .and_then(|v| v.blobs.get(&blob_id))
+                {
                     let img = Image::from_bytes(to_gpui_image_format(format), bytes.clone());
                     cx.write_to_clipboard(ClipboardItem::new_image(&img));
                     self.status_notice = Some(s.toast_image_copied.into());
@@ -1077,29 +1051,20 @@ impl GlimpseViewer {
                 height,
                 caption,
             } => {
-                let img_opt = {
-                    let surf = if is_embedded {
-                        self.embedded.as_ref().map(|e| &e.surface)
-                    } else {
-                        Some(&self.surface)
-                    };
-                    if let Some(cached) = surf.and_then(|sf| sf.blob_images.get(&blob_id)).cloned()
-                    {
-                        Some(cached)
-                    } else {
-                        let view = if is_embedded {
-                            self.embedded.as_ref().and_then(|e| e.view.as_ref())
-                        } else {
-                            self.view.as_ref()
-                        };
-                        view.and_then(|v| v.blobs.get(&blob_id)).map(|bytes| {
-                            Arc::new(Image::from_bytes(
-                                to_gpui_image_format(format),
-                                bytes.clone(),
-                            ))
-                        })
-                    }
-                };
+                let img_opt = self
+                    .surface_opt(is_embedded)
+                    .and_then(|sf| sf.blob_images.get(&blob_id))
+                    .cloned()
+                    .or_else(|| {
+                        self.view_for(is_embedded)
+                            .and_then(|v| v.blobs.get(&blob_id))
+                            .map(|bytes| {
+                                Arc::new(Image::from_bytes(
+                                    to_gpui_image_format(format),
+                                    bytes.clone(),
+                                ))
+                            })
+                    });
                 if let Some(image) = img_opt {
                     self.webview.hide();
                     self.surface.lightbox = Some(LightboxState {
@@ -1123,12 +1088,7 @@ impl GlimpseViewer {
                 cx.notify();
             }
             HostEffect::ScrollListTo { list_id, index } => {
-                let surf = if is_embedded {
-                    self.embedded.as_mut().map(|e| &mut e.surface)
-                } else {
-                    Some(&mut self.surface)
-                };
-                if let Some(sf) = surf {
+                if let Some(sf) = self.surface_mut_for(is_embedded) {
                     if let Some(flow) = sf.page_flows.get_mut(&list_id) {
                         let clamped = index.min(flow.page_count.saturating_sub(1));
                         flow.active_page = clamped;
@@ -1163,24 +1123,18 @@ impl GlimpseViewer {
             }
             HostEffect::MediaZoom { media_id, delta } => {
                 let (w, h) = self.media_dims_for(is_embedded, &media_id);
-                let surf = if is_embedded {
-                    self.embedded.as_mut().map(|e| &mut e.surface)
-                } else {
-                    Some(&mut self.surface)
-                };
-                if let Some(sf) = surf {
-                    let stage = sf.media_stages.entry(media_id).or_default();
-                    stage.zoom_at(w, h, delta as isize, None);
+                if let Some(sf) = self.surface_mut_for(is_embedded) {
+                    sf.media_stages.entry(media_id).or_default().zoom_at(
+                        w,
+                        h,
+                        delta as isize,
+                        None,
+                    );
                 }
                 cx.notify();
             }
             HostEffect::MediaReset { media_id } => {
-                let surf = if is_embedded {
-                    self.embedded.as_mut().map(|e| &mut e.surface)
-                } else {
-                    Some(&mut self.surface)
-                };
-                if let Some(sf) = surf
+                if let Some(sf) = self.surface_mut_for(is_embedded)
                     && let Some(stage) = sf.media_stages.get_mut(&media_id)
                 {
                     stage.reset();
@@ -1188,24 +1142,14 @@ impl GlimpseViewer {
                 cx.notify();
             }
             HostEffect::MediaRotateCw { media_id } => {
-                let surf = if is_embedded {
-                    self.embedded.as_mut().map(|e| &mut e.surface)
-                } else {
-                    Some(&mut self.surface)
-                };
-                if let Some(sf) = surf {
+                if let Some(sf) = self.surface_mut_for(is_embedded) {
                     let entry = sf.media_rotations.entry(media_id).or_insert(0);
                     *entry = (*entry + 1) % 4;
                 }
                 cx.notify();
             }
             HostEffect::MediaToggleCheckerboard { media_id } => {
-                let surf = if is_embedded {
-                    self.embedded.as_mut().map(|e| &mut e.surface)
-                } else {
-                    Some(&mut self.surface)
-                };
-                if let Some(sf) = surf {
+                if let Some(sf) = self.surface_mut_for(is_embedded) {
                     let entry = sf.media_checkerboards.entry(media_id).or_insert(false);
                     *entry = !*entry;
                 }
@@ -1299,7 +1243,7 @@ impl GlimpseViewer {
                                 emb.surface = ViewSurfaceState::default();
                                 emb.view = Some(arc_view.clone());
                             }
-                            this.prepare_view_surfaces(&arc_view, true, path.parent(), window, cx);
+                            this.prepare_view_surfaces(&arc_view, true, &path, window, cx);
                             cx.notify();
                         } else {
                             this.apply_primary_view(arc_view, &path, window, cx);
@@ -1368,11 +1312,7 @@ impl GlimpseViewer {
             (v, p)
         };
 
-        let surf = if is_embedded {
-            &mut self.embedded.as_mut().unwrap().surface
-        } else {
-            &mut self.surface
-        };
+        let surf = self.surface_mut_for(is_embedded).unwrap();
 
         // 1. Instant 0 ms toggle if a reversible `VirtualTextOverlay` already exists for this action.
         let matching_vt_id = surf.virtual_texts.iter().find_map(|(id, vt)| {
@@ -1386,11 +1326,7 @@ impl GlimpseViewer {
             let raw_orig = find_virtual_text_by_id(&view.body, &node_id)
                 .map(|(_, content, _, _)| content.to_string());
             let orig_hl = find_virtual_text_hl_by_id(&view.body, &node_id);
-            let surf = if is_embedded {
-                &mut self.embedded.as_mut().unwrap().surface
-            } else {
-                &mut self.surface
-            };
+            let surf = self.surface_mut_for(is_embedded).unwrap();
             if let Some(vt) = surf.virtual_texts.get_mut(&node_id)
                 && let Some(ov) = &mut vt.overlay
             {
@@ -1472,12 +1408,8 @@ impl GlimpseViewer {
                 if this.decode_generation != gen_id {
                     return;
                 }
-                if is_embedded {
-                    if let Some(emb) = &mut this.embedded {
-                        emb.surface.busy_contributor = None;
-                    }
-                } else {
-                    this.surface.busy_contributor = None;
+                if let Some(sf) = this.surface_mut_for(is_embedded) {
+                    sf.busy_contributor = None;
                 }
 
                 match result {
@@ -1488,12 +1420,9 @@ impl GlimpseViewer {
                         active_label,
                     }) => {
                         let search = this.search.matcher.clone();
-                        let surf = if is_embedded {
-                            this.embedded.as_mut().map(|e| &mut e.surface)
-                        } else {
-                            Some(&mut this.surface)
-                        };
-                        if let Some(vt) = surf.map(|s| s.virtual_texts.entry(node_id).or_default())
+                        if let Some(vt) = this
+                            .surface_mut_for(is_embedded)
+                            .map(|s| s.virtual_texts.entry(node_id).or_default())
                         {
                             vt.viewport_hl_cache.clear();
                             vt.viewport_hl_inflight.clear();
@@ -1523,13 +1452,7 @@ impl GlimpseViewer {
                                 emb.surface = ViewSurfaceState::default();
                                 emb.view = Some(arc_view.clone());
                             }
-                            this.prepare_view_surfaces(
-                                &arc_view,
-                                true,
-                                target_path.parent(),
-                                window,
-                                cx,
-                            );
+                            this.prepare_view_surfaces(&arc_view, true, &target_path, window, cx);
                             cx.notify();
                         } else {
                             this.apply_primary_view(arc_view, &target_path, window, cx);
@@ -1555,12 +1478,7 @@ impl GlimpseViewer {
     }
 
     pub fn media_dims_for(&self, is_embedded: bool, media_id: &str) -> (u32, u32) {
-        let view = if is_embedded {
-            self.embedded.as_ref().and_then(|e| e.view.as_ref())
-        } else {
-            self.view.as_ref()
-        };
-        if let Some(v) = view
+        if let Some(v) = self.view_for(is_embedded)
             && let Some((w, h)) = find_media_dims(&v.body, media_id)
         {
             return (w.unwrap_or(800).max(1), h.unwrap_or(600).max(1));
@@ -1639,137 +1557,47 @@ impl GlimpseViewer {
         }
     }
 
-    /// Estimates the exact logical `(width, height)` of the primary or embedded preview canvas
-    /// synchronously from `window.viewport_size()` before GPUI paints Frame-1 bounds.
-    pub fn estimate_content_viewport(&self, window: &Window, is_embedded: bool) -> (f32, f32) {
-        let win_sz = window.viewport_size();
-        let raw_w: f32 = win_sz.width.into();
-        let raw_h: f32 = win_sz.height.into();
-        if !raw_w.is_finite() || !raw_h.is_finite() || raw_w < 200.0 || raw_h < 160.0 {
-            return (800.0, 640.0);
-        }
-
-        // Root `p_2` (16px) + header (~44px) + `gap_2` (8px) + status bar (~26px) + card border (2px).
-        let mut w = raw_w - 18.0;
-        let h = (raw_h - 96.0).max(200.0);
-
-        if let Some(primary) = &self.view {
-            if let Some(sb) = &primary.left_sidebar
-                && self.surface.sidebar_open.unwrap_or(sb.default_open)
-            {
-                let sb_w = self
-                    .pane_widths
-                    .get(&sb.id)
-                    .copied()
-                    .unwrap_or(sb.default_width);
-                w -= sb_w + 8.0;
-            }
-            if is_embedded && let UiNode::Split { id, left_width, .. } = &primary.body {
-                let left_w = self.pane_widths.get(id).copied().unwrap_or(*left_width);
-                w -= left_w + 8.0;
-            }
-        }
-
-        if is_embedded
-            && let Some(emb) = &self.embedded
-            && let Some(emb_view) = &emb.view
-            && let Some(sb) = &emb_view.left_sidebar
-            && emb.surface.sidebar_open.unwrap_or(sb.default_open)
+    /// Synchronizes all active `UiNode::PageFlow` layouts and linked sidebar thumbnails right before rendering.
+    pub fn sync_page_flows(&mut self, window: &Window) {
+        let win = window.viewport_size();
+        let (win_w, win_h): (f32, f32) = (win.width.into(), win.height.into());
+        let fallback_h = if win_h.is_finite() && win_h > 160.0 {
+            (win_h - 96.0).max(200.0)
+        } else {
+            640.0
+        };
+        let mut fallback_w = if win_w.is_finite() && win_w > 200.0 {
+            win_w - 18.0
+        } else {
+            800.0
+        };
+        if let Some(sb) = self.view.as_ref().and_then(|v| v.left_sidebar.as_ref())
+            && self.surface.sidebar_open.unwrap_or(sb.default_open)
         {
-            let sb_w = self
+            fallback_w -= self
                 .pane_widths
                 .get(&sb.id)
                 .copied()
-                .unwrap_or(sb.default_width);
-            w -= sb_w + 8.0;
+                .unwrap_or(sb.default_width)
+                + 8.0;
         }
-
         if self.prefs.show_spotter {
-            let insp_w = self
+            fallback_w -= self
                 .pane_widths
                 .get(crate::state::PANE_INSPECTOR)
                 .copied()
-                .unwrap_or(260.0);
-            w -= insp_w + 8.0;
+                .unwrap_or(260.0)
+                + 8.0;
         }
+        let fallback_vp = (fallback_w.max(240.0), fallback_h);
 
-        (w.max(240.0), h)
-    }
-
-    /// Synchronizes all active `UiNode::PageFlow` & `ImageStage` viewports with real/estimated
-    /// bounds and linked sidebar thumbnails right before rendering.
-    pub fn sync_page_flows(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let primary_est = self.estimate_content_viewport(window, false);
-        let mut need_post_measure_check =
-            Self::sync_surface_viewports(&mut self.surface, primary_est);
-        if self.embedded.is_some() {
-            let emb_est = self.estimate_content_viewport(window, true);
-            if let Some(emb) = &mut self.embedded {
-                need_post_measure_check |= Self::sync_surface_viewports(&mut emb.surface, emb_est);
-            }
-        }
-
-        // If any PageFlow/MediaStage painted with a Frame-1 estimate before GPUI populated real
-        // bounds, check immediately after Frame 1 prepaint and re-render only if actual bounds
-        // differed (e.g. nested split pane), avoiding the 50ms maintenance timer lag.
-        if need_post_measure_check {
-            let entity = cx.entity().clone();
-            window.on_next_frame(move |_, cx| {
-                let needs_refresh = {
-                    let this = entity.read(cx);
-                    Self::surface_bounds_diverged(&this.surface)
-                        || this
-                            .embedded
-                            .as_ref()
-                            .is_some_and(|e| Self::surface_bounds_diverged(&e.surface))
-                };
-                if needs_refresh {
-                    entity.update(cx, |_, cx| cx.notify());
-                }
-            });
+        Self::sync_surface_page_flows(&mut self.surface, fallback_vp);
+        if let Some(emb) = &mut self.embedded {
+            Self::sync_surface_page_flows(&mut emb.surface, fallback_vp);
         }
     }
 
-    fn surface_bounds_diverged(surface: &ViewSurfaceState) -> bool {
-        for (flow_id, flow) in &surface.page_flows {
-            if !flow.has_measured_bounds
-                && let Some(h) = surface.scroll_handles.get(flow_id)
-            {
-                let b = h.bounds().size;
-                let rw: f32 = b.width.into();
-                let rh: f32 = b.height.into();
-                if rw > 64.0
-                    && rh > 64.0
-                    && ((rw - flow.last_viewport_w).abs() > 2.0
-                        || (rh - flow.last_viewport_h).abs() > 2.0)
-                {
-                    return true;
-                }
-            }
-        }
-        for stage in surface.media_stages.values() {
-            if let (Some(b), Some((ew, eh))) = (stage.bounds.get(), stage.fallback_size) {
-                let rw: f32 = b.size.width.into();
-                let rh: f32 = b.size.height.into();
-                if rw > 64.0 && rh > 64.0 && ((rw - ew).abs() > 2.0 || (rh - eh).abs() > 2.0) {
-                    return true;
-                }
-            }
-        }
-        false
-    }
-
-    fn sync_surface_viewports(surface: &mut ViewSurfaceState, est_vp: (f32, f32)) -> bool {
-        let mut had_unmeasured = false;
-        for stage in surface.media_stages.values_mut() {
-            if stage.bounds.get().is_none() {
-                stage.seed_viewport_hint(est_vp.0, est_vp.1);
-                had_unmeasured = true;
-            } else {
-                stage.fallback_size = None;
-            }
-        }
-
+    fn sync_surface_page_flows(surface: &mut ViewSurfaceState, fallback_vp: (f32, f32)) {
         let flow_ids: Vec<String> = surface.page_flows.keys().cloned().collect();
         for flow_id in flow_ids {
             let Some(handle) = surface.scroll_handles.get(&flow_id).cloned() else {
@@ -1778,21 +1606,19 @@ impl GlimpseViewer {
             let bounds = handle.bounds().size;
             let raw_w: f32 = bounds.width.into();
             let raw_h: f32 = bounds.height.into();
-            let measured = raw_w.is_finite() && raw_w > 64.0 && raw_h.is_finite() && raw_h > 64.0;
+            let (vp_w, vp_h) =
+                if raw_w.is_finite() && raw_w > 64.0 && raw_h.is_finite() && raw_h > 64.0 {
+                    (raw_w, raw_h)
+                } else {
+                    fallback_vp
+                };
             let scroll_y: f32 = (-handle.offset().y).into();
 
-            let (active_page, thumb_to_scroll) = {
+            let thumb_to_scroll = {
                 let Some(flow) = surface.page_flows.get_mut(&flow_id) else {
                     continue;
                 };
-                if measured {
-                    flow.has_measured_bounds = true;
-                    flow.recompute_layout(raw_w, raw_h);
-                } else {
-                    flow.seed_viewport_hint(est_vp.0, est_vp.1);
-                    flow.recompute_layout(flow.last_viewport_w, flow.last_viewport_h);
-                    had_unmeasured = true;
-                }
+                flow.recompute_layout(vp_w, vp_h);
                 if let Some(jump_idx) = flow.pending_jump_page.take() {
                     let clamped = jump_idx.min(flow.page_count.saturating_sub(1));
                     flow.active_page = clamped;
@@ -1812,17 +1638,15 @@ impl GlimpseViewer {
                         .synced_list_active
                         .insert(thumb_id, flow.active_page);
                 }
-                (flow.active_page, scroll_thumb)
+                scroll_thumb
             };
 
-            let _ = active_page;
             if let Some((thumb_id, page_idx)) = thumb_to_scroll
                 && let Some(th) = surface.scroll_handles.get(&thumb_id)
             {
                 th.scroll_to_item(page_idx);
             }
         }
-        had_unmeasured
     }
 
     /// Adjusts zoom directly inside a `UiNode::PageFlow` viewport (`delta == 0` resets to Auto fit),
@@ -1836,12 +1660,23 @@ impl GlimpseViewer {
         cursor_pos: Option<Point<Pixels>>,
         cx: &mut Context<Self>,
     ) {
-        let surf = if is_embedded {
-            self.embedded.as_mut().map(|e| &mut e.surface)
+        let target = if delta == 0 {
+            PageFlowZoomTarget::Reset
         } else {
-            Some(&mut self.surface)
+            PageFlowZoomTarget::Step(delta)
         };
-        let Some(sf) = surf else {
+        self.apply_page_flow_zoom(is_embedded, flow_id, target, cursor_pos, cx);
+    }
+
+    fn apply_page_flow_zoom(
+        &mut self,
+        is_embedded: bool,
+        flow_id: &str,
+        target: PageFlowZoomTarget,
+        cursor_pos: Option<Point<Pixels>>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(sf) = self.surface_mut_for(is_embedded) else {
             return;
         };
         let handle = sf.scroll_handles.get(flow_id).cloned();
@@ -1867,7 +1702,7 @@ impl GlimpseViewer {
         let (old_cw, old_th) = flow.recompute_layout(vp_w, vp_h);
         let eff_vp_w = flow.last_viewport_w;
         let eff_vp_h = flow.last_viewport_h;
-        let old_offsets = flow.layout_offsets.clone();
+        let old_rects = flow.layout_rects.clone();
         let old_ratio = flow.effective_zoom_ratio();
 
         let (rel_x, rel_y) = if let (Some(pos), Some(b)) = (cursor_pos, bounds_opt) {
@@ -1884,20 +1719,26 @@ impl GlimpseViewer {
         };
 
         flow.drag_origin = None;
-        if delta == 0 {
-            flow.fit_mode = PageFitMode::Auto;
-            flow.zoom = 1.0;
-        } else {
-            let factor = if delta > 0 { 1.18f32 } else { 1.0 / 1.18f32 };
-            let next = (old_ratio * factor).clamp(PAGE_FLOW_MIN_ZOOM, PAGE_FLOW_MAX_ZOOM);
-            // Snap cleanly near 100% for crisp tactile feel.
-            let snapped = if (next - 1.0).abs() < 0.035 {
-                1.0
-            } else {
-                next
-            };
-            flow.fit_mode = PageFitMode::Manual;
-            flow.zoom = snapped;
+        match target {
+            PageFlowZoomTarget::Reset => {
+                flow.fit_mode = PageFitMode::Auto;
+                flow.zoom = 1.0;
+            }
+            PageFlowZoomTarget::Step(delta) => {
+                let factor = if delta > 0 { 1.18f32 } else { 1.0 / 1.18f32 };
+                let next = (old_ratio * factor).clamp(PAGE_FLOW_MIN_ZOOM, PAGE_FLOW_MAX_ZOOM);
+                // Snap cleanly near 100% for crisp tactile feel.
+                flow.fit_mode = PageFitMode::Manual;
+                flow.zoom = if (next - 1.0).abs() < 0.035 {
+                    1.0
+                } else {
+                    next
+                };
+            }
+            PageFlowZoomTarget::Exact(zoom) => {
+                flow.fit_mode = PageFitMode::Manual;
+                flow.zoom = zoom.clamp(PAGE_FLOW_MIN_ZOOM, PAGE_FLOW_MAX_ZOOM);
+            }
         }
 
         let (new_cw, new_th) = flow.recompute_layout(vp_w, vp_h);
@@ -1906,7 +1747,7 @@ impl GlimpseViewer {
             let (new_sx, new_sy) = PageFlowState::compute_anchored_scroll(
                 old_cw,
                 old_th,
-                &old_offsets,
+                &old_rects,
                 old_ratio,
                 old_scroll_x,
                 old_scroll_y,
@@ -1916,7 +1757,7 @@ impl GlimpseViewer {
                 rel_y,
                 new_cw,
                 new_th,
-                &flow.layout_offsets,
+                &flow.layout_rects,
                 new_ratio,
             );
             h.set_offset(point(px(-new_sx), px(-new_sy)));
@@ -1935,87 +1776,28 @@ impl GlimpseViewer {
         click_count: usize,
         cx: &mut Context<Self>,
     ) {
-        let surf = if is_embedded {
-            self.embedded.as_mut().map(|e| &mut e.surface)
-        } else {
-            Some(&mut self.surface)
-        };
-        let Some(sf) = surf else {
-            return;
-        };
-        let handle = sf.scroll_handles.get(flow_id).cloned();
-        let Some(flow) = sf.page_flows.get_mut(flow_id) else {
-            return;
-        };
-
         if click_count >= 2 {
-            let is_zoomed_in =
-                flow.effective_fit() == PageFitMode::Manual || flow.effective_zoom_ratio() > 1.15;
-            if is_zoomed_in {
-                self.adjust_page_flow_zoom(is_embedded, flow_id, 0, Some(pos), cx);
+            let is_zoomed_in = self
+                .surface_opt(is_embedded)
+                .and_then(|sf| sf.page_flows.get(flow_id))
+                .is_some_and(|f| {
+                    f.effective_fit() == PageFitMode::Manual || f.effective_zoom_ratio() > 1.15
+                });
+            let target = if is_zoomed_in {
+                PageFlowZoomTarget::Reset
             } else {
-                let (bounds_opt, vp_w, vp_h, old_sx, old_sy) = if let Some(h) = &handle {
-                    let b = h.bounds();
-                    let bw: f32 = b.size.width.into();
-                    let bh: f32 = b.size.height.into();
-                    (
-                        (bw.is_finite() && bw > 64.0 && bh.is_finite() && bh > 64.0).then_some(b),
-                        bw,
-                        bh,
-                        (-h.offset().x).into(),
-                        (-h.offset().y).into(),
-                    )
-                } else {
-                    (None, flow.last_viewport_w, flow.last_viewport_h, 0.0, 0.0)
-                };
-                let (old_cw, old_th) = flow.recompute_layout(vp_w, vp_h);
-                let eff_vp_w = flow.last_viewport_w;
-                let eff_vp_h = flow.last_viewport_h;
-                let old_offsets = flow.layout_offsets.clone();
-                let old_ratio = flow.effective_zoom_ratio();
-                let (rel_x, rel_y) = if let Some(b) = bounds_opt {
-                    let bx: f32 = b.origin.x.into();
-                    let by: f32 = b.origin.y.into();
-                    let mx: f32 = pos.x.into();
-                    let my: f32 = pos.y.into();
-                    (
-                        (mx - bx).clamp(0.0, eff_vp_w),
-                        (my - by).clamp(0.0, eff_vp_h),
-                    )
-                } else {
-                    (eff_vp_w * 0.5, eff_vp_h * 0.40)
-                };
-                flow.drag_origin = None;
-                flow.fit_mode = PageFitMode::Manual;
-                flow.zoom = 1.75;
-                let (new_cw, new_th) = flow.recompute_layout(vp_w, vp_h);
-                let new_ratio = flow.effective_zoom_ratio();
-                if let Some(h) = &handle {
-                    let (new_sx, new_sy) = PageFlowState::compute_anchored_scroll(
-                        old_cw,
-                        old_th,
-                        &old_offsets,
-                        old_ratio,
-                        old_sx,
-                        old_sy,
-                        eff_vp_w,
-                        eff_vp_h,
-                        rel_x,
-                        rel_y,
-                        new_cw,
-                        new_th,
-                        &flow.layout_offsets,
-                        new_ratio,
-                    );
-                    h.set_offset(point(px(-new_sx), px(-new_sy)));
-                }
-                self.last_scroll_activity = Some(Instant::now());
-                cx.notify();
-            }
+                PageFlowZoomTarget::Exact(1.75)
+            };
+            self.apply_page_flow_zoom(is_embedded, flow_id, target, Some(pos), cx);
             return;
         }
 
-        if let Some(h) = &handle {
+        let Some(sf) = self.surface_mut_for(is_embedded) else {
+            return;
+        };
+        if let Some(h) = sf.scroll_handles.get(flow_id).cloned()
+            && let Some(flow) = sf.page_flows.get_mut(flow_id)
+        {
             let b = h.bounds().size;
             flow.recompute_layout(b.width.into(), b.height.into());
             let sx: f32 = (-h.offset().x).into();
@@ -2101,12 +1883,7 @@ impl GlimpseViewer {
         mode: PageFitMode,
         cx: &mut Context<Self>,
     ) {
-        let surf = if is_embedded {
-            self.embedded.as_mut().map(|e| &mut e.surface)
-        } else {
-            Some(&mut self.surface)
-        };
-        let Some(sf) = surf else {
+        let Some(sf) = self.surface_mut_for(is_embedded) else {
             return;
         };
         let handle = sf.scroll_handles.get(flow_id).cloned();
@@ -2365,68 +2142,7 @@ fn collect_node_surfaces(
             if *interactive {
                 surface.media_stages.entry(id.clone()).or_default();
             }
-            match source {
-                MediaSource::Blob { blob_id, format } => {
-                    if let Some(bytes) = view.blobs.get(blob_id) {
-                        if *format == ImageFormatKind::Svg {
-                            surface.svg_sources.insert(id.clone(), bytes.clone());
-                            if let Ok(parsed) = cx.svg_renderer().parse_svg(bytes) {
-                                surface
-                                    .parsed_svgs
-                                    .insert(id.clone(), (Arc::new(parsed), 0));
-                            }
-                        } else if !surface.blob_images.contains_key(blob_id) {
-                            let img = Arc::new(Image::from_bytes(
-                                to_gpui_image_format(*format),
-                                bytes.clone(),
-                            ));
-                            surface.blob_images.insert(blob_id.clone(), img);
-                        }
-                    }
-                }
-                MediaSource::SvgMarkup { xml } => {
-                    let bytes = xml.as_bytes().to_vec();
-                    if let Ok(parsed) = cx.svg_renderer().parse_svg(&bytes) {
-                        surface
-                            .parsed_svgs
-                            .insert(id.clone(), (Arc::new(parsed), 0));
-                    }
-                    surface.svg_sources.insert(id.clone(), bytes);
-                }
-                MediaSource::FilePath { path } => {
-                    if !surface.file_images.contains_key(path) {
-                        let resolved = Path::new(path);
-                        let full = if resolved.is_absolute() {
-                            resolved.to_path_buf()
-                        } else if let Some(base) = base_dir {
-                            base.join(resolved)
-                        } else {
-                            resolved.to_path_buf()
-                        };
-                        if let Ok(bytes) = fs::read(&full)
-                            && let Some((fmt, w, h)) = sniff_image_format_and_dims(&bytes)
-                        {
-                            if fmt == ImageFormatKind::Svg {
-                                if let Ok(parsed) = cx.svg_renderer().parse_svg(&bytes) {
-                                    surface
-                                        .parsed_svgs
-                                        .insert(id.clone(), (Arc::new(parsed), 0));
-                                }
-                                surface.svg_sources.insert(id.clone(), bytes);
-                            } else {
-                                let img =
-                                    Arc::new(Image::from_bytes(to_gpui_image_format(fmt), bytes));
-                                surface.file_images.insert(path.clone(), (img, w, h));
-                            }
-                        }
-                    }
-                }
-                MediaSource::RemoteUrl { url } => {
-                    if url.starts_with("https://") || url.starts_with("http://") {
-                        remote_urls.push(url.clone());
-                    }
-                }
-            }
+            prepare_media_source(id, source, view, surface, base_dir, remote_urls, cx);
         }
         UiNode::PageFlow {
             id,
@@ -2439,60 +2155,15 @@ fn collect_node_surfaces(
             let mut dims = Vec::with_capacity(pages.len());
             for page in pages {
                 dims.push((page.width, page.height));
-                match &page.source {
-                    MediaSource::Blob { blob_id, format } => {
-                        if let Some(bytes) = view.blobs.get(blob_id) {
-                            if *format == ImageFormatKind::Svg {
-                                surface.svg_sources.insert(page.id.clone(), bytes.clone());
-                                if let Ok(parsed) = cx.svg_renderer().parse_svg(bytes) {
-                                    surface
-                                        .parsed_svgs
-                                        .insert(page.id.clone(), (Arc::new(parsed), 0));
-                                }
-                            } else if !surface.blob_images.contains_key(blob_id) {
-                                let img = Arc::new(Image::from_bytes(
-                                    to_gpui_image_format(*format),
-                                    bytes.clone(),
-                                ));
-                                surface.blob_images.insert(blob_id.clone(), img);
-                            }
-                        }
-                    }
-                    MediaSource::FilePath { path } => {
-                        if !surface.file_images.contains_key(path) {
-                            let resolved = Path::new(path);
-                            let full = if resolved.is_absolute() {
-                                resolved.to_path_buf()
-                            } else if let Some(base) = base_dir {
-                                base.join(resolved)
-                            } else {
-                                resolved.to_path_buf()
-                            };
-                            if let Ok(bytes) = fs::read(&full)
-                                && let Some((fmt, w, h)) = sniff_image_format_and_dims(&bytes)
-                                && fmt != ImageFormatKind::Svg
-                            {
-                                let img =
-                                    Arc::new(Image::from_bytes(to_gpui_image_format(fmt), bytes));
-                                surface.file_images.insert(path.clone(), (img, w, h));
-                            }
-                        }
-                    }
-                    MediaSource::SvgMarkup { xml } => {
-                        let bytes = xml.as_bytes().to_vec();
-                        if let Ok(parsed) = cx.svg_renderer().parse_svg(&bytes) {
-                            surface
-                                .parsed_svgs
-                                .insert(page.id.clone(), (Arc::new(parsed), 0));
-                        }
-                        surface.svg_sources.insert(page.id.clone(), bytes);
-                    }
-                    MediaSource::RemoteUrl { url } => {
-                        if url.starts_with("https://") || url.starts_with("http://") {
-                            remote_urls.push(url.clone());
-                        }
-                    }
-                }
+                prepare_media_source(
+                    &page.id,
+                    &page.source,
+                    view,
+                    surface,
+                    base_dir,
+                    remote_urls,
+                    cx,
+                );
             }
             if let Some(thumb_id) = sync_thumb_list_id {
                 surface
@@ -2543,11 +2214,118 @@ fn collect_node_surfaces(
     }
 }
 
+enum PageFlowZoomTarget {
+    Reset,
+    Step(isize),
+    Exact(f32),
+}
+
+/// Builds the host Basic Info inspector fields once per file load so 60fps renders do zero disk IO.
+pub fn build_host_basic_fields(path: &Path) -> Vec<InspectorField> {
+    let mut fields = Vec::new();
+    if let Ok(probe) = FileProbe::from_path(path) {
+        fields.push(InspectorField::kv("Name", probe.file_name));
+        if !probe.is_dir {
+            fields.push(InspectorField::kv("Size", format_bytes(probe.file_size)));
+        }
+        if let Some(mime) = probe.mime {
+            fields.push(InspectorField::kv("Type", mime));
+        }
+        if let Some(mtime) = probe.modified
+            && let Ok(dur) = mtime.duration_since(std::time::UNIX_EPOCH)
+        {
+            fields.push(InspectorField::kv(
+                "Modified",
+                format_epoch_utc(dur.as_secs()),
+            ));
+        }
+    }
+    fields.push(InspectorField::copyable(
+        "Path",
+        path.to_string_lossy().into_owned(),
+    ));
+    fields
+}
+
+fn prepare_media_source(
+    svg_key: &str,
+    source: &MediaSource,
+    view: &PluginView,
+    surface: &mut ViewSurfaceState,
+    base_dir: Option<&Path>,
+    remote_urls: &mut Vec<String>,
+    cx: &App,
+) {
+    match source {
+        MediaSource::Blob { blob_id, format } => {
+            if let Some(bytes) = view.blobs.get(blob_id) {
+                if *format == ImageFormatKind::Svg {
+                    surface
+                        .svg_sources
+                        .insert(svg_key.to_string(), bytes.clone());
+                    if let Ok(parsed) = cx.svg_renderer().parse_svg(bytes) {
+                        surface
+                            .parsed_svgs
+                            .insert(svg_key.to_string(), (Arc::new(parsed), 0));
+                    }
+                } else if !surface.blob_images.contains_key(blob_id) {
+                    let img = Arc::new(Image::from_bytes(
+                        to_gpui_image_format(*format),
+                        bytes.clone(),
+                    ));
+                    surface.blob_images.insert(blob_id.clone(), img);
+                }
+            }
+        }
+        MediaSource::SvgMarkup { xml } => {
+            let bytes = xml.as_bytes().to_vec();
+            if let Ok(parsed) = cx.svg_renderer().parse_svg(&bytes) {
+                surface
+                    .parsed_svgs
+                    .insert(svg_key.to_string(), (Arc::new(parsed), 0));
+            }
+            surface.svg_sources.insert(svg_key.to_string(), bytes);
+        }
+        MediaSource::FilePath { path } => {
+            if !surface.file_images.contains_key(path) {
+                let resolved = Path::new(path);
+                let full = if resolved.is_absolute() {
+                    resolved.to_path_buf()
+                } else if let Some(base) = base_dir {
+                    base.join(resolved)
+                } else {
+                    resolved.to_path_buf()
+                };
+                if let Ok(bytes) = fs::read(&full)
+                    && let Some((fmt, w, h)) = sniff_image_format_and_dims(&bytes)
+                {
+                    if fmt == ImageFormatKind::Svg {
+                        if let Ok(parsed) = cx.svg_renderer().parse_svg(&bytes) {
+                            surface
+                                .parsed_svgs
+                                .insert(svg_key.to_string(), (Arc::new(parsed), 0));
+                        }
+                        surface.svg_sources.insert(svg_key.to_string(), bytes);
+                    } else {
+                        let img = Arc::new(Image::from_bytes(to_gpui_image_format(fmt), bytes));
+                        surface.file_images.insert(path.clone(), (img, w, h));
+                    }
+                }
+            }
+        }
+        MediaSource::RemoteUrl { url } => {
+            if url.starts_with("https://") || url.starts_with("http://") {
+                remote_urls.push(url.clone());
+            }
+        }
+    }
+}
+
 #[allow(clippy::type_complexity)]
 fn find_embedded_preview(
     node: &UiNode,
 ) -> Option<(String, EmbeddedTarget, Option<String>, Option<EventTarget>)> {
-    match node {
+    node.find_map(&mut |n| match n {
         UiNode::EmbeddedPreview {
             slot_id,
             target,
@@ -2559,25 +2337,15 @@ fn find_embedded_preview(
             title_override.clone(),
             on_close.clone(),
         )),
-        UiNode::Stack { children, .. } => children.iter().find_map(find_embedded_preview),
-        UiNode::Scroll { child, .. } => find_embedded_preview(child),
-        UiNode::Split { left, right, .. } => {
-            find_embedded_preview(right).or_else(|| find_embedded_preview(left))
-        }
-        UiNode::Tabs { active, tabs, .. } => tabs
-            .iter()
-            .find(|t| &t.id == active)
-            .or_else(|| tabs.first())
-            .and_then(|t| find_embedded_preview(&t.body)),
         _ => None,
-    }
+    })
 }
 
 fn find_virtual_text_by_id<'a>(
     node: &'a UiNode,
     target_id: &str,
 ) -> Option<(&'a str, &'a str, Option<&'a str>, &'a str)> {
-    match node {
+    node.find_map(&mut |n| match n {
         UiNode::VirtualText {
             id,
             content,
@@ -2590,65 +2358,31 @@ fn find_virtual_text_by_id<'a>(
             language.as_deref(),
             file_name.as_str(),
         )),
-        UiNode::Stack { children, .. } => children
-            .iter()
-            .find_map(|c| find_virtual_text_by_id(c, target_id)),
-        UiNode::Scroll { child, .. } => find_virtual_text_by_id(child, target_id),
-        UiNode::Split { left, right, .. } => find_virtual_text_by_id(right, target_id)
-            .or_else(|| find_virtual_text_by_id(left, target_id)),
-        UiNode::Tabs { active, tabs, .. } => tabs
-            .iter()
-            .find(|t| &t.id == active)
-            .or_else(|| tabs.first())
-            .and_then(|t| find_virtual_text_by_id(&t.body, target_id)),
         _ => None,
-    }
+    })
 }
 
 fn find_virtual_text_hl_by_id<'a>(
     node: &'a UiNode,
     target_id: &str,
 ) -> Option<&'a [Vec<glimpse_core::StyledSpan>]> {
-    match node {
+    node.find_map(&mut |n| match n {
         UiNode::VirtualText {
             id,
             highlighted_lines,
             ..
         } if id == target_id => highlighted_lines.as_deref(),
-        UiNode::Stack { children, .. } => children
-            .iter()
-            .find_map(|c| find_virtual_text_hl_by_id(c, target_id)),
-        UiNode::Scroll { child, .. } => find_virtual_text_hl_by_id(child, target_id),
-        UiNode::Split { left, right, .. } => find_virtual_text_hl_by_id(right, target_id)
-            .or_else(|| find_virtual_text_hl_by_id(left, target_id)),
-        UiNode::Tabs { active, tabs, .. } => tabs
-            .iter()
-            .find(|t| &t.id == active)
-            .or_else(|| tabs.first())
-            .and_then(|t| find_virtual_text_hl_by_id(&t.body, target_id)),
         _ => None,
-    }
+    })
 }
 
 fn find_media_dims(node: &UiNode, target_id: &str) -> Option<(Option<u32>, Option<u32>)> {
-    match node {
+    node.find_map(&mut |n| match n {
         UiNode::MediaStage {
             id, width, height, ..
         } if id == target_id => Some((*width, *height)),
-        UiNode::Stack { children, .. } => {
-            children.iter().find_map(|c| find_media_dims(c, target_id))
-        }
-        UiNode::Scroll { child, .. } => find_media_dims(child, target_id),
-        UiNode::Split { left, right, .. } => {
-            find_media_dims(right, target_id).or_else(|| find_media_dims(left, target_id))
-        }
-        UiNode::Tabs { active, tabs, .. } => tabs
-            .iter()
-            .find(|t| &t.id == active)
-            .or_else(|| tabs.first())
-            .and_then(|t| find_media_dims(&t.body, target_id)),
         _ => None,
-    }
+    })
 }
 
 fn rebuild_vt_caches_for(

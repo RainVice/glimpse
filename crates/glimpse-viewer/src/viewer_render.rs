@@ -5,9 +5,8 @@ use std::{
 };
 
 use glimpse_core::{
-    ContextMenuItem, EmbeddedTarget, EventTarget, FileProbe, HeaderItem, HostEffect,
-    InspectorField, InspectorSection, StatusAlign, StatusItem, UiNode, UiTone, format_bytes,
-    format_epoch_utc,
+    ContextMenuItem, EmbeddedTarget, EventTarget, HeaderItem, HostEffect, InspectorField,
+    InspectorSection, StatusAlign, StatusItem, UiNode, UiTone, format_bytes,
 };
 use glimpse_platform::{PlatformBridge, native_platform};
 use gpui_kit::{
@@ -32,14 +31,15 @@ use crate::{
     navigation::GridCopyMode,
     state::{GlimpseViewer, PANE_INSPECTOR, ViewSurfaceState},
     ui_runtime::{
-        UiRenderCallbacks, UiRenderEnv, active_accent_colors, active_toggle_variant,
+        RenderEmbeddedFn, UiRenderCallbacks, UiRenderEnv, active_accent_colors,
+        active_toggle_variant,
         error_panel::{ErrorPanelProps, render_error_panel},
         islands_primary_variant, map_icon, map_tone,
         media_stage::{MediaStageCallbacks, render_lightbox_overlay},
         render_ui_node,
         virtual_text::DEFAULT_TEXT_FONT_SIZE,
     },
-    viewer_ops::{open_url_or_path, reveal_in_folder},
+    viewer_ops::{build_host_basic_fields, open_url_or_path, reveal_in_folder},
     webview::NativeWebViewHost,
 };
 
@@ -1035,30 +1035,16 @@ impl GlimpseViewer {
 
         let mut sections: Vec<InspectorSection> = Vec::new();
 
-        // 1. Fixed Host Basic Info Section (always present for any file/folder)
-        if let Some(path) = self.active_display_path() {
-            let mut fields = Vec::new();
-            if let Ok(probe) = FileProbe::from_path(&path) {
-                fields.push(InspectorField::kv("Name", probe.file_name.clone()));
-                if !probe.is_dir {
-                    fields.push(InspectorField::kv("Size", format_bytes(probe.file_size)));
-                }
-                if let Some(mime) = probe.mime {
-                    fields.push(InspectorField::kv("Type", mime));
-                }
-                if let Some(mtime) = probe.modified
-                    && let Ok(dur) = mtime.duration_since(std::time::UNIX_EPOCH)
-                {
-                    fields.push(InspectorField::kv(
-                        "Modified",
-                        format_epoch_utc(dur.as_secs()),
-                    ));
-                }
-            }
-            fields.push(InspectorField::copyable(
-                "Path",
-                path.to_string_lossy().into_owned(),
-            ));
+        // 1. Fixed Host Basic Info Section (cached once per file load — zero per-frame disk IO)
+        let basic_fields = if self.active_view().is_some()
+            && !self.active_surface().host_basic_fields.is_empty()
+        {
+            Some(self.active_surface().host_basic_fields.clone())
+        } else {
+            self.active_display_path()
+                .map(|p| build_host_basic_fields(&p))
+        };
+        if let Some(fields) = basic_fields {
             sections.push(InspectorSection {
                 id: "host.basic".into(),
                 title: s.inspector_title.into(),
@@ -1194,66 +1180,22 @@ impl GlimpseViewer {
             );
 
             for (f_idx, field) in sec.fields.into_iter().enumerate() {
+                let is_mono = matches!(&field, InspectorField::Copyable { .. });
                 match field {
-                    InspectorField::KeyValue { label, value } => {
+                    InspectorField::KeyValue { label, value }
+                    | InspectorField::Copyable { label, value } => {
                         let tr_label = s.translate_property_label(&label).to_string();
                         let toast_label = tr_label.clone();
                         let val_copy = value.clone();
                         let row_grp = SharedString::from(format!("insp-kv-grp-{s_idx}-{f_idx}"));
+                        let mut val_el = div().text_xs().text_color(fg).child(value);
+                        if is_mono {
+                            val_el = val_el.font_family(cx.theme().mono_font_family.clone());
+                        }
                         sec_box = sec_box.child(
                             div()
                                 .id(ElementId::Name(
                                     format!("insp-kv-{}-{s_idx}-{f_idx}", sec.id).into(),
-                                ))
-                                .flex()
-                                .flex_col()
-                                .gap(px(1.0))
-                                .px(px(6.0))
-                                .py(px(4.0))
-                                .rounded_md()
-                                .cursor_pointer()
-                                .group(row_grp.clone())
-                                .hover(move |st| st.bg(hover_bg))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(
-                                        val_copy.clone(),
-                                    ));
-                                    this.status_notice = Some(format!(
-                                        "{} {toast_label}",
-                                        this.locale.strings().toast_copied_prefix
-                                    ));
-                                    cx.notify();
-                                }))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_row()
-                                        .items_center()
-                                        .justify_between()
-                                        .child(div().text_xs().text_color(muted).child(tr_label))
-                                        .child(
-                                            div()
-                                                .opacity(0.0)
-                                                .group_hover(row_grp, |st| st.opacity(0.5))
-                                                .child(
-                                                    Icon::new(IconName::Copy)
-                                                        .size(px(10.0))
-                                                        .text_color(muted),
-                                                ),
-                                        ),
-                                )
-                                .child(div().text_xs().text_color(fg).child(value)),
-                        );
-                    }
-                    InspectorField::Copyable { label, value } => {
-                        let tr_label = s.translate_property_label(&label).to_string();
-                        let toast_label = tr_label.clone();
-                        let val_copy = value.clone();
-                        let row_grp = SharedString::from(format!("insp-cp-grp-{s_idx}-{f_idx}"));
-                        sec_box = sec_box.child(
-                            div()
-                                .id(ElementId::Name(
-                                    format!("insp-copy-{}-{s_idx}-{f_idx}", sec.id).into(),
                                 ))
                                 .flex()
                                 .flex_col()
@@ -1292,13 +1234,7 @@ impl GlimpseViewer {
                                                 ),
                                         ),
                                 )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_family(cx.theme().mono_font_family.clone())
-                                        .text_color(fg)
-                                        .child(value),
-                                ),
+                                .child(val_el),
                         );
                     }
                     InspectorField::BadgeList { label, badges } => {
@@ -1666,12 +1602,7 @@ impl GlimpseViewer {
             }),
             on_select_cell: Rc::new(move |grid_id, r, c, _window, cx| {
                 e_cell.update(cx, |this, cx| {
-                    let surf = if is_embedded {
-                        this.embedded.as_mut().map(|e| &mut e.surface)
-                    } else {
-                        Some(&mut this.surface)
-                    };
-                    if let Some(sf) = surf {
+                    if let Some(sf) = this.surface_mut_for(is_embedded) {
                         sf.grid_selections.insert(grid_id, (r, c));
                     }
                     cx.notify();
@@ -1695,12 +1626,7 @@ impl GlimpseViewer {
             on_media_wheel: Rc::new(move |media_id, dir, pos, _window, cx| {
                 e_mw.update(cx, |this, cx| {
                     let (w, h) = this.media_dims_for(is_embedded, &media_id);
-                    let surf = if is_embedded {
-                        this.embedded.as_mut().map(|e| &mut e.surface)
-                    } else {
-                        Some(&mut this.surface)
-                    };
-                    if let Some(sf) = surf {
+                    if let Some(sf) = this.surface_mut_for(is_embedded) {
                         sf.media_stages
                             .entry(media_id)
                             .or_default()
@@ -1711,12 +1637,7 @@ impl GlimpseViewer {
             }),
             on_media_down: Rc::new(move |media_id, pos, clicks, _window, cx| {
                 e_md.update(cx, |this, cx| {
-                    let surf = if is_embedded {
-                        this.embedded.as_mut().map(|e| &mut e.surface)
-                    } else {
-                        Some(&mut this.surface)
-                    };
-                    if let Some(sf) = surf {
+                    if let Some(sf) = this.surface_mut_for(is_embedded) {
                         let st = sf.media_stages.entry(media_id).or_default();
                         if clicks >= 2 {
                             st.reset();
@@ -1729,12 +1650,7 @@ impl GlimpseViewer {
             }),
             on_media_move: Rc::new(move |media_id, pos, _window, cx| {
                 e_mm.update(cx, |this, cx| {
-                    let surf = if is_embedded {
-                        this.embedded.as_mut().map(|e| &mut e.surface)
-                    } else {
-                        Some(&mut this.surface)
-                    };
-                    if let Some(sf) = surf
+                    if let Some(sf) = this.surface_mut_for(is_embedded)
                         && sf
                             .media_stages
                             .get_mut(&media_id)
@@ -1746,12 +1662,7 @@ impl GlimpseViewer {
             }),
             on_media_up: Rc::new(move |media_id, _window, cx| {
                 e_mu.update(cx, |this, cx| {
-                    let surf = if is_embedded {
-                        this.embedded.as_mut().map(|e| &mut e.surface)
-                    } else {
-                        Some(&mut this.surface)
-                    };
-                    if let Some(sf) = surf
+                    if let Some(sf) = this.surface_mut_for(is_embedded)
                         && sf
                             .media_stages
                             .get_mut(&media_id)
@@ -1787,6 +1698,36 @@ impl GlimpseViewer {
                     this.end_all_page_flow_drags(cx);
                 });
             }),
+        }
+    }
+
+    fn build_render_env<'a>(
+        &'a self,
+        surface: &'a ViewSurfaceState,
+        callbacks: &'a UiRenderCallbacks,
+        render_embedded: Option<RenderEmbeddedFn<'a>>,
+        active_embedded_slot: Option<&'a str>,
+        doc_order_start: u64,
+    ) -> UiRenderEnv<'a> {
+        UiRenderEnv {
+            surface,
+            pane_widths: &self.pane_widths,
+            active_resize: self.active_resize.as_ref(),
+            search: &self.search.matcher,
+            active_match_index: self.active_search_target_index(),
+            word_wrap: self.prefs.word_wrap,
+            show_minimap: self.prefs.show_minimap,
+            text_font_size: self.prefs.text_font_size,
+            strings: self.locale.strings(),
+            webview_supported: NativeWebViewHost::is_supported(),
+            webview_error: self.webview.last_error(),
+            webview_visible: self.webview.is_visible(),
+            callbacks,
+            render_embedded,
+            active_embedded_slot,
+            pending_hl_slices: RefCell::new(Vec::new()),
+            doc_order_counter: Cell::new(doc_order_start),
+            selection_cursor: Cell::new(0),
         }
     }
 
@@ -1838,29 +1779,15 @@ impl GlimpseViewer {
                 }
             };
 
-        let surface = self.surface_for(is_embedded);
-        let env = UiRenderEnv {
-            surface,
-            pane_widths: &self.pane_widths,
-            active_resize: self.active_resize.as_ref(),
-            search: &self.search.matcher,
-            active_match_index: self.active_search_target_index(),
-            word_wrap: self.prefs.word_wrap,
-            show_minimap: self.prefs.show_minimap,
-            text_font_size: self.prefs.text_font_size,
-            strings: self.locale.strings(),
-            webview_supported: NativeWebViewHost::is_supported(),
-            webview_error: self.webview.last_error(),
-            webview_visible: self.webview.is_visible(),
-            callbacks: &callbacks,
-            render_embedded: (!is_embedded).then_some(&render_emb),
-            active_embedded_slot: (!is_embedded)
+        let env = self.build_render_env(
+            self.surface_for(is_embedded),
+            &callbacks,
+            (!is_embedded).then_some(&render_emb),
+            (!is_embedded)
                 .then(|| self.embedded.as_ref().map(|e| e.slot_id.as_str()))
                 .flatten(),
-            pending_hl_slices: RefCell::new(Vec::new()),
-            doc_order_counter: Cell::new(0),
-            selection_cursor: Cell::new(0),
-        };
+            0,
+        );
 
         let body_el = render_ui_node(node, &env, cx);
         let pending_hl = env.pending_hl_slices.into_inner();
@@ -1935,26 +1862,7 @@ impl GlimpseViewer {
             let is_open = self.surface.sidebar_open.unwrap_or(sb.default_open);
             if is_open {
                 let callbacks = self.build_render_callbacks(false, cx);
-                let env = UiRenderEnv {
-                    surface: &self.surface,
-                    pane_widths: &self.pane_widths,
-                    active_resize: self.active_resize.as_ref(),
-                    search: &self.search.matcher,
-                    active_match_index: self.active_search_target_index(),
-                    word_wrap: self.prefs.word_wrap,
-                    show_minimap: self.prefs.show_minimap,
-                    text_font_size: self.prefs.text_font_size,
-                    strings: s,
-                    webview_supported: NativeWebViewHost::is_supported(),
-                    webview_error: self.webview.last_error(),
-                    webview_visible: self.webview.is_visible(),
-                    callbacks: &callbacks,
-                    render_embedded: None,
-                    active_embedded_slot: None,
-                    pending_hl_slices: RefCell::new(Vec::new()),
-                    doc_order_counter: Cell::new(10_000),
-                    selection_cursor: Cell::new(0),
-                };
+                let env = self.build_render_env(&self.surface, &callbacks, None, None, 10_000);
                 let sb_body = render_ui_node(&sb.body, &env, cx);
                 let mut sb_col = div()
                     .flex()
@@ -2370,26 +2278,7 @@ fn render_embedded_slot_islands(
         return (None, div().into_any_element());
     };
 
-    let env = UiRenderEnv {
-        surface: &emb.surface,
-        pane_widths: &viewer.pane_widths,
-        active_resize: viewer.active_resize.as_ref(),
-        search: &viewer.search.matcher,
-        active_match_index: viewer.active_search_target_index(),
-        word_wrap: viewer.prefs.word_wrap,
-        show_minimap: viewer.prefs.show_minimap,
-        text_font_size: viewer.prefs.text_font_size,
-        strings: s,
-        webview_supported: NativeWebViewHost::is_supported(),
-        webview_error: viewer.webview.last_error(),
-        webview_visible: viewer.webview.is_visible(),
-        callbacks,
-        render_embedded: None,
-        active_embedded_slot: None,
-        pending_hl_slices: RefCell::new(Vec::new()),
-        doc_order_counter: Cell::new(50_000),
-        selection_cursor: Cell::new(0),
-    };
+    let env = viewer.build_render_env(&emb.surface, callbacks, None, None, 50_000);
 
     let body_el = render_ui_node(&child_view.body, &env, cx);
     let hl = env.pending_hl_slices.into_inner();
@@ -2402,26 +2291,7 @@ fn render_embedded_slot_islands(
     let sb_pane = if let Some(sb) = &child_view.left_sidebar
         && emb.surface.sidebar_open.unwrap_or(sb.default_open)
     {
-        let sb_env = UiRenderEnv {
-            surface: &emb.surface,
-            pane_widths: &viewer.pane_widths,
-            active_resize: viewer.active_resize.as_ref(),
-            search: &viewer.search.matcher,
-            active_match_index: viewer.active_search_target_index(),
-            word_wrap: viewer.prefs.word_wrap,
-            show_minimap: viewer.prefs.show_minimap,
-            text_font_size: viewer.prefs.text_font_size,
-            strings: s,
-            webview_supported: NativeWebViewHost::is_supported(),
-            webview_error: viewer.webview.last_error(),
-            webview_visible: viewer.webview.is_visible(),
-            callbacks,
-            render_embedded: None,
-            active_embedded_slot: None,
-            pending_hl_slices: RefCell::new(Vec::new()),
-            doc_order_counter: Cell::new(60_000),
-            selection_cursor: Cell::new(0),
-        };
+        let sb_env = viewer.build_render_env(&emb.surface, callbacks, None, None, 60_000);
         let sb_body = render_ui_node(&sb.body, &sb_env, cx);
         let mut sb_col = div()
             .flex()
@@ -2486,9 +2356,9 @@ impl Render for GlimpseViewer {
             return div().size_full().into_any_element();
         }
 
-        // Rasterize any pure-Rust SVGs at exact zoom × DPI and sync viewport hints / thumbnails.
+        // Rasterize any pure-Rust SVGs at exact zoom × DPI and sync page flows / thumbnails.
         self.ensure_svgs_rasterized(window, cx);
-        self.sync_page_flows(window, cx);
+        self.sync_page_flows(window);
 
         // Zero-flash post-present reveal on Windows (alpha=0 -> Frame 1 presented -> alpha=255).
         if let Some(reveal_gen) = self.pending_reveal_gen.take() {
