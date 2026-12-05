@@ -418,7 +418,14 @@ impl GlimpseViewer {
             },
         };
 
-        self.webview.sync(window, Some(&target), bounds, bg_rgba);
+        let active_path = self.active_display_path();
+        self.webview.sync(
+            window,
+            Some(&target),
+            active_path.as_deref(),
+            bounds,
+            bg_rgba,
+        );
     }
 
     pub fn apply_theme_mode(

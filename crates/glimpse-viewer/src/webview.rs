@@ -23,17 +23,317 @@ pub enum WebViewTarget {
     LocalFile(String),
     /// Remote HTTP/HTTPS URL.
     Url(String),
-    /// Raw HTML string. When `wait_ipc_ready` is `true`, reveal waits until the document emits
-    /// `window.ipc.postMessage('glimpse:ready')` (with a 260ms safety fallback).
+    /// Raw HTML string served same-origin under `glimpse-local://` so `<video>`, `<audio>`,
+    /// Web Audio `AnalyserNode`, and 3D `fetch()` can stream `/target` and `/sibling/*` safely.
     Html { html: String, wait_ipc_ready: bool },
+}
+
+#[cfg_attr(not(any(target_os = "windows", target_os = "macos")), allow(dead_code))]
+mod local_protocol {
+    use std::{
+        fs::File,
+        io::{Read, Seek, SeekFrom},
+        path::{Component, Path, PathBuf},
+    };
+
+    /// Maximum bytes returned for a single `Range` streaming slice (2 MiB).
+    pub const MAX_RANGE_CHUNK_BYTES: u64 = 2 * 1024 * 1024;
+    /// Maximum bytes returned for a full non-range fetch (64 MiB, e.g. large `.glb` / `.gif`).
+    const MAX_FULL_ASSET_BYTES: u64 = 64 * 1024 * 1024;
+
+    #[derive(Debug)]
+    pub struct LocalResponse {
+        pub status: u16,
+        pub content_type: &'static str,
+        pub content_length: Option<u64>,
+        pub content_range: Option<String>,
+        pub accept_ranges: bool,
+        pub body: Vec<u8>,
+    }
+
+    impl LocalResponse {
+        fn empty(status: u16) -> Self {
+            Self {
+                status,
+                content_type: "text/plain; charset=utf-8",
+                content_length: Some(0),
+                content_range: None,
+                accept_ranges: false,
+                body: Vec::new(),
+            }
+        }
+    }
+
+    pub fn inject_local_bridge_script(html: &str, gen_id: u64) -> String {
+        let snippet = format!(
+            r#"<script>window.__GLIMPSE_TARGET_URL__="/target?v={gen_id}";window.__GLIMPSE_BASE_URL__="/sibling/";</script>"#
+        );
+        if let Some(pos) = html.find("<head>") {
+            let insert_at = pos + "<head>".len();
+            let mut out = String::with_capacity(html.len() + snippet.len());
+            out.push_str(&html[..insert_at]);
+            out.push_str(&snippet);
+            out.push_str(&html[insert_at..]);
+            out
+        } else if let Some(pos) = html.find("<HEAD>") {
+            let insert_at = pos + "<HEAD>".len();
+            let mut out = String::with_capacity(html.len() + snippet.len());
+            out.push_str(&html[..insert_at]);
+            out.push_str(&snippet);
+            out.push_str(&html[insert_at..]);
+            out
+        } else {
+            format!("{snippet}{html}")
+        }
+    }
+
+    pub fn parse_byte_range(header: &str, file_len: u64) -> Option<(u64, u64)> {
+        if file_len == 0 {
+            return None;
+        }
+        let spec = header.trim().strip_prefix("bytes=")?;
+        let first = spec.split(',').next()?.trim();
+        let (start_s, end_s) = first.split_once('-')?;
+        if start_s.is_empty() {
+            let suffix: u64 = end_s.trim().parse().ok()?;
+            if suffix == 0 {
+                return None;
+            }
+            let take = suffix.min(file_len).min(MAX_RANGE_CHUNK_BYTES);
+            return Some((file_len - take, file_len - 1));
+        }
+        let start: u64 = start_s.trim().parse().ok()?;
+        if start >= file_len {
+            return None;
+        }
+        let requested_end = if end_s.trim().is_empty() {
+            file_len - 1
+        } else {
+            end_s.trim().parse::<u64>().ok()?.min(file_len - 1)
+        };
+        if requested_end < start {
+            return None;
+        }
+        let capped_end = requested_end.min(start.saturating_add(MAX_RANGE_CHUNK_BYTES - 1));
+        Some((start, capped_end))
+    }
+
+    fn percent_decode_path(raw: &str) -> String {
+        let bytes = raw.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'%'
+                && i + 2 < bytes.len()
+                && let (Some(h), Some(l)) = (
+                    (bytes[i + 1] as char).to_digit(16),
+                    (bytes[i + 2] as char).to_digit(16),
+                )
+            {
+                out.push(((h << 4) | l) as u8);
+                i += 3;
+                continue;
+            }
+            out.push(bytes[i]);
+            i += 1;
+        }
+        String::from_utf8_lossy(&out).into_owned()
+    }
+
+    pub fn resolve_sibling_path(active_asset: &Path, raw_rel: &str) -> Option<PathBuf> {
+        let decoded = percent_decode_path(raw_rel);
+        if decoded.is_empty() || decoded.starts_with('/') || decoded.starts_with('\\') {
+            return None;
+        }
+        let rel_path = Path::new(&decoded);
+        for comp in rel_path.components() {
+            match comp {
+                Component::Normal(_) | Component::CurDir => {}
+                Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
+            }
+        }
+        let base_dir = if active_asset.is_dir() {
+            active_asset.to_path_buf()
+        } else {
+            active_asset.parent()?.to_path_buf()
+        };
+        let canon_base = base_dir.canonicalize().ok()?;
+        let canon_target = canon_base.join(rel_path).canonicalize().ok()?;
+        if !canon_target.starts_with(&canon_base) || !canon_target.is_file() {
+            return None;
+        }
+        Some(canon_target)
+    }
+
+    fn mime_for_path(path: &Path) -> &'static str {
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        match ext.as_str() {
+            "mp4" | "m4v" => "video/mp4",
+            "webm" => "video/webm",
+            "mkv" => "video/x-matroska",
+            "mov" => "video/quicktime",
+            "avi" => "video/x-msvideo",
+            "ogv" => "video/ogg",
+            "flv" => "video/x-flv",
+            "ts" => "video/mp2t",
+            "wmv" => "video/x-ms-wmv",
+            "mp3" => "audio/mpeg",
+            "wav" => "audio/wav",
+            "flac" => "audio/flac",
+            "ogg" | "oga" | "opus" => "audio/ogg",
+            "m4a" | "aac" => "audio/mp4",
+            "png" | "apng" => "image/png",
+            "jpg" | "jpeg" | "jpe" => "image/jpeg",
+            "gif" => "image/gif",
+            "webp" => "image/webp",
+            "svg" => "image/svg+xml",
+            "avif" => "image/avif",
+            "heic" | "heif" => "image/heic",
+            "bmp" => "image/bmp",
+            "ico" => "image/x-icon",
+            "glb" | "vrm" => "model/gltf-binary",
+            "gltf" => "model/gltf+json",
+            "stl" | "obj" | "ply" | "fbx" | "3mf" | "dae" | "dxf" | "bin" => {
+                "application/octet-stream"
+            }
+            "html" | "htm" | "xhtml" => "text/html; charset=utf-8",
+            "css" => "text/css; charset=utf-8",
+            "js" | "mjs" => "application/javascript; charset=utf-8",
+            "json" => "application/json; charset=utf-8",
+            "xml" => "application/xml; charset=utf-8",
+            "woff2" => "font/woff2",
+            "woff" => "font/woff",
+            "ttf" => "font/ttf",
+            "otf" => "font/otf",
+            _ => "application/octet-stream",
+        }
+    }
+
+    fn serve_file_response(
+        path: &Path,
+        range_header: Option<&str>,
+        head_only: bool,
+    ) -> LocalResponse {
+        let Ok(mut file) = File::open(path) else {
+            return LocalResponse::empty(404);
+        };
+        let Ok(meta) = file.metadata() else {
+            return LocalResponse::empty(404);
+        };
+        if !meta.is_file() {
+            return LocalResponse::empty(403);
+        }
+        let file_len = meta.len();
+        let content_type = mime_for_path(path);
+
+        if let Some(range_hdr) = range_header {
+            let Some((start, end)) = parse_byte_range(range_hdr, file_len) else {
+                return LocalResponse {
+                    status: 416,
+                    content_type: "text/plain; charset=utf-8",
+                    content_length: Some(0),
+                    content_range: Some(format!("bytes */{file_len}")),
+                    accept_ranges: true,
+                    body: Vec::new(),
+                };
+            };
+            let len = end - start + 1;
+            let mut body = if head_only {
+                Vec::new()
+            } else {
+                vec![0u8; len as usize]
+            };
+            if !head_only {
+                if file.seek(SeekFrom::Start(start)).is_err() {
+                    return LocalResponse::empty(500);
+                }
+                if file.read_exact(&mut body).is_err() {
+                    return LocalResponse::empty(500);
+                }
+            }
+            return LocalResponse {
+                status: 206,
+                content_type,
+                content_length: Some(len),
+                content_range: Some(format!("bytes {start}-{end}/{file_len}")),
+                accept_ranges: true,
+                body,
+            };
+        }
+
+        if file_len > MAX_FULL_ASSET_BYTES {
+            return LocalResponse::empty(413);
+        }
+        let mut body = Vec::new();
+        if !head_only {
+            body.reserve(file_len as usize);
+            if file.read_to_end(&mut body).is_err() {
+                return LocalResponse::empty(500);
+            }
+        }
+        LocalResponse {
+            status: 200,
+            content_type,
+            content_length: Some(file_len),
+            content_range: None,
+            accept_ranges: true,
+            body,
+        }
+    }
+
+    pub fn handle_local_request(
+        method: &str,
+        uri_path: &str,
+        range_header: Option<&str>,
+        active_html: &str,
+        active_asset: Option<&Path>,
+    ) -> LocalResponse {
+        if method.eq_ignore_ascii_case("OPTIONS") {
+            return LocalResponse::empty(204);
+        }
+        let head_only = method.eq_ignore_ascii_case("HEAD");
+        if uri_path == "/__page" || uri_path == "/" {
+            let bytes = active_html.as_bytes();
+            return LocalResponse {
+                status: 200,
+                content_type: "text/html; charset=utf-8",
+                content_length: Some(bytes.len() as u64),
+                content_range: None,
+                accept_ranges: false,
+                body: if head_only {
+                    Vec::new()
+                } else {
+                    bytes.to_vec()
+                },
+            };
+        }
+        let Some(asset) = active_asset else {
+            return LocalResponse::empty(404);
+        };
+        if uri_path == "/target" {
+            return serve_file_response(asset, range_header, head_only);
+        }
+        if let Some(rel) = uri_path.strip_prefix("/sibling/") {
+            let Some(sibling) = resolve_sibling_path(asset, rel) else {
+                return LocalResponse::empty(403);
+            };
+            return serve_file_response(&sibling, range_header, head_only);
+        }
+        LocalResponse::empty(404)
+    }
 }
 
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 mod native {
     use std::{
-        path::PathBuf,
+        borrow::Cow,
+        path::{Path, PathBuf},
         sync::{
-            Arc,
+            Arc, Mutex,
             atomic::{AtomicBool, AtomicU64, Ordering},
         },
         time::{Duration, Instant},
@@ -44,12 +344,28 @@ mod native {
     use wry::{
         PageLoadEvent, Rect, WebContext, WebView, WebViewBuilder,
         dpi::{LogicalPosition, LogicalSize},
+        http::{Response, header},
     };
 
-    use super::WebViewTarget;
+    use super::{
+        WebViewTarget,
+        local_protocol::{handle_local_request, inject_local_bridge_script},
+    };
 
     /// Safety cap before revealing a hidden WebView even if an IPC/navigation callback never fires.
     const WEBVIEW_REVEAL_FALLBACK: Duration = Duration::from_millis(260);
+    const LOCAL_SCHEME: &str = "glimpse-local";
+
+    fn local_page_url(gen_id: u64) -> String {
+        #[cfg(target_os = "windows")]
+        {
+            format!("http://{LOCAL_SCHEME}.localhost/__page?v={gen_id}")
+        }
+        #[cfg(target_os = "macos")]
+        {
+            format!("{LOCAL_SCHEME}://localhost/__page?v={gen_id}")
+        }
+    }
 
     pub struct NativeWebViewHost {
         webview: Option<WebView>,
@@ -57,6 +373,7 @@ mod native {
         visible: bool,
         hidden_since: Option<Instant>,
         active_target: Option<WebViewTarget>,
+        last_asset_path: Option<PathBuf>,
         last_bounds: Option<(f64, f64, f64, f64)>,
         last_bg: Option<(u8, u8, u8, u8)>,
         last_error: Option<String>,
@@ -65,6 +382,8 @@ mod native {
         expecting_content: Arc<AtomicBool>,
         awaiting_ipc_ready: Arc<AtomicBool>,
         pending_reveal_since: Option<Instant>,
+        shared_html: Arc<Mutex<String>>,
+        shared_asset: Arc<Mutex<Option<PathBuf>>>,
     }
 
     impl NativeWebViewHost {
@@ -79,6 +398,7 @@ mod native {
                 visible: false,
                 hidden_since: None,
                 active_target: None,
+                last_asset_path: None,
                 last_bounds: None,
                 last_bg: None,
                 last_error: None,
@@ -87,6 +407,8 @@ mod native {
                 expecting_content: Arc::new(AtomicBool::new(false)),
                 awaiting_ipc_ready: Arc::new(AtomicBool::new(false)),
                 pending_reveal_since: None,
+                shared_html: Arc::new(Mutex::new(String::new())),
+                shared_asset: Arc::new(Mutex::new(None)),
             }
         }
 
@@ -127,6 +449,13 @@ mod native {
         pub fn hide(&mut self) {
             self.expecting_content.store(false, Ordering::Release);
             self.pending_reveal_since = None;
+            if let Ok(mut guard) = self.shared_html.lock() {
+                guard.clear();
+            }
+            if let Ok(mut guard) = self.shared_asset.lock() {
+                *guard = None;
+            }
+            self.last_asset_path = None;
             if let Some(wv) = &self.webview
                 && (self.visible || self.active_target.is_some())
             {
@@ -154,10 +483,17 @@ mod native {
         /// Destroys the embedded child WebView immediately, releasing its browser process/RAM.
         pub fn destroy(&mut self) {
             self.expecting_content.store(false, Ordering::Release);
+            if let Ok(mut guard) = self.shared_html.lock() {
+                guard.clear();
+            }
+            if let Ok(mut guard) = self.shared_asset.lock() {
+                *guard = None;
+            }
             self.webview = None;
             self.visible = false;
             self.hidden_since = None;
             self.active_target = None;
+            self.last_asset_path = None;
             self.last_bounds = None;
             self.last_bg = None;
             self.last_error = None;
@@ -171,6 +507,7 @@ mod native {
             &mut self,
             window: &Window,
             target: Option<&WebViewTarget>,
+            active_asset: Option<&Path>,
             bounds: Bounds<Pixels>,
             bg_rgba: (u8, u8, u8, u8),
         ) {
@@ -198,6 +535,8 @@ mod native {
                     ..
                 }
             );
+            let target_changed = self.active_target.as_ref() != Some(target)
+                || self.last_asset_path.as_deref() != active_asset;
 
             if let Some(wv) = &self.webview {
                 if self.last_bounds != Some(rect_tuple) {
@@ -209,19 +548,20 @@ mod native {
                     self.last_bg = Some(bg_rgba);
                 }
 
-                if self.active_target.as_ref() != Some(target) {
+                if target_changed {
                     if self.visible {
                         let _ = wv.set_visible(false);
                         self.visible = false;
                     }
-                    self.load_gen.fetch_add(1, Ordering::AcqRel);
+                    let gen_id = self.load_gen.fetch_add(1, Ordering::AcqRel) + 1;
                     self.expecting_content.store(true, Ordering::Release);
                     self.awaiting_ipc_ready.store(wait_ipc, Ordering::Release);
+                    self.stage_local_state(target, active_asset, gen_id);
 
                     let nav_res = match target {
                         WebViewTarget::LocalFile(p) => wv.load_url(&path_to_file_url(p)),
                         WebViewTarget::Url(u) => wv.load_url(u),
-                        WebViewTarget::Html { html, .. } => wv.load_html(html),
+                        WebViewTarget::Html { .. } => wv.load_url(&local_page_url(gen_id)),
                     };
                     if let Err(err) = nav_res {
                         warn!(error = %err, "failed to navigate native WebView");
@@ -230,6 +570,7 @@ mod native {
                         self.last_error = Some(err.to_string());
                     } else {
                         self.active_target = Some(target.clone());
+                        self.last_asset_path = active_asset.map(Path::to_path_buf);
                         self.last_error = None;
                         self.hidden_since = None;
                         self.pending_reveal_since = Some(Instant::now());
@@ -253,9 +594,10 @@ mod native {
                 return;
             }
 
-            self.load_gen.fetch_add(1, Ordering::AcqRel);
+            let gen_id = self.load_gen.fetch_add(1, Ordering::AcqRel) + 1;
             self.expecting_content.store(true, Ordering::Release);
             self.awaiting_ipc_ready.store(wait_ipc, Ordering::Release);
+            self.stage_local_state(target, active_asset, gen_id);
 
             let load_ipc = Arc::clone(&self.load_gen);
             let ready_ipc = Arc::clone(&self.ready_gen);
@@ -266,11 +608,48 @@ mod native {
             let exp_nav = Arc::clone(&self.expecting_content);
             let ipc_only_nav = Arc::clone(&self.awaiting_ipc_ready);
 
+            let proto_html = Arc::clone(&self.shared_html);
+            let proto_asset = Arc::clone(&self.shared_asset);
+
             let builder = WebViewBuilder::new_with_web_context(&mut self.web_context)
                 .with_bounds(rect)
                 .with_visible(false)
                 .with_focused(false)
                 .with_background_color(bg_rgba)
+                .with_custom_protocol(LOCAL_SCHEME.to_string(), move |_id, req| {
+                    let method = req.method().as_str();
+                    let uri_path = req.uri().path();
+                    let range_hdr = req
+                        .headers()
+                        .get(header::RANGE)
+                        .and_then(|v| v.to_str().ok());
+                    let html = proto_html.lock().map(|g| g.clone()).unwrap_or_default();
+                    let asset = proto_asset.lock().ok().and_then(|g| g.clone());
+                    let res =
+                        handle_local_request(method, uri_path, range_hdr, &html, asset.as_deref());
+                    let mut rb = Response::builder()
+                        .status(res.status)
+                        .header(header::CONTENT_TYPE, res.content_type)
+                        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+                        .header(header::ACCESS_CONTROL_ALLOW_METHODS, "GET, HEAD, OPTIONS")
+                        .header(header::ACCESS_CONTROL_ALLOW_HEADERS, "Range, Content-Type")
+                        .header(
+                            header::ACCESS_CONTROL_EXPOSE_HEADERS,
+                            "Content-Range, Accept-Ranges, Content-Length, Content-Type",
+                        )
+                        .header(header::CACHE_CONTROL, "no-store");
+                    if let Some(len) = res.content_length {
+                        rb = rb.header(header::CONTENT_LENGTH, len.to_string());
+                    }
+                    if res.accept_ranges {
+                        rb = rb.header(header::ACCEPT_RANGES, "bytes");
+                    }
+                    if let Some(cr) = res.content_range {
+                        rb = rb.header(header::CONTENT_RANGE, cr);
+                    }
+                    rb.body(Cow::Owned(res.body))
+                        .unwrap_or_else(|_| Response::new(Cow::Borrowed(&[][..])))
+                })
                 .with_ipc_handler(move |req| {
                     if req.body().as_str() == "glimpse:ready" && exp_ipc.load(Ordering::Acquire) {
                         let cur_gen = load_ipc.load(Ordering::Acquire);
@@ -290,7 +669,7 @@ mod native {
             let builder = match target {
                 WebViewTarget::LocalFile(p) => builder.with_url(path_to_file_url(p)),
                 WebViewTarget::Url(u) => builder.with_url(u.as_str()),
-                WebViewTarget::Html { html, .. } => builder.with_html(html.as_str()),
+                WebViewTarget::Html { .. } => builder.with_url(local_page_url(gen_id)),
             };
 
             match builder.build_as_child(window) {
@@ -299,6 +678,7 @@ mod native {
                     self.visible = false;
                     self.hidden_since = None;
                     self.active_target = Some(target.clone());
+                    self.last_asset_path = active_asset.map(Path::to_path_buf);
                     self.last_bounds = Some(rect_tuple);
                     self.last_bg = Some(bg_rgba);
                     self.last_error = None;
@@ -309,6 +689,25 @@ mod native {
                     self.expecting_content.store(false, Ordering::Release);
                     self.pending_reveal_since = None;
                     self.last_error = Some(err.to_string());
+                }
+            }
+        }
+
+        fn stage_local_state(
+            &self,
+            target: &WebViewTarget,
+            active_asset: Option<&Path>,
+            gen_id: u64,
+        ) {
+            if let Ok(mut guard) = self.shared_asset.lock() {
+                *guard = active_asset.map(Path::to_path_buf);
+            }
+            if let Ok(mut guard) = self.shared_html.lock() {
+                match target {
+                    WebViewTarget::Html { html, .. } => {
+                        *guard = inject_local_bridge_script(html, gen_id);
+                    }
+                    _ => guard.clear(),
                 }
             }
         }
@@ -339,7 +738,7 @@ mod native {
 
 #[cfg(not(any(target_os = "windows", target_os = "macos")))]
 mod native {
-    use std::time::Duration;
+    use std::{path::Path, time::Duration};
 
     use gpui_kit::{Bounds, Pixels, Window};
 
@@ -386,6 +785,7 @@ mod native {
             &mut self,
             _window: &Window,
             _target: Option<&WebViewTarget>,
+            _active_asset: Option<&Path>,
             _bounds: Bounds<Pixels>,
             _bg_rgba: (u8, u8, u8, u8),
         ) {
@@ -420,9 +820,17 @@ pub use native::NativeWebViewHost;
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use gpui_kit::{Hsla, rgb};
 
-    use super::{encode_path_to_file_url, hsla_to_bg_rgba_and_hex};
+    use super::{
+        encode_path_to_file_url, hsla_to_bg_rgba_and_hex,
+        local_protocol::{
+            MAX_RANGE_CHUNK_BYTES, handle_local_request, inject_local_bridge_script,
+            parse_byte_range, resolve_sibling_path,
+        },
+    };
 
     #[test]
     fn encodes_windows_and_unicode_paths_to_valid_file_urls() {
@@ -445,5 +853,71 @@ mod tests {
         let (white_rgba, white_hex) = hsla_to_bg_rgba_and_hex(Hsla::from(rgb(0xFFFFFF)));
         assert_eq!(white_rgba, (255, 255, 255, 255));
         assert_eq!(white_hex, "#ffffff");
+    }
+
+    #[test]
+    fn parses_http_byte_ranges_and_caps_large_open_ended_slices() {
+        assert_eq!(parse_byte_range("bytes=0-1023", 4096), Some((0, 1023)));
+        assert_eq!(parse_byte_range("bytes=1024-", 4096), Some((1024, 4095)));
+        assert_eq!(parse_byte_range("bytes=-512", 4096), Some((3584, 4095)));
+        assert_eq!(
+            parse_byte_range("bytes=0-", 50_000_000),
+            Some((0, MAX_RANGE_CHUNK_BYTES - 1))
+        );
+        assert_eq!(parse_byte_range("bytes=5000-6000", 4096), None);
+        assert_eq!(parse_byte_range("bytes=100-50", 4096), None);
+        assert_eq!(parse_byte_range("bytes=0-0", 0), None);
+    }
+
+    #[test]
+    fn local_protocol_streams_ranges_and_blocks_sibling_traversal() {
+        let dir = std::env::temp_dir().join(format!("glimpse-wv-proto-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        let target = dir.join("clip.mp4");
+        let sibling = dir.join("sub").join("tex 1.png");
+        fs::write(&target, b"0123456789abcdef").unwrap();
+        fs::write(&sibling, b"PNGDATA").unwrap();
+
+        let r206 = handle_local_request("GET", "/target", Some("bytes=4-9"), "", Some(&target));
+        assert_eq!(r206.status, 206);
+        assert_eq!(r206.content_type, "video/mp4");
+        assert_eq!(r206.content_length, Some(6));
+        assert_eq!(r206.content_range.as_deref(), Some("bytes 4-9/16"));
+        assert!(r206.accept_ranges);
+        assert_eq!(r206.body, b"456789");
+
+        let head = handle_local_request("HEAD", "/target", None, "", Some(&target));
+        assert_eq!(head.status, 200);
+        assert_eq!(head.content_length, Some(16));
+        assert!(head.accept_ranges);
+        assert!(head.body.is_empty());
+
+        let r416 = handle_local_request("GET", "/target", Some("bytes=99-120"), "", Some(&target));
+        assert_eq!(r416.status, 416);
+
+        let rsib = handle_local_request("GET", "/sibling/sub/tex%201.png", None, "", Some(&target));
+        assert_eq!(rsib.status, 200);
+        assert_eq!(rsib.content_type, "image/png");
+        assert_eq!(rsib.body, b"PNGDATA");
+
+        assert!(resolve_sibling_path(&target, "../etc/passwd").is_none());
+        let r403 = handle_local_request("GET", "/sibling/../secret", None, "", Some(&target));
+        assert_eq!(r403.status, 403);
+
+        let page = handle_local_request("GET", "/__page", None, "<h1>ok</h1>", Some(&target));
+        assert_eq!(page.status, 200);
+        assert_eq!(page.content_length, Some(11));
+        assert_eq!(page.body, b"<h1>ok</h1>");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn injects_local_bridge_script_into_head_with_cache_buster() {
+        let out = inject_local_bridge_script("<html><head><title>x</title></head></html>", 42);
+        assert!(out.contains(r#"window.__GLIMPSE_TARGET_URL__="/target?v=42""#));
+        assert!(out.contains(r#"window.__GLIMPSE_BASE_URL__="/sibling/""#));
+        assert!(out.starts_with("<html><head><script>"));
     }
 }
