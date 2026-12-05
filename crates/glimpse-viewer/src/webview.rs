@@ -394,6 +394,8 @@ mod native {
         }
     }
 
+    type WebViewEventQueue = Arc<Mutex<VecDeque<(String, Option<String>)>>>;
+
     pub struct NativeWebViewHost {
         webview: Option<WebView>,
         web_context: WebContext,
@@ -411,7 +413,7 @@ mod native {
         pending_reveal_since: Option<Instant>,
         shared_html: Arc<Mutex<String>>,
         shared_asset: Arc<Mutex<Option<PathBuf>>>,
-        pending_events: Arc<Mutex<VecDeque<(String, Option<String>)>>>,
+        pending_events: WebViewEventQueue,
     }
 
     impl NativeWebViewHost {

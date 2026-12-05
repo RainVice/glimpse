@@ -215,7 +215,7 @@ impl PlatformBridge for WindowsPlatform {
         let wide_name = HSTRING::from(clean_name);
         unsafe { dialog.SetFileName(&wide_name)? };
 
-        let owner = (owner_handle != 0).then(|| HWND(owner_handle as *mut core::ffi::c_void));
+        let owner = (owner_handle != 0).then_some(HWND(owner_handle as *mut core::ffi::c_void));
         match unsafe { dialog.Show(owner) } {
             Ok(()) => {}
             Err(err) if err.code() == ERROR_CANCELLED.to_hresult() => return Ok(None),
