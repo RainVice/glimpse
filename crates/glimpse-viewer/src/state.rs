@@ -13,8 +13,8 @@ use std::{
 };
 
 use glimpse_core::{
-    EmbeddedTarget, Locale, MediaSource, PluginView, PreviewCache, PreviewErrorInfo, StyledSpan,
-    SurfaceStateSnapshot, ThemePreference, WebFrameSource,
+    EmbeddedTarget, EventTarget, Locale, MediaSource, PluginView, PreviewCache, PreviewErrorInfo,
+    StyledSpan, SurfaceStateSnapshot, ThemePreference, WebFrameSource,
 };
 use gpui_kit::{base::TextSelectionHandle, component::input::InputState, *};
 
@@ -246,6 +246,21 @@ impl Default for ViewerPreferences {
     }
 }
 
+/// Window-level captured slider drag state so pointer tracking continues seamlessly even when the
+/// user drags outside the 22px slider bar or beyond the preview window bounds.
+pub struct ActiveSliderDrag {
+    pub is_embedded: bool,
+    pub slider_id: String,
+    pub bounds: Bounds<Pixels>,
+    pub min: f64,
+    pub max: f64,
+    pub step: Option<f64>,
+    pub on_change: EventTarget,
+    pub on_commit: Option<EventTarget>,
+    pub last_value: f64,
+    pub last_dispatch_at: Instant,
+}
+
 /// Pure GPUI microkernel preview host — zero format-specific view state or plugin hardcoding.
 pub struct GlimpseViewer {
     pub focus_handle: FocusHandle,
@@ -301,6 +316,7 @@ pub struct GlimpseViewer {
     // Universal Islands layout & transient font registry
     pub pane_widths: HashMap<String, f32>,
     pub active_resize: Option<ActivePaneResize>,
+    pub active_slider: Option<ActiveSliderDrag>,
     pub inspector_scroll_handle: ScrollHandle,
     pub registered_fonts: HashSet<String>,
     pub last_ime_composing_at: Option<Instant>,

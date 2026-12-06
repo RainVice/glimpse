@@ -31,7 +31,7 @@ use crate::{
     state::ViewSurfaceState,
     ui_runtime::{
         controls::{
-            SelectOpenFn, SliderEventFn, render_custom_svg_icon, render_select, render_slider,
+            SelectOpenFn, SliderDragStartFn, render_custom_svg_icon, render_select, render_slider,
             render_svg_icon_node, render_toggle, resolve_bound_bool, resolve_bound_f64,
             resolve_bound_icon, resolve_bound_max, resolve_bound_options, resolve_bound_string,
         },
@@ -334,7 +334,7 @@ pub struct UiRenderCallbacks {
     pub on_page_flow_down: PageFlowMouseDownCb,
     pub on_page_flow_move: PageFlowMouseMoveCb,
     pub on_page_flow_up: PageFlowMouseUpCb,
-    pub on_slider_event: SliderEventFn,
+    pub on_slider_drag_start: SliderDragStartFn,
     pub on_select_open: SelectOpenFn,
 }
 
@@ -1155,6 +1155,8 @@ pub fn render_ui_node(node: &UiNode, env: &UiRenderEnv<'_>, cx: &App) -> AnyElem
             disabled,
             binding,
             on_change,
+            on_drag_start,
+            on_commit,
         } => {
             let drag_val = env.surface.slider_drags.get(id).copied();
             let live_max = resolve_bound_max(&env.surface.surface_states, binding.as_ref(), *max);
@@ -1179,7 +1181,9 @@ pub fn render_ui_node(node: &UiNode, env: &UiRenderEnv<'_>, cx: &App) -> AnyElem
                 bounds_cell,
                 drag_val.is_some(),
                 on_change.clone(),
-                Rc::clone(&env.callbacks.on_slider_event),
+                on_drag_start.as_deref().cloned(),
+                on_commit.as_deref().cloned(),
+                Rc::clone(&env.callbacks.on_slider_drag_start),
                 cx,
             )
         }
@@ -1378,6 +1382,7 @@ pub fn render_ui_node(node: &UiNode, env: &UiRenderEnv<'_>, cx: &App) -> AnyElem
         UiNode::NativeSurface {
             id,
             visible,
+            dark_backdrop,
             fallback,
             ..
         } => {
@@ -1410,6 +1415,12 @@ pub fn render_ui_node(node: &UiNode, env: &UiRenderEnv<'_>, cx: &App) -> AnyElem
             )
             .size_full();
 
+            let backdrop = if *dark_backdrop {
+                gpui_kit::black()
+            } else {
+                cx.theme().background
+            };
+
             div()
                 .id(ElementId::Name(format!("native-surface-{id}").into()))
                 .relative()
@@ -1419,7 +1430,7 @@ pub fn render_ui_node(node: &UiNode, env: &UiRenderEnv<'_>, cx: &App) -> AnyElem
                 .min_w(px(0.0))
                 .min_h(px(0.0))
                 .overflow_hidden()
-                .bg(gpui_kit::black())
+                .bg(backdrop)
                 .child(div().absolute().inset_0().child(probe))
                 .into_any_element()
         }

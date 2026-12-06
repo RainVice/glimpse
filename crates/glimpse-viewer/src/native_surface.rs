@@ -12,7 +12,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use glimpse_core::SurfaceStateSnapshot;
+use glimpse_core::{EventTarget, SurfaceStateSnapshot};
 use gpui_kit::{Bounds, Pixels, Window};
 use tracing::{debug, warn};
 
@@ -27,6 +27,8 @@ pub struct ActiveNativeSurface {
     pub config_json: String,
     pub visible: bool,
     pub poll_ms: u32,
+    pub dark_backdrop: bool,
+    pub on_fail: Option<EventTarget>,
 }
 
 type FnAbiVersion = unsafe extern "C" fn() -> u32;
@@ -172,6 +174,10 @@ impl NativeSurfaceHost {
         self.live.is_some()
     }
 
+    pub fn live_spec(&self) -> Option<&ActiveNativeSurface> {
+        self.live.as_ref().map(|l| &l.spec)
+    }
+
     pub fn has_visible_child_view(&self) -> bool {
         self.live
             .as_ref()
@@ -190,17 +196,17 @@ impl NativeSurfaceHost {
     }
 
     /// Synchronizes the active native surface with the latest layout bounds.
-    /// Returns `true` if creation failed (requiring a GPUI re-render to mount `fallback`).
+    /// Returns `Some(error_message)` if creation failed (requiring fallback activation or `on_fail` dispatch).
     pub fn sync(
         &mut self,
         owner_handle: isize,
         window: &Window,
         target: Option<&ActiveNativeSurface>,
         bounds: Option<Bounds<Pixels>>,
-    ) -> bool {
+    ) -> Option<String> {
         let Some(spec) = target else {
             self.destroy_instance_only();
-            return false;
+            return None;
         };
 
         let fail_key = (
@@ -209,21 +215,19 @@ impl NativeSurfaceHost {
             spec.config_json.clone(),
         );
         if self.failed_keys.contains(&fail_key) {
-            return false;
+            return None;
         }
 
         let scale = window.scale_factor().max(1.0);
         let scale_x100 = (scale * 100.0).round() as u32;
         let rect = if spec.visible {
-            let Some(b) = bounds else {
-                return false;
-            };
+            let b = bounds?;
             let x: f32 = b.origin.x.into();
             let y: f32 = b.origin.y.into();
             let w: f32 = b.size.width.into();
             let h: f32 = b.size.height.into();
             if w < 16.0 || h < 16.0 {
-                return false;
+                return None;
             }
             Some((
                 x.round() as i32,
@@ -250,7 +254,7 @@ impl NativeSurfaceHost {
                 }
                 live.last_rect = Some(r);
             }
-            return false;
+            return None;
         }
 
         // Spec changed -> destroy previous instance cleanly before creating the new one.
@@ -266,19 +270,27 @@ impl NativeSurfaceHost {
                     warn!(surface = %spec.id, error = %err, "failed to load native surface plugin; activating fallback");
                     self.failed.insert(spec.id.clone());
                     self.failed_keys.insert(fail_key);
-                    return true;
+                    return Some(err);
                 }
             }
         }
 
         let child_view = if spec.visible {
-            match os_child::ChildContainer::create(owner_handle, x, y, w, h, scale) {
+            match os_child::ChildContainer::create(
+                owner_handle,
+                x,
+                y,
+                w,
+                h,
+                scale,
+                spec.dark_backdrop,
+            ) {
                 Ok(c) => c,
                 Err(err) => {
                     warn!(surface = %spec.id, error = %err, "failed to create OS child surface view; activating fallback");
                     self.failed.insert(spec.id.clone());
                     self.failed_keys.insert(fail_key);
-                    return true;
+                    return Some(err);
                 }
             }
         } else {
@@ -324,7 +336,7 @@ impl NativeSurfaceHost {
             let _ = child_view;
             self.failed.insert(spec.id.clone());
             self.failed_keys.insert(fail_key);
-            return true;
+            return Some(err_msg);
         }
 
         debug!(surface = %spec.id, visible = spec.visible, "native surface created");
@@ -335,7 +347,7 @@ impl NativeSurfaceHost {
             last_rect: Some((x, y, w, h, s100)),
             last_poll: Instant::now() - Duration::from_secs(1),
         });
-        false
+        None
     }
 
     /// Sends a generic `HostEffect::SurfaceCommand` to the active surface if `surface_id` matches.
@@ -518,7 +530,7 @@ mod os_child {
 
     use windows::Win32::{
         Foundation::{HWND, LPARAM, LRESULT, WPARAM},
-        Graphics::Gdi::{BLACK_BRUSH, GetStockObject, HBRUSH},
+        Graphics::Gdi::{BLACK_BRUSH, COLOR_WINDOW, GetStockObject, GetSysColorBrush, HBRUSH},
         System::LibraryLoader::GetModuleHandleW,
         UI::WindowsAndMessaging::{
             CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, SWP_NOACTIVATE,
@@ -528,7 +540,8 @@ mod os_child {
     };
     use windows_core::{PCWSTR, w};
 
-    const CLASS_NAME: PCWSTR = w!("GlimpseNativeSurfaceChild");
+    const CLASS_NAME_LIGHT: PCWSTR = w!("GlimpseNativeSurfaceChild");
+    const CLASS_NAME_DARK: PCWSTR = w!("GlimpseNativeSurfaceChildDark");
     static REGISTER_ONCE: Once = Once::new();
 
     unsafe extern "system" fn surface_wnd_proc(
@@ -540,17 +553,25 @@ mod os_child {
         unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
     }
 
-    fn ensure_window_class() {
+    fn ensure_window_classes() {
         REGISTER_ONCE.call_once(|| unsafe {
             let hinst = GetModuleHandleW(None).unwrap_or_default();
-            let wc = WNDCLASSW {
+            let light = WNDCLASSW {
+                lpfnWndProc: Some(surface_wnd_proc),
+                hInstance: hinst.into(),
+                hbrBackground: GetSysColorBrush(COLOR_WINDOW),
+                lpszClassName: CLASS_NAME_LIGHT,
+                ..Default::default()
+            };
+            let _ = RegisterClassW(&light);
+            let dark = WNDCLASSW {
                 lpfnWndProc: Some(surface_wnd_proc),
                 hInstance: hinst.into(),
                 hbrBackground: HBRUSH(GetStockObject(BLACK_BRUSH).0),
-                lpszClassName: CLASS_NAME,
+                lpszClassName: CLASS_NAME_DARK,
                 ..Default::default()
             };
-            let _ = RegisterClassW(&wc);
+            let _ = RegisterClassW(&dark);
         });
     }
 
@@ -572,21 +593,27 @@ mod os_child {
             w: u32,
             h: u32,
             scale: f32,
+            dark_backdrop: bool,
         ) -> Result<Self, String> {
             if owner_handle == 0 {
                 return Err("parent window handle is null".to_string());
             }
-            ensure_window_class();
+            ensure_window_classes();
             let parent = HWND(owner_handle as *mut core::ffi::c_void);
             let px_x = (x as f32 * scale).round() as i32;
             let px_y = (y as f32 * scale).round() as i32;
             let px_w = (w as f32 * scale).round().max(1.0) as i32;
             let px_h = (h as f32 * scale).round().max(1.0) as i32;
             let hinst = unsafe { GetModuleHandleW(None) }.unwrap_or_default();
+            let class_name = if dark_backdrop {
+                CLASS_NAME_DARK
+            } else {
+                CLASS_NAME_LIGHT
+            };
             let hwnd = unsafe {
                 CreateWindowExW(
                     WINDOW_EX_STYLE(0),
-                    CLASS_NAME,
+                    class_name,
                     PCWSTR::null(),
                     WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | WS_CLIPCHILDREN,
                     px_x,
@@ -770,6 +797,7 @@ mod os_child {
             w: u32,
             h: u32,
             _scale: f32,
+            _dark_backdrop: bool,
         ) -> Result<Self, String> {
             if owner_handle == 0 {
                 return Err("parent NSView handle is null".to_string());
@@ -834,6 +862,7 @@ mod os_child {
             _w: u32,
             _h: u32,
             _scale: f32,
+            _dark_backdrop: bool,
         ) -> Result<Self, String> {
             Ok(Self)
         }

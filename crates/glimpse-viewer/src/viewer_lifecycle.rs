@@ -221,6 +221,7 @@ impl GlimpseViewer {
             hl_rx,
             pane_widths,
             active_resize: None,
+            active_slider: None,
             inspector_scroll_handle: ScrollHandle::new(),
             registered_fonts: Default::default(),
             last_ime_composing_at: None,
@@ -392,8 +393,8 @@ impl GlimpseViewer {
     }
 
     /// Synchronizes the generic `UiNode::NativeSurface` child container & polls live `SurfaceBinding`
-    /// state snapshots. Zero codec/player logic; auto-activates declarative `fallback` on init failure.
-    pub fn sync_native_surface(&mut self, window: &Window, cx: &mut Context<Self>) {
+    /// state snapshots. Zero codec/player logic; auto-dispatches `on_fail` or mounts declarative `fallback`.
+    pub fn sync_native_surface(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.visible || self.surface.lightbox.is_some() {
             if self.native_surface.has_live_surface() {
                 self.native_surface.destroy_all();
@@ -406,12 +407,16 @@ impl GlimpseViewer {
         let spec = active_surf.active_native_surface.clone();
         let bounds = active_surf.surface_bounds.get();
 
-        let failed_now = self
-            .native_surface
-            .sync(self.raw_hwnd, window, spec.as_ref(), bounds);
-        if failed_now {
+        if let Some(err_msg) =
+            self.native_surface
+                .sync(self.raw_hwnd, window, spec.as_ref(), bounds)
+        {
             if let Some(failed_spec) = spec.as_ref() {
-                self.activate_surface_fallback(is_embedded, &failed_spec.id);
+                if let Some(on_fail) = failed_spec.on_fail.clone() {
+                    self.dispatch_event(on_fail.with_value(&err_msg), is_embedded, window, cx);
+                } else {
+                    self.activate_surface_fallback(is_embedded, &failed_spec.id);
+                }
             }
             cx.notify();
             return;
@@ -722,6 +727,7 @@ impl GlimpseViewer {
         let reveal_gen = self.reveal_generation;
         self.pending_hide_gen = None;
 
+        self.active_slider = None;
         self.native_surface.reset_view_state();
         self.webview.hide();
         self.clear_embedded_slot(Some(window), cx);
@@ -774,6 +780,7 @@ impl GlimpseViewer {
         let reveal_gen = self.reveal_generation;
         self.pending_reveal_gen = None;
 
+        self.active_slider = None;
         self.native_surface.destroy_all();
         self.webview.hide();
         self.loading_target = None;

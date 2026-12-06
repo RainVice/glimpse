@@ -28,11 +28,12 @@ use crate::{
     ipc_queue::{open_via_worker_cached, open_via_worker_cached_cancellable},
     native_surface::ActiveNativeSurface,
     state::{
-        ActiveWebFrame, BusyContributorJob, EmbeddedSlotState, GlimpseViewer, LightboxState,
-        MAX_VIEWPORT_HL_CACHE_ENTRIES, ViewSurfaceState, ViewportHighlightResult,
+        ActiveSliderDrag, ActiveWebFrame, BusyContributorJob, EmbeddedSlotState, GlimpseViewer,
+        LightboxState, MAX_VIEWPORT_HL_CACHE_ENTRIES, ViewSurfaceState, ViewportHighlightResult,
         VirtualTextOverlay, VirtualTextSurface,
     },
     ui_runtime::{
+        controls::{SliderDragStart, slider_value_from_pointer},
         media_stage::{
             ImageStageState, sniff_image_format_and_dims, to_gpui_image_format,
             transform_render_image, wrap_transformed_svg,
@@ -48,6 +49,7 @@ const MAX_SVG_RASTER_DIM: u32 = 4096;
 const VIEWPORT_HL_LEFT_CONTEXT_BYTES: usize = 512;
 const RAPID_NAV_BURST_WINDOW: Duration = Duration::from_millis(260);
 const RAPID_NAV_DEBOUNCE: Duration = Duration::from_millis(55);
+const SLIDER_LIVE_THROTTLE: Duration = Duration::from_millis(50);
 
 impl GlimpseViewer {
     /// Builds the universal locale + appearance context forwarded to plugins and capabilities.
@@ -421,9 +423,7 @@ impl GlimpseViewer {
             None
         };
 
-        if !same_scroll_preserve {
-            self.native_surface.reset_view_state();
-        }
+        self.active_slider = None;
         Self::release_surface_images_for(&mut self.surface, window, cx);
         self.surface = ViewSurfaceState::default();
         self.surface.sidebar_open = prev_sidebar_open;
@@ -432,6 +432,11 @@ impl GlimpseViewer {
         window.set_window_title(&format!("Glimpse — {}", view.title));
 
         self.prepare_view_surfaces(&view, false, path, window, cx);
+        if !same_scroll_preserve
+            || self.native_surface.live_spec() != self.surface.active_native_surface.as_ref()
+        {
+            self.native_surface.reset_view_state();
+        }
 
         for (k, off) in prev_scrolls {
             if let Some(h) = self.surface.scroll_handles.get(&k) {
@@ -1466,38 +1471,134 @@ impl GlimpseViewer {
         .detach();
     }
 
-    /// Handles pointer press, live drag, and release on any pure-GPUI `UiNode::Slider`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn handle_slider_event(
-        &mut self,
-        is_embedded: bool,
-        slider_id: String,
-        value: f64,
-        commit: bool,
-        target: EventTarget,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if let Some(sf) = self.surface_mut_for(is_embedded) {
-            if commit {
-                sf.slider_drags.remove(&slider_id);
-            } else {
-                sf.slider_drags.insert(slider_id, value);
-            }
-        }
-        let formatted = if (value - value.round()).abs() < 1e-4 {
+    /// Formats a slider value compactly for `EventTarget::with_value`.
+    fn format_slider_value(value: f64) -> String {
+        if (value - value.round()).abs() < 1e-4 {
             format!("{:.0}", value.round())
         } else {
             format!("{value:.3}")
-        };
-        let resolved = target.with_value(&formatted);
-        // Live-dispatch fast host surface commands on drag + commit; dispatch worker plugin events on commit.
-        let dispatch_now = commit || matches!(resolved, EventTarget::Host { .. });
-        if dispatch_now {
-            self.dispatch_event(resolved, is_embedded, window, cx);
+        }
+    }
+
+    /// Starts a window-captured slider drag on pointer down, firing optional `on_drag_start`
+    /// immediately followed by the initial live `on_change` for instant click-to-seek.
+    pub fn begin_slider_drag(
+        &mut self,
+        is_embedded: bool,
+        start: SliderDragStart,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let initial = slider_value_from_pointer(
+            Some(start.bounds),
+            start.pointer,
+            start.min,
+            start.max,
+            start.step,
+        );
+        if let Some(sf) = self.surface_mut_for(is_embedded) {
+            sf.slider_drags.insert(start.slider_id.clone(), initial);
+        }
+        let formatted = Self::format_slider_value(initial);
+        self.active_slider = Some(ActiveSliderDrag {
+            is_embedded,
+            slider_id: start.slider_id,
+            bounds: start.bounds,
+            min: start.min,
+            max: start.max,
+            step: start.step,
+            on_change: start.on_change.clone(),
+            on_commit: start.on_commit,
+            last_value: initial,
+            last_dispatch_at: Instant::now(),
+        });
+
+        if let Some(drag_start_target) = start.on_drag_start {
+            self.dispatch_event(
+                drag_start_target.with_value(&formatted),
+                is_embedded,
+                window,
+                cx,
+            );
+        }
+        let resolved_change = start.on_change.with_value(&formatted);
+        if matches!(resolved_change, EventTarget::Host { .. }) {
+            self.dispatch_event(resolved_change, is_embedded, window, cx);
         } else {
             cx.notify();
         }
+    }
+
+    /// Updates an active slider drag at full frame rate while throttling live host commands to 20 Hz.
+    pub fn update_active_slider_drag(
+        &mut self,
+        pos: Point<Pixels>,
+        left_pressed: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_slider.is_none() {
+            return;
+        }
+        if !left_pressed {
+            self.finish_active_slider_drag(Some(pos), window, cx);
+            return;
+        }
+        let (is_embedded, slider_id, next, dispatch_target) = {
+            let Some(drag) = self.active_slider.as_mut() else {
+                return;
+            };
+            let next =
+                slider_value_from_pointer(Some(drag.bounds), pos, drag.min, drag.max, drag.step);
+            let value_changed = (next - drag.last_value).abs() > 1e-6;
+            drag.last_value = next;
+            let should_dispatch = value_changed
+                && matches!(drag.on_change, EventTarget::Host { .. })
+                && drag.last_dispatch_at.elapsed() >= SLIDER_LIVE_THROTTLE;
+            let target = if should_dispatch {
+                drag.last_dispatch_at = Instant::now();
+                Some(drag.on_change.with_value(&Self::format_slider_value(next)))
+            } else {
+                None
+            };
+            (drag.is_embedded, drag.slider_id.clone(), next, target)
+        };
+
+        if let Some(sf) = self.surface_mut_for(is_embedded) {
+            sf.slider_drags.insert(slider_id, next);
+        }
+        if let Some(target) = dispatch_target {
+            self.dispatch_event(target, is_embedded, window, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    /// Commits the final slider value on pointer release (inside or outside the window) and clears drag state.
+    pub fn finish_active_slider_drag(
+        &mut self,
+        pos: Option<Point<Pixels>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(drag) = self.active_slider.take() else {
+            return;
+        };
+        let final_val = match pos {
+            Some(p) => {
+                slider_value_from_pointer(Some(drag.bounds), p, drag.min, drag.max, drag.step)
+            }
+            None => drag.last_value,
+        };
+        if let Some(sf) = self.surface_mut_for(drag.is_embedded) {
+            sf.slider_drags.remove(&drag.slider_id);
+        }
+        let formatted = Self::format_slider_value(final_val);
+        let final_target = drag
+            .on_commit
+            .unwrap_or(drag.on_change)
+            .with_value(&formatted);
+        self.dispatch_event(final_target, drag.is_embedded, window, cx);
     }
 
     /// Opens a `Select` dropdown via OS-native popup menu when an OS child surface (`NativeSurface` /
@@ -2678,6 +2779,8 @@ fn collect_node_surfaces(
             config_json,
             visible,
             poll_ms,
+            dark_backdrop,
+            on_fail,
             ..
         } => {
             if surface.active_native_surface.is_none()
@@ -2689,6 +2792,8 @@ fn collect_node_surfaces(
                     config_json: config_json.clone(),
                     visible: *visible,
                     poll_ms: *poll_ms,
+                    dark_backdrop: *dark_backdrop,
+                    on_fail: on_fail.as_deref().cloned(),
                 });
             }
         }

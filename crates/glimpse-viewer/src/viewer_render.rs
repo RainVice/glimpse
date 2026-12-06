@@ -1836,17 +1836,9 @@ impl GlimpseViewer {
                     this.end_all_page_flow_drags(cx);
                 });
             }),
-            on_slider_event: Rc::new(move |slider_id, val, commit, target, window, cx| {
+            on_slider_drag_start: Rc::new(move |drag_start, window, cx| {
                 e_sld.update(cx, |this, cx| {
-                    this.handle_slider_event(
-                        is_embedded,
-                        slider_id,
-                        val,
-                        commit,
-                        target,
-                        window,
-                        cx,
-                    );
+                    this.begin_slider_drag(is_embedded, drag_start, window, cx);
                 });
             }),
             on_select_open: Rc::new(move |select_id, selected, opts, target, window, cx| {
@@ -2590,7 +2582,7 @@ impl Render for GlimpseViewer {
                     }
                 }),
             )
-            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, window, cx| {
                 let left_pressed = ev.pressed_button == Some(MouseButton::Left);
                 if let Some(resize) = &this.active_resize {
                     if left_pressed {
@@ -2602,22 +2594,25 @@ impl Render for GlimpseViewer {
                         cx.notify();
                     }
                 }
+                this.update_active_slider_drag(ev.position, left_pressed, window, cx);
                 this.update_active_page_flow_drag(ev.position, left_pressed, cx);
             }))
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
-                    let mut changed = this.active_resize.take().is_some();
-                    if !this.surface.slider_drags.is_empty() {
-                        this.surface.slider_drags.clear();
-                        changed = true;
+                cx.listener(|this, ev: &MouseUpEvent, window, cx| {
+                    let changed = this.active_resize.take().is_some();
+                    this.finish_active_slider_drag(Some(ev.position), window, cx);
+                    if changed {
+                        cx.notify();
                     }
-                    if let Some(emb) = &mut this.embedded
-                        && !emb.surface.slider_drags.is_empty()
-                    {
-                        emb.surface.slider_drags.clear();
-                        changed = true;
-                    }
+                    this.end_all_page_flow_drags(cx);
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, ev: &MouseUpEvent, window, cx| {
+                    let changed = this.active_resize.take().is_some();
+                    this.finish_active_slider_drag(Some(ev.position), window, cx);
                     if changed {
                         cx.notify();
                     }

@@ -1146,6 +1146,12 @@ pub enum UiNode {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         binding: Option<SurfaceBinding>,
         on_change: EventTarget,
+        /// Optional event dispatched once when the user begins dragging the slider.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        on_drag_start: Option<Box<EventTarget>>,
+        /// Optional event dispatched once with the final value when the drag commits/ends.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        on_commit: Option<Box<EventTarget>>,
     },
     Toggle {
         id: String,
@@ -1226,6 +1232,15 @@ pub enum UiNode {
         /// Optional state polling interval in milliseconds (`0` disables polling).
         #[serde(default)]
         poll_ms: u32,
+        /// When `true` (e.g. cinema video canvas), uses a solid black backdrop while mounting;
+        /// when `false` (default, e.g. document view), uses a neutral window/theme backdrop.
+        #[serde(default)]
+        dark_backdrop: bool,
+        /// Optional lazy fallback event dispatched once with the creation error message when
+        /// `glimpse_surface_create` fails, letting plugins rebuild a full fallback `PluginView`
+        /// on demand without eagerly serializing heavy fallback data on the happy path.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        on_fail: Option<Box<EventTarget>>,
         /// Declarative fallback UI subtree rendered automatically if `glimpse_surface_create` fails.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         fallback: Option<Box<UiNode>>,
@@ -1734,6 +1749,8 @@ mod tests {
                 config_json: r#"{"path":"clip.mp4"}"#.into(),
                 visible: true,
                 poll_ms: 100,
+                dark_backdrop: true,
+                on_fail: Some(Box::new(EventTarget::plugin("fallback_rust"))),
                 fallback: Some(Box::new(UiNode::WebFrame {
                     id: "fb".into(),
                     source: WebFrameSource::Html {
@@ -1746,8 +1763,18 @@ mod tests {
         );
         view.resolve_surface_paths("/plugins/media/lib.so");
         match &view.body {
-            UiNode::NativeSurface { plugin_path, .. } => {
+            UiNode::NativeSurface {
+                plugin_path,
+                dark_backdrop,
+                on_fail,
+                ..
+            } => {
                 assert_eq!(plugin_path.as_deref(), Some("/plugins/media/lib.so"));
+                assert!(*dark_backdrop);
+                assert_eq!(
+                    on_fail.as_deref(),
+                    Some(&EventTarget::plugin("fallback_rust"))
+                );
             }
             other => panic!("unexpected node: {other:?}"),
         }
@@ -1756,6 +1783,45 @@ mod tests {
         view.body.collect_widget_kinds(&mut kinds);
         assert!(kinds.contains(&WidgetKind::NativeSurface));
         assert!(kinds.contains(&WidgetKind::WebFrame));
+
+        let slider = UiNode::Slider {
+            id: "seek".into(),
+            value: 0.0,
+            min: 0.0,
+            max: 100.0,
+            step: None,
+            width: None,
+            disabled: false,
+            binding: None,
+            on_change: EventTarget::host(HostEffect::SurfaceCommand {
+                surface_id: "media".into(),
+                command: "scrub".into(),
+                payload: None,
+            }),
+            on_drag_start: Some(Box::new(EventTarget::host(HostEffect::SurfaceCommand {
+                surface_id: "media".into(),
+                command: "scrub_start".into(),
+                payload: None,
+            }))),
+            on_commit: Some(Box::new(EventTarget::host(HostEffect::SurfaceCommand {
+                surface_id: "media".into(),
+                command: "scrub_end".into(),
+                payload: None,
+            }))),
+        };
+        let slider_json = serde_json::to_string(&slider).unwrap();
+        let slider_back: UiNode = serde_json::from_str(&slider_json).unwrap();
+        match slider_back {
+            UiNode::Slider {
+                on_drag_start,
+                on_commit,
+                ..
+            } => {
+                assert!(on_drag_start.is_some());
+                assert!(on_commit.is_some());
+            }
+            other => panic!("unexpected slider node: {other:?}"),
+        }
 
         let mut snap = SurfaceStateSnapshot::default();
         snap.values

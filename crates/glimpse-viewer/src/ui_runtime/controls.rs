@@ -227,12 +227,27 @@ pub fn render_custom_svg_icon(
 
 // ── Pure GPUI Slider, Toggle & Select Controls ──────────────────────────────────────────────────
 
-pub type SliderEventFn =
-    Rc<dyn Fn(String, f64, bool, EventTarget, &mut Window, &mut App) + 'static>;
+/// Initial payload passed from `UiNode::Slider` on pointer press to initiate window-level drag tracking.
+#[derive(Clone)]
+pub struct SliderDragStart {
+    pub slider_id: String,
+    pub bounds: Bounds<Pixels>,
+    pub pointer: Point<Pixels>,
+    pub min: f64,
+    pub max: f64,
+    pub step: Option<f64>,
+    pub on_change: EventTarget,
+    pub on_drag_start: Option<EventTarget>,
+    pub on_commit: Option<EventTarget>,
+}
+
+pub type SliderDragStartFn = Rc<dyn Fn(SliderDragStart, &mut Window, &mut App) + 'static>;
 pub type SelectOpenFn =
     Rc<dyn Fn(String, String, Vec<SelectOption>, EventTarget, &mut Window, &mut App) + 'static>;
 
-fn value_from_pointer(
+/// Maps a window-space pointer X coordinate onto `[min, max]` clamped cleanly even when the cursor
+/// leaves the slider bar or the viewer window during an active drag capture.
+pub fn slider_value_from_pointer(
     bounds: Option<Bounds<Pixels>>,
     pos: Point<Pixels>,
     min: f64,
@@ -258,7 +273,7 @@ fn value_from_pointer(
     v.clamp(min, max)
 }
 
-/// Renders a sleek Islands pure-GPUI horizontal slider with click-to-seek and smooth drag preview.
+/// Renders a sleek Islands pure-GPUI horizontal slider with click-to-seek and window-captured drag.
 #[allow(clippy::too_many_arguments)]
 pub fn render_slider(
     id: &str,
@@ -271,7 +286,9 @@ pub fn render_slider(
     bounds_cell: Rc<Cell<Option<Bounds<Pixels>>>>,
     is_dragging: bool,
     on_change: EventTarget,
-    on_slider_event: SliderEventFn,
+    on_drag_start: Option<EventTarget>,
+    on_commit: Option<EventTarget>,
+    on_slider_drag_start: SliderDragStartFn,
     cx: &App,
 ) -> AnyElement {
     let (accent_base, accent_fg, _) = active_accent_colors(cx);
@@ -308,35 +325,27 @@ pub fn render_slider(
         root = root.cursor_pointer();
         let sid_down = id.to_string();
         let cell_down = Rc::clone(&bounds_cell);
-        let tgt_down = on_change.clone();
-        let cb_down = Rc::clone(&on_slider_event);
-
-        let sid_move = id.to_string();
-        let cell_move = Rc::clone(&bounds_cell);
-        let tgt_move = on_change.clone();
-        let cb_move = Rc::clone(&on_slider_event);
-
-        let sid_up = id.to_string();
-        let cell_up = Rc::clone(&bounds_cell);
-        let tgt_up = on_change;
-        let cb_up = on_slider_event;
-
-        root = root
-            .on_mouse_down(MouseButton::Left, move |ev: &MouseDownEvent, window, cx| {
-                cx.stop_propagation();
-                let next = value_from_pointer(cell_down.get(), ev.position, min, max, step);
-                cb_down(sid_down.clone(), next, false, tgt_down.clone(), window, cx);
-            })
-            .on_mouse_move(move |ev: &MouseMoveEvent, window, cx| {
-                if ev.pressed_button == Some(MouseButton::Left) {
-                    let next = value_from_pointer(cell_move.get(), ev.position, min, max, step);
-                    cb_move(sid_move.clone(), next, false, tgt_move.clone(), window, cx);
-                }
-            })
-            .on_mouse_up(MouseButton::Left, move |ev: &MouseUpEvent, window, cx| {
-                let next = value_from_pointer(cell_up.get(), ev.position, min, max, step);
-                cb_up(sid_up.clone(), next, true, tgt_up.clone(), window, cx);
-            });
+        root = root.on_mouse_down(MouseButton::Left, move |ev: &MouseDownEvent, window, cx| {
+            cx.stop_propagation();
+            let Some(bounds) = cell_down.get() else {
+                return;
+            };
+            on_slider_drag_start(
+                SliderDragStart {
+                    slider_id: sid_down.clone(),
+                    bounds,
+                    pointer: ev.position,
+                    min,
+                    max,
+                    step,
+                    on_change: on_change.clone(),
+                    on_drag_start: on_drag_start.clone(),
+                    on_commit: on_commit.clone(),
+                },
+                window,
+                cx,
+            );
+        });
     }
 
     // Track + active fill + circular thumb rendered via exact percentage width.
@@ -712,5 +721,43 @@ mod tests {
             icon_key: None,
         };
         assert_eq!(resolve_bound_options(&states, Some(&b_sel), &[]).len(), 1);
+    }
+
+    #[::core::prelude::v1::test]
+    fn slider_pointer_mapping_clamps_offscreen_and_respects_step() {
+        let bounds = Bounds {
+            origin: point(px(100.0), px(200.0)),
+            size: size(px(200.0), px(22.0)),
+        };
+        // Off-screen far left & far right clamp cleanly even when cursor Y is far outside the bar.
+        assert_eq!(
+            slider_value_from_pointer(Some(bounds), point(px(-500.0), px(900.0)), 0.0, 120.0, None),
+            0.0
+        );
+        assert_eq!(
+            slider_value_from_pointer(
+                Some(bounds),
+                point(px(2500.0), px(-300.0)),
+                0.0,
+                120.0,
+                None
+            ),
+            120.0
+        );
+        // Continuous (step = None) tracks sub-second precision.
+        let mid =
+            slider_value_from_pointer(Some(bounds), point(px(150.0), px(500.0)), 0.0, 100.0, None);
+        assert!((mid - 25.0).abs() < 1e-4);
+        // Stepped (step = Some(5.0)) quantizes cleanly.
+        assert_eq!(
+            slider_value_from_pointer(
+                Some(bounds),
+                point(px(126.0), px(210.0)),
+                0.0,
+                100.0,
+                Some(5.0)
+            ),
+            15.0
+        );
     }
 }
