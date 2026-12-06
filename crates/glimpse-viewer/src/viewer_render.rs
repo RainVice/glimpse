@@ -100,7 +100,7 @@ impl GlimpseViewer {
         );
 
         // 1. Left interactive controls (Sidebar toggle, Back from embedded, Topmost, Pin)
-        // Strictly isolated from dragging and double-click fullscreen.
+        // Always anchored on the left; strictly isolated from dragging and double-click fullscreen.
         let mut left_controls = div()
             .flex()
             .flex_row()
@@ -108,7 +108,6 @@ impl GlimpseViewer {
             .gap_1()
             .flex_shrink_0()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
-        let mut has_left_buttons = false;
 
         // Standard Left Sidebar toggle appears automatically whenever the active plugin provides one.
         if let Some(view) = active_view
@@ -118,7 +117,6 @@ impl GlimpseViewer {
                 .active_surface()
                 .sidebar_open
                 .unwrap_or(sb.default_open);
-            has_left_buttons = true;
             left_controls = left_controls.child(
                 Button::new("hdr-toggle-sidebar")
                     .with_variant(active_toggle_variant(is_open, cx))
@@ -134,7 +132,6 @@ impl GlimpseViewer {
         }
 
         if has_embedded {
-            has_left_buttons = true;
             left_controls = left_controls.child(
                 Button::new("hdr-close-embedded")
                     .with_variant(ButtonVariant::Ghost)
@@ -147,9 +144,8 @@ impl GlimpseViewer {
             );
         }
 
-        if plan.show_topmost {
-            has_left_buttons = true;
-            left_controls = left_controls.child(
+        left_controls = left_controls
+            .child(
                 Button::new("hdr-topmost")
                     .with_variant(active_toggle_variant(self.prefs.topmost, cx))
                     .compact()
@@ -164,12 +160,8 @@ impl GlimpseViewer {
                         native_platform().set_overlay_topmost(this.raw_hwnd, this.prefs.topmost);
                         cx.notify();
                     })),
-            );
-        }
-
-        if plan.show_pin {
-            has_left_buttons = true;
-            left_controls = left_controls.child(
+            )
+            .child(
                 Button::new("hdr-pin")
                     .with_variant(active_toggle_variant(self.prefs.pinned, cx))
                     .compact()
@@ -187,11 +179,8 @@ impl GlimpseViewer {
                         this.prefs.pinned = !this.prefs.pinned;
                         cx.notify();
                     })),
-            );
-        }
-
-        if has_left_buttons {
-            left_controls = left_controls.child(
+            )
+            .child(
                 div()
                     .w(px(1.0))
                     .h(px(16.0))
@@ -199,7 +188,6 @@ impl GlimpseViewer {
                     .bg(border)
                     .flex_shrink_0(),
             );
-        }
 
         // 2. Non-interactive center title + spacer strip — the ONLY window drag / double-click region.
         let mut drag_strip = div()
@@ -422,12 +410,10 @@ impl GlimpseViewer {
             .gap_1()
             .px_2()
             .h(px(44.0))
-            .flex_shrink_0();
-
-        if has_left_buttons {
-            header = header.child(left_controls);
-        }
-        header = header.child(drag_strip);
+            .overflow_hidden()
+            .flex_shrink_0()
+            .child(left_controls)
+            .child(drag_strip);
 
         if !plan.visible_plugin_indices.is_empty() {
             header = header.child(plugin_zone).child(
@@ -568,22 +554,6 @@ impl GlimpseViewer {
             let is_fs = window.is_fullscreen();
             for &act in &plan.overflow_host_actions {
                 let (label, checked) = match act {
-                    HostHeaderAction::Topmost => (
-                        if self.prefs.topmost {
-                            s.tip_topmost_on
-                        } else {
-                            s.tip_topmost_off
-                        },
-                        self.prefs.topmost,
-                    ),
-                    HostHeaderAction::Pin => (
-                        if self.prefs.pinned {
-                            s.tip_pin_on
-                        } else {
-                            s.tip_pin_off
-                        },
-                        self.prefs.pinned,
-                    ),
                     HostHeaderAction::PrevFile => (s.tip_prev_file, false),
                     HostHeaderAction::NextFile => (s.tip_next_file, false),
                     HostHeaderAction::Search => (s.tip_search, self.search.show),
@@ -629,15 +599,6 @@ impl GlimpseViewer {
                 self.dispatch_event(target.clone(), is_embedded, window, cx);
             }
             OverflowAction::Host(act) => match act {
-                HostHeaderAction::Topmost => {
-                    self.prefs.topmost = !self.prefs.topmost;
-                    native_platform().set_overlay_topmost(self.raw_hwnd, self.prefs.topmost);
-                    cx.notify();
-                }
-                HostHeaderAction::Pin => {
-                    self.prefs.pinned = !self.prefs.pinned;
-                    cx.notify();
-                }
                 HostHeaderAction::PrevFile => self.navigate_delta(-1, window, cx),
                 HostHeaderAction::NextFile => self.navigate_delta(1, window, cx),
                 HostHeaderAction::Search => self.on_toggle_search(&ToggleSearch, window, cx),

@@ -1,17 +1,20 @@
 use glimpse_core::{EventTarget, HeaderItem};
 use glimpse_platform::NativeMenuItem;
 
-const OUTER_CHROME_W: f32 = 32.0;
-const ICON_BTN_W: f32 = 30.0;
-const DIVIDER_W: f32 = 10.0;
-const MIN_TITLE_W: f32 = 124.0;
+/// Root `.p_2()` (16) + header `.px_2()` (16) + border (2) + inter-section `.gap_1()` (16) + margin.
+const OUTER_CHROME_W: f32 = 52.0;
+/// `gpui-component` icon-only `Button` (`Size::Medium` -> `size_8()` = 32px) + `gap_1` (4px).
+const ICON_BTN_W: f32 = 36.0;
+/// `1px` rule + `mx_1` (8px) + `gap_1` (4px).
+const DIVIDER_W: f32 = 13.0;
+/// Minimum guaranteed width for the title drag strip (slightly above `min_w(120px)` for safety).
+const MIN_TITLE_W: f32 = 128.0;
 const SUBTITLE_MIN_EXTRA_W: f32 = 120.0;
 
-/// Secondary host header actions that can fold into the native `⋯` overflow menu when narrow.
+/// Right-side host header actions that can fold into the native `⋯` overflow menu when narrow.
+/// Left-side window controls (Sidebar, Back, Topmost, Pin) always remain anchored on the left.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HostHeaderAction {
-    Topmost,
-    Pin,
     PrevFile,
     NextFile,
     Search,
@@ -40,8 +43,6 @@ pub struct OverflowMenuEntry {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HeaderLayoutPlan {
     pub show_subtitle: bool,
-    pub show_topmost: bool,
-    pub show_pin: bool,
     pub show_pager: bool,
     pub show_search: bool,
     pub show_copy: bool,
@@ -84,14 +85,14 @@ pub fn estimate_header_item_width(item: &HeaderItem) -> f32 {
             let has_icon = icon.is_some() || custom_svg.is_some();
             let text_w = label
                 .as_deref()
-                .map(|l| estimate_text_px(l, 12.0))
+                .map(|l| estimate_text_px(l, 14.0))
                 .unwrap_or(0.0);
             let inner = match (has_icon, label.is_some()) {
-                (true, true) => 16.0 + 4.0 + text_w + 16.0,
-                (false, true) => text_w + 16.0,
-                _ => 26.0,
+                (true, true) => 16.0 + 6.0 + text_w + 18.0,
+                (false, true) => text_w + 18.0,
+                _ => 32.0,
             };
-            inner.max(26.0) + 4.0
+            inner.max(32.0) + 4.0
         }
         HeaderItem::Segmented { options, .. } => {
             let opts_w: f32 = options
@@ -104,8 +105,8 @@ pub fn estimate_header_item_width(item: &HeaderItem) -> f32 {
             (opts_w + 8.0).max(48.0) + 4.0
         }
         HeaderItem::Stepper { label, .. } => {
-            let lbl_w = estimate_text_px(label, 12.0).max(32.0) + 12.0;
-            26.0 + 26.0 + lbl_w + 12.0
+            let lbl_w = (estimate_text_px(label, 14.0) + 18.0).max(36.0);
+            32.0 + 32.0 + lbl_w + 8.0
         }
         HeaderItem::Badge { text, .. } => estimate_text_px(text, 12.0) + 18.0 + 4.0,
         HeaderItem::Select {
@@ -128,16 +129,17 @@ pub fn estimate_header_item_width(item: &HeaderItem) -> f32 {
 
 fn estimate_pager_width(pager_text: Option<&str>) -> f32 {
     pager_text
-        .map(|txt| 26.0 + 26.0 + estimate_text_px(txt, 12.0) + 20.0)
+        .map(|txt| 32.0 + 32.0 + estimate_text_px(txt, 12.0) + 20.0)
         .unwrap_or(0.0)
 }
 
-/// Computes which header controls stay inline and which fold cleanly into the `⋯` overflow menu.
+/// Computes which right-side header controls stay inline and which fold cleanly into `⋯`.
 ///
 /// Guarantees:
+/// - Left window controls (Sidebar toggle, Back, Topmost, Pin) always stay visible on the left;
 /// - Filename drag strip always keeps at least `MIN_TITLE_W` logical pixels (with ellipsis);
 /// - Close button (`×`) is never clipped or folded;
-/// - When overflow occurs, space for the `⋯` trigger button is reserved before allocating items;
+/// - Only right-side controls (plugin toolbar items, pager, and right host actions) fold into `⋯`;
 /// - No dangling leading, trailing, or consecutive `HeaderItem::Divider` entries remain visible.
 pub fn compute_header_layout(
     viewport_width: f32,
@@ -148,14 +150,19 @@ pub fn compute_header_layout(
 ) -> HeaderLayoutPlan {
     let inner_w = (viewport_width - OUTER_CHROME_W).max(200.0);
 
-    // Core always-visible slots: sidebar toggle, embedded back button, title floor, close button.
-    let core_left_w =
-        if has_sidebar { ICON_BTN_W } else { 0.0 } + if has_embedded { ICON_BTN_W } else { 0.0 };
+    // Always-visible slots:
+    // - Left: [Sidebar] [Back] [Topmost] [Pin] [|]
+    // - Center: title drag strip floor
+    // - Far right: [Close ×]
+    let core_left_w = ICON_BTN_W * 2.0
+        + DIVIDER_W
+        + if has_sidebar { ICON_BTN_W } else { 0.0 }
+        + if has_embedded { ICON_BTN_W } else { 0.0 };
     let core_w = core_left_w + MIN_TITLE_W + ICON_BTN_W;
     let available = (inner_w - core_w).max(0.0);
 
     let pager_w = estimate_pager_width(pager_text);
-    let host_optional_w = pager_w + ICON_BTN_W * 7.0 + DIVIDER_W; // left divider + 7 host icons
+    let host_optional_w = pager_w + ICON_BTN_W * 5.0; // pager + 5 right-side host icons
     let plugin_widths: Vec<f32> = plugin_items
         .iter()
         .map(estimate_header_item_width)
@@ -171,8 +178,6 @@ pub fn compute_header_layout(
         let leftover = available - host_optional_w - plugin_total_w;
         return HeaderLayoutPlan {
             show_subtitle: leftover >= SUBTITLE_MIN_EXTRA_W,
-            show_topmost: true,
-            show_pin: true,
             show_pager: pager_text.is_some(),
             show_search: true,
             show_copy: true,
@@ -185,22 +190,10 @@ pub fn compute_header_layout(
         };
     }
 
-    // Overflow path: reserve `⋯` button width up front, then allocate strictly by priority.
+    // Overflow path: reserve `⋯` button width up front, then allocate right-side slots by priority:
+    // 1. Plugin toolbar items -> 2. File pager -> 3. Right host actions (OpenDefault, Fullscreen, Search, Copy, Inspector).
     let mut budget = (available - ICON_BTN_W).max(0.0);
 
-    let mut show_pager = false;
-    let mut overflow_host_actions = Vec::new();
-    if pager_text.is_some() {
-        if pager_w <= budget {
-            budget -= pager_w;
-            show_pager = true;
-        } else {
-            overflow_host_actions.push(HostHeaderAction::PrevFile);
-            overflow_host_actions.push(HostHeaderAction::NextFile);
-        }
-    }
-
-    // Plugin items get priority right after pager so format-specific mode toggles stay reachable.
     let mut visible_plugin_indices = Vec::new();
     let mut overflow_plugin_indices = Vec::new();
     let mut plugin_divider_charged = false;
@@ -242,33 +235,34 @@ pub fn compute_header_layout(
         budget += DIVIDER_W;
     }
 
-    // Allocate host secondary buttons in descending priority order.
-    let alloc_host = |budget: &mut f32, extra_div: bool| -> bool {
-        let cost = ICON_BTN_W + if extra_div { DIVIDER_W } else { 0.0 };
-        if cost <= *budget {
-            *budget -= cost;
+    let mut show_pager = false;
+    let mut overflow_host_actions = Vec::new();
+    if pager_text.is_some() {
+        if pager_w <= budget {
+            budget -= pager_w;
+            show_pager = true;
+        } else {
+            overflow_host_actions.push(HostHeaderAction::PrevFile);
+            overflow_host_actions.push(HostHeaderAction::NextFile);
+        }
+    }
+
+    let alloc_host = |budget: &mut f32| -> bool {
+        if ICON_BTN_W <= *budget {
+            *budget -= ICON_BTN_W;
             true
         } else {
             false
         }
     };
 
-    let show_fullscreen = alloc_host(&mut budget, false);
-    let show_search = alloc_host(&mut budget, false);
-    let show_copy = alloc_host(&mut budget, false);
-    let show_open_default = alloc_host(&mut budget, false);
-    let show_inspector = alloc_host(&mut budget, false);
-    let need_left_div = !(has_sidebar || has_embedded);
-    let show_pin = alloc_host(&mut budget, need_left_div);
-    let show_topmost = alloc_host(&mut budget, need_left_div && !show_pin);
+    let show_open_default = alloc_host(&mut budget);
+    let show_fullscreen = alloc_host(&mut budget);
+    let show_search = alloc_host(&mut budget);
+    let show_copy = alloc_host(&mut budget);
+    let show_inspector = alloc_host(&mut budget);
 
-    // Order overflowed host actions logically inside the popup menu.
-    if !show_topmost {
-        overflow_host_actions.push(HostHeaderAction::Topmost);
-    }
-    if !show_pin {
-        overflow_host_actions.push(HostHeaderAction::Pin);
-    }
+    // Order overflowed right-side host actions consistently inside the popup menu.
     if !show_search {
         overflow_host_actions.push(HostHeaderAction::Search);
     }
@@ -287,8 +281,6 @@ pub fn compute_header_layout(
 
     HeaderLayoutPlan {
         show_subtitle: false,
-        show_topmost,
-        show_pin,
         show_pager,
         show_search,
         show_copy,
@@ -318,7 +310,10 @@ pub fn push_clean_separator(entries: &mut Vec<OverflowMenuEntry>) {
 mod tests {
     use glimpse_core::{EventTarget, HeaderItem, IconToken, SegmentOption};
 
-    use super::{HostHeaderAction, compute_header_layout};
+    use super::{
+        DIVIDER_W, HeaderLayoutPlan, HostHeaderAction, ICON_BTN_W, MIN_TITLE_W, OUTER_CHROME_W,
+        compute_header_layout, estimate_header_item_width, estimate_pager_width,
+    };
 
     fn office_toggle() -> HeaderItem {
         HeaderItem::Segmented {
@@ -358,34 +353,98 @@ mod tests {
         }
     }
 
+    fn total_rendered_width(
+        plan: &HeaderLayoutPlan,
+        has_sidebar: bool,
+        has_embedded: bool,
+        pager_text: Option<&str>,
+        plugin_items: &[HeaderItem],
+    ) -> f32 {
+        let left_w = ICON_BTN_W * 2.0
+            + DIVIDER_W
+            + if has_sidebar { ICON_BTN_W } else { 0.0 }
+            + if has_embedded { ICON_BTN_W } else { 0.0 };
+        let plugin_w = if plan.visible_plugin_indices.is_empty() {
+            0.0
+        } else {
+            plan.visible_plugin_indices
+                .iter()
+                .map(|&idx| estimate_header_item_width(&plugin_items[idx]))
+                .sum::<f32>()
+                + DIVIDER_W
+        };
+        let host_right_count = usize::from(plan.show_search)
+            + usize::from(plan.show_copy)
+            + usize::from(plan.show_inspector)
+            + usize::from(plan.show_open_default)
+            + usize::from(plan.show_fullscreen)
+            + usize::from(plan.has_overflow())
+            + 1; // Close ×
+        let pager_w = if plan.show_pager {
+            estimate_pager_width(pager_text)
+        } else {
+            0.0
+        };
+        OUTER_CHROME_W
+            + left_w
+            + MIN_TITLE_W
+            + plugin_w
+            + pager_w
+            + host_right_count as f32 * ICON_BTN_W
+    }
+
     #[test]
     fn wide_window_fits_all_controls_without_overflow() {
         let items = vec![office_toggle()];
         let plan = compute_header_layout(1040.0, false, false, Some("266/314"), &items);
         assert!(!plan.has_overflow());
         assert!(plan.show_subtitle);
-        assert!(plan.show_topmost && plan.show_pin && plan.show_pager && plan.show_fullscreen);
+        assert!(
+            plan.show_pager
+                && plan.show_open_default
+                && plan.show_fullscreen
+                && plan.show_search
+                && plan.show_copy
+                && plan.show_inspector
+        );
         assert_eq!(plan.visible_plugin_indices, vec![0]);
     }
 
     #[test]
-    fn min_width_560_preserves_title_office_toggle_pager_and_folds_secondary_host_actions() {
+    fn min_width_560_folder_keeps_left_controls_folds_right_secondary_and_never_clips() {
+        let items = vec![icon_button("refresh")];
+        let plan = compute_header_layout(560.0, false, false, Some("129/314"), &items);
+        assert!(plan.has_overflow());
+        assert!(!plan.show_subtitle);
+        assert_eq!(plan.visible_plugin_indices, vec![0]);
+        assert!(plan.show_pager);
+        assert!(plan.show_open_default);
+        assert!(!plan.show_inspector);
+        assert!(
+            plan.overflow_host_actions
+                .contains(&HostHeaderAction::Inspector)
+        );
+        assert!(
+            total_rendered_width(&plan, false, false, Some("129/314"), &items) <= 560.0,
+            "560px folder header must never clip the right Close button"
+        );
+    }
+
+    #[test]
+    fn min_width_560_office_preserves_mode_toggle_and_never_clips() {
         let items = vec![office_toggle()];
         let plan = compute_header_layout(560.0, false, false, Some("266/314"), &items);
         assert!(plan.has_overflow());
-        assert!(!plan.show_subtitle);
-        assert!(plan.show_pager);
         assert_eq!(plan.visible_plugin_indices, vec![0]);
         assert!(plan.overflow_plugin_indices.is_empty());
         assert!(
-            plan.overflow_host_actions
-                .contains(&HostHeaderAction::Topmost)
+            total_rendered_width(&plan, false, false, Some("266/314"), &items) <= 560.0,
+            "560px Office header must never clip the right Close button"
         );
-        assert!(plan.overflow_host_actions.contains(&HostHeaderAction::Pin));
     }
 
     #[test]
-    fn heavy_plugin_toolbar_folds_excess_items_and_strips_dangling_dividers() {
+    fn heavy_plugin_toolbar_folds_excess_items_strips_dangling_dividers_and_never_clips() {
         let items = vec![
             office_toggle(),
             HeaderItem::Divider,
@@ -396,15 +455,22 @@ mod tests {
             icon_button("d"),
             icon_button("e"),
         ];
-        let plan = compute_header_layout(560.0, true, false, Some("1/10"), &items);
-        assert!(plan.has_overflow());
-        assert!(!plan.overflow_plugin_indices.is_empty());
-        // Visible list must never start or end with a divider.
-        if let Some(&first) = plan.visible_plugin_indices.first() {
-            assert!(!matches!(items[first], HeaderItem::Divider));
-        }
-        if let Some(&last) = plan.visible_plugin_indices.last() {
-            assert!(!matches!(items[last], HeaderItem::Divider));
+        for width in [560.0, 640.0, 760.0, 960.0] {
+            for has_sidebar in [false, true] {
+                let plan = compute_header_layout(width, has_sidebar, false, Some("1/10"), &items);
+                if let Some(&first) = plan.visible_plugin_indices.first() {
+                    assert!(!matches!(items[first], HeaderItem::Divider));
+                }
+                if let Some(&last) = plan.visible_plugin_indices.last() {
+                    assert!(!matches!(items[last], HeaderItem::Divider));
+                }
+                let rendered =
+                    total_rendered_width(&plan, has_sidebar, false, Some("1/10"), &items);
+                assert!(
+                    rendered <= width,
+                    "width={width} sidebar={has_sidebar}: rendered {rendered} exceeded viewport"
+                );
+            }
         }
     }
 }
