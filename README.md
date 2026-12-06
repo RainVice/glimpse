@@ -21,7 +21,7 @@
 - **系统级原生能力**：原生「另存为」对话框（Windows `IFileSaveDialog` / macOS Save Panel）、双向通信的可选 `WebFrame` 迷你浏览器（`window.glimpse.emit`）、C-ABI v2 跨插件能力总线（`HostVTable`）。
 
 ### 3. 独立插件生态与零预装瘦身分发
-- 全部 **22 个官方格式插件**（音视频硬解播放器、代码高亮、文本与代码、格式化、Markdown + 数学/图表、PDF、Office 文档、表格、电子书/漫画、图片/SVG/RAW、媒体信息、压缩包、HTML、字体、设计稿、数据库、邮件、3D 模型、软件安装包、二进制分析、文件夹、实用工具）独立维护于 [**`RainVice/glimpse-plugin`**](https://github.com/RainVice/glimpse-plugin)。
+- 全部 **21 个官方格式插件**（音视频硬解播放器、代码高亮、文本与代码、格式化、Markdown + 数学/图表、PDF、Office 文档与表格、电子书/漫画、图片/SVG/RAW、媒体信息、压缩包、HTML、字体、设计稿、数据库、邮件、3D 模型、软件安装包、二进制分析、文件夹、实用工具）独立维护于 [**`RainVice/glimpse-plugin`**](https://github.com/RainVice/glimpse-plugin)。
 - 主程序安装包 **零预装插件体积膨胀**；首次启动或在未知文件兜底界面点击「查找插件」时，内置独立 **插件市场** 支持一键在线安装「官方核心预览包」（全程 SHA-256 校验），也支持直接预览 `.glimpseplugin` 离线包一键安装。
 
 ---
