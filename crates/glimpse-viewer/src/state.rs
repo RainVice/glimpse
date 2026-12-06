@@ -24,7 +24,7 @@ use crate::{
     native_surface::{ActiveNativeSurface, NativeSurfaceHost},
     ui_runtime::{
         SearchMatcher, SearchOptions,
-        media_stage::{ImageStageState, ImageTransform},
+        media_stage::{AnimatedRasterState, ImageStageState, ImageTransform},
         page_flow::PageFlowState,
         virtual_text::{DEFAULT_TEXT_FONT_SIZE, PreparedTextView, ViewportSliceKey},
     },
@@ -153,6 +153,8 @@ pub struct ViewSurfaceState {
     pub media_sources: HashMap<String, MediaSource>,
     /// Transformed raster GPU `RenderImage` cache keyed by `(media_id -> (RenderImage, canonical_code))`.
     pub transformed_rasters: HashMap<String, (Arc<RenderImage>, u8)>,
+    /// Native multi-frame animated GIF/APNG/WebP playback states keyed by media_id (or blob_id/path/url).
+    pub animated_rasters: HashMap<String, AnimatedRasterState>,
     pub media_stages: HashMap<String, ImageStageState>,
     pub media_transforms: HashMap<String, ImageTransform>,
     pub media_checkerboards: HashMap<String, bool>,

@@ -88,4 +88,285 @@ impl PlatformBridge for MacOsPlatform {
             Ok(Some(std::path::PathBuf::from(chosen)))
         }
     }
+
+    fn focus_standard_window(&self, raw_handle: isize) {
+        macos_appkit::focus_standard_window(raw_handle);
+    }
+
+    fn show_popup_menu(
+        &self,
+        owner_handle: isize,
+        items: &[crate::NativeMenuItem],
+    ) -> Option<usize> {
+        macos_appkit::show_popup_menu(owner_handle, items)
+    }
+}
+
+mod macos_appkit {
+    use std::{
+        cell::Cell,
+        ffi::{CString, c_char, c_void},
+        mem::transmute,
+        ptr,
+        sync::OnceLock,
+    };
+
+    use crate::NativeMenuItem;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct NsPoint {
+        x: f64,
+        y: f64,
+    }
+
+    #[link(name = "AppKit", kind = "framework")]
+    #[link(name = "Foundation", kind = "framework")]
+    #[link(name = "objc")]
+    unsafe extern "C" {
+        fn objc_getClass(name: *const c_char) -> *mut c_void;
+        fn sel_registerName(name: *const c_char) -> *mut c_void;
+        fn objc_msgSend();
+        fn objc_allocateClassPair(
+            superclass: *mut c_void,
+            name: *const c_char,
+            extra_bytes: usize,
+        ) -> *mut c_void;
+        fn objc_registerClassPair(cls: *mut c_void);
+        fn class_addMethod(
+            cls: *mut c_void,
+            sel: *mut c_void,
+            imp: *const c_void,
+            types: *const c_char,
+        ) -> i8;
+    }
+
+    thread_local! {
+        static PICKED_TAG: Cell<isize> = const { Cell::new(-1) };
+    }
+
+    unsafe fn sel(name: &str) -> *mut c_void {
+        let c = CString::new(name).expect("valid objc selector");
+        unsafe { sel_registerName(c.as_ptr()) }
+    }
+
+    unsafe fn cls(name: &str) -> *mut c_void {
+        let c = CString::new(name).expect("valid objc class");
+        unsafe { objc_getClass(c.as_ptr()) }
+    }
+
+    unsafe fn msg0(obj: *mut c_void, s: *mut c_void) -> *mut c_void {
+        let f = unsafe {
+            transmute::<*const (), unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void>(
+                objc_msgSend as *const (),
+            )
+        };
+        unsafe { f(obj, s) }
+    }
+
+    unsafe fn msg1_ptr(obj: *mut c_void, s: *mut c_void, a1: *mut c_void) -> *mut c_void {
+        let f = unsafe {
+            transmute::<
+                *const (),
+                unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) -> *mut c_void,
+            >(objc_msgSend as *const ())
+        };
+        unsafe { f(obj, s, a1) }
+    }
+
+    unsafe fn msg1_bool(obj: *mut c_void, s: *mut c_void, flag: i8) {
+        let f = unsafe {
+            transmute::<*const (), unsafe extern "C" fn(*mut c_void, *mut c_void, i8)>(
+                objc_msgSend as *const (),
+            )
+        };
+        unsafe { f(obj, s, flag) };
+    }
+
+    unsafe fn msg1_isize(obj: *mut c_void, s: *mut c_void, val: isize) {
+        let f = unsafe {
+            transmute::<*const (), unsafe extern "C" fn(*mut c_void, *mut c_void, isize)>(
+                objc_msgSend as *const (),
+            )
+        };
+        unsafe { f(obj, s, val) };
+    }
+
+    unsafe fn ns_string(text: &str) -> *mut c_void {
+        let clean = text.replace('\0', " ");
+        let Ok(cstr) = CString::new(clean) else {
+            return ptr::null_mut();
+        };
+        let ns_str_cls = unsafe { cls("NSString") };
+        let f = unsafe {
+            transmute::<
+                *const (),
+                unsafe extern "C" fn(*mut c_void, *mut c_void, *const c_char) -> *mut c_void,
+            >(objc_msgSend as *const ())
+        };
+        unsafe { f(ns_str_cls, sel("stringWithUTF8String:"), cstr.as_ptr()) }
+    }
+
+    unsafe extern "C" fn on_menu_pick(_this: *mut c_void, _cmd: *mut c_void, sender: *mut c_void) {
+        if sender.is_null() {
+            return;
+        }
+        let get_tag = unsafe {
+            transmute::<*const (), unsafe extern "C" fn(*mut c_void, *mut c_void) -> isize>(
+                objc_msgSend as *const (),
+            )
+        };
+        let tag = unsafe { get_tag(sender, sel("tag")) };
+        PICKED_TAG.with(|cell| cell.set(tag));
+    }
+
+    fn popup_target_class() -> *mut c_void {
+        static TARGET_CLS: OnceLock<usize> = OnceLock::new();
+        *TARGET_CLS.get_or_init(|| unsafe {
+            let name = CString::new("GlimpseNativePopupTarget").unwrap();
+            let existing = objc_getClass(name.as_ptr());
+            if !existing.is_null() {
+                return existing as usize;
+            }
+            let super_cls = cls("NSObject");
+            let pair = objc_allocateClassPair(super_cls, name.as_ptr(), 0);
+            if pair.is_null() {
+                return 0;
+            }
+            let types = CString::new("v@:@").unwrap();
+            let _ = class_addMethod(
+                pair,
+                sel("onMenuPick:"),
+                on_menu_pick as *const () as *const c_void,
+                types.as_ptr(),
+            );
+            objc_registerClassPair(pair);
+            pair as usize
+        }) as *mut c_void
+    }
+
+    pub(super) fn focus_standard_window(raw_handle: isize) {
+        unsafe {
+            let app = msg0(cls("NSApplication"), sel("sharedApplication"));
+            if !app.is_null() {
+                msg1_bool(app, sel("activateIgnoringOtherApps:"), 1);
+            }
+            if raw_handle != 0 {
+                let ns_view = raw_handle as *mut c_void;
+                let win = msg0(ns_view, sel("window"));
+                if !win.is_null() {
+                    let _ = msg1_ptr(win, sel("deminiaturize:"), ptr::null_mut());
+                    let _ = msg1_ptr(win, sel("makeKeyAndOrderFront:"), ptr::null_mut());
+                }
+            }
+        }
+    }
+
+    pub(super) fn show_popup_menu(_owner_handle: isize, items: &[NativeMenuItem]) -> Option<usize> {
+        if items.is_empty() {
+            return None;
+        }
+        let target_cls = popup_target_class();
+        if target_cls.is_null() {
+            return None;
+        }
+
+        PICKED_TAG.with(|cell| cell.set(-1));
+        unsafe {
+            let target = msg0(msg0(target_cls, sel("alloc")), sel("init"));
+            let menu_alloc = msg0(cls("NSMenu"), sel("alloc"));
+            let empty = ns_string("");
+            let menu = msg1_ptr(menu_alloc, sel("initWithTitle:"), empty);
+            if target.is_null() || menu.is_null() {
+                if !target.is_null() {
+                    let _ = msg0(target, sel("release"));
+                }
+                if !menu.is_null() {
+                    let _ = msg0(menu, sel("release"));
+                }
+                return None;
+            }
+            msg1_bool(menu, sel("setAutoenablesItems:"), 0);
+
+            let pick_sel = sel("onMenuPick:");
+            let init_item = transmute::<
+                *const (),
+                unsafe extern "C" fn(
+                    *mut c_void,
+                    *mut c_void,
+                    *mut c_void,
+                    *mut c_void,
+                    *mut c_void,
+                ) -> *mut c_void,
+            >(objc_msgSend as *const ());
+
+            for (idx, item) in items.iter().enumerate() {
+                match item {
+                    NativeMenuItem::Separator => {
+                        let sep = msg0(cls("NSMenuItem"), sel("separatorItem"));
+                        if !sep.is_null() {
+                            let _ = msg1_ptr(menu, sel("addItem:"), sep);
+                        }
+                    }
+                    NativeMenuItem::Action {
+                        label,
+                        checked,
+                        enabled,
+                    } => {
+                        let title = ns_string(label);
+                        let alloc = msg0(cls("NSMenuItem"), sel("alloc"));
+                        let mi = init_item(
+                            alloc,
+                            sel("initWithTitle:action:keyEquivalent:"),
+                            title,
+                            pick_sel,
+                            empty,
+                        );
+                        if !mi.is_null() {
+                            let _ = msg1_ptr(mi, sel("setTarget:"), target);
+                            msg1_isize(mi, sel("setTag:"), idx as isize);
+                            msg1_isize(mi, sel("setState:"), isize::from(*checked));
+                            msg1_bool(mi, sel("setEnabled:"), i8::from(*enabled));
+                            let _ = msg1_ptr(menu, sel("addItem:"), mi);
+                            let _ = msg0(mi, sel("release"));
+                        }
+                    }
+                }
+            }
+
+            let mouse_loc = transmute::<
+                *const (),
+                unsafe extern "C" fn(*mut c_void, *mut c_void) -> NsPoint,
+            >(objc_msgSend as *const ());
+            let loc = mouse_loc(cls("NSEvent"), sel("mouseLocation"));
+
+            let pop_fn = transmute::<
+                *const (),
+                unsafe extern "C" fn(
+                    *mut c_void,
+                    *mut c_void,
+                    *mut c_void,
+                    NsPoint,
+                    *mut c_void,
+                ) -> i8,
+            >(objc_msgSend as *const ());
+            let picked = pop_fn(
+                menu,
+                sel("popUpMenuPositioningItem:atLocation:inView:"),
+                ptr::null_mut(),
+                loc,
+                ptr::null_mut(),
+            );
+
+            let _ = msg0(menu, sel("release"));
+            let _ = msg0(target, sel("release"));
+
+            if picked != 0 {
+                let tag = PICKED_TAG.with(|cell| cell.get());
+                usize::try_from(tag).ok()
+            } else {
+                None
+            }
+        }
+    }
 }

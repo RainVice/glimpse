@@ -68,6 +68,35 @@ pub enum TrayNotificationAction {
     OpenPluginUpdates,
 }
 
+/// Item entry for OS-native popup menus rendered above hardware child surfaces (`NativeSurface`/`WebFrame`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NativeMenuItem {
+    Action {
+        label: String,
+        checked: bool,
+        enabled: bool,
+    },
+    Separator,
+}
+
+impl NativeMenuItem {
+    pub fn action(label: impl Into<String>, checked: bool) -> Self {
+        Self::Action {
+            label: label.into(),
+            checked,
+            enabled: true,
+        }
+    }
+
+    pub fn action_with_enabled(label: impl Into<String>, checked: bool, enabled: bool) -> Self {
+        Self::Action {
+            label: label.into(),
+            checked,
+            enabled,
+        }
+    }
+}
+
 /// Result of querying the active OS file manager for the user's current selection.
 #[derive(Debug, Clone, Default)]
 pub struct SelectionSnapshot {
@@ -126,7 +155,8 @@ pub trait PlatformBridge: Send + Sync {
     /// DWM dark frame sync — used by the independent Plugin Manager window).
     fn configure_standard_window(&self, _raw_handle: isize, _dark: bool) {}
 
-    /// Restores (if minimized) and brings a standard desktop window to the foreground.
+    /// Restores (if minimized) and reliably brings a standard desktop window to the foreground
+    /// without leaving always-on-top active afterwards.
     fn focus_standard_window(&self, _raw_handle: isize) {}
 
     /// Configures a preview window as a hidden floating overlay (toolwindow + rounded corners +
@@ -167,10 +197,10 @@ pub trait PlatformBridge: Send + Sync {
         Ok(None)
     }
 
-    /// Displays an OS-native popup menu at the current pointer position so dropdown controls stay
-    /// visible above hardware-accelerated `WS_CHILD` / `NSView` surfaces. Returns `Some(index)`
-    /// when selected, or `None` when cancelled/unsupported.
-    fn show_popup_menu(&self, _owner_handle: isize, _items: &[(String, bool)]) -> Option<usize> {
+    /// Displays an OS-native popup menu at the current pointer position so dropdown & overflow
+    /// menus stay visible above hardware-accelerated `WS_CHILD` / `NSView` surfaces.
+    /// Returns `Some(index)` into `items` when an action is selected, or `None` when cancelled.
+    fn show_popup_menu(&self, _owner_handle: isize, _items: &[NativeMenuItem]) -> Option<usize> {
         None
     }
 

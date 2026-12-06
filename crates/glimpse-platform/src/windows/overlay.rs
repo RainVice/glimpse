@@ -245,16 +245,42 @@ pub(super) fn focus_standard_window(raw_handle: isize) {
         return;
     }
     let hwnd = HWND(raw_handle as *mut core::ffi::c_void);
-    // SAFETY: Restores minimized window and brings it to foreground on explicit user action.
+    // SAFETY: Restores minimized window and reliably brings a standard desktop window to the
+    // foreground even when spawned/signaled from a background daemon process, without leaving
+    // WS_EX_TOPMOST set afterwards.
     unsafe {
-        use windows::Win32::UI::WindowsAndMessaging::{
-            IsIconic, SW_RESTORE, SW_SHOW, SetForegroundWindow,
+        use windows::Win32::{
+            System::Threading::{AttachThreadInput, GetCurrentThreadId},
+            UI::WindowsAndMessaging::{
+                BringWindowToTop, GetForegroundWindow, GetWindowThreadProcessId, IsIconic,
+                SW_RESTORE, SW_SHOW, SetForegroundWindow,
+            },
         };
+
         if IsIconic(hwnd).as_bool() {
             let _ = ShowWindow(hwnd, SW_RESTORE);
         } else {
             let _ = ShowWindow(hwnd, SW_SHOW);
         }
+
+        // Transient topmost bounce lifts cleanly above background windows without keeping topmost.
+        let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW;
+        let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, flags);
+        let _ = SetWindowPos(hwnd, Some(HWND_NOTOPMOST), 0, 0, 0, 0, flags);
+        let _ = BringWindowToTop(hwnd);
+
+        let fg = GetForegroundWindow();
+        let fg_tid = if fg.0.is_null() {
+            0
+        } else {
+            GetWindowThreadProcessId(fg, None)
+        };
+        let cur_tid = GetCurrentThreadId();
+        let attached =
+            fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, true).as_bool();
         let _ = SetForegroundWindow(hwnd);
+        if attached {
+            let _ = AttachThreadInput(cur_tid, fg_tid, false);
+        }
     }
 }

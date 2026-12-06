@@ -1,6 +1,7 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
 mod crash_guard;
+mod header_layout;
 mod ipc_queue;
 mod islands;
 mod native_surface;
@@ -209,6 +210,13 @@ fn init_gpui_theme(cx: &mut App) {
 }
 
 fn run_plugin_manager_window(initial_tab: PluginManagerTab, initial_query: Option<String>) {
+    let _ = send_message(
+        &viewer_endpoint(),
+        &DaemonCommand::OpenPluginManager {
+            tab: initial_tab,
+            query: None,
+        },
+    );
     let ep = manager_endpoint();
     let ipc_queue = match IpcServer::bind(&ep) {
         Ok(server) => {
@@ -383,7 +391,7 @@ fn main() {
                 is_resizable: true,
                 is_minimizable: false,
                 window_background: backdrop,
-                window_min_size: Some(size(px(520.0), px(360.0))),
+                window_min_size: Some(size(px(560.0), px(380.0))),
                 ..Default::default()
             },
             cx,

@@ -16,6 +16,7 @@ pub(super) const ZH_CN: Strings = Strings {
     tip_close: "关闭预览 (Space / Esc)",
     tip_close_search: "关闭查找栏 (Esc)",
     tip_close_split: "关闭当前文件预览，返回目录 (Esc)",
+    tip_more_actions: "更多操作",
 
     search_placeholder: "在预览中搜索... (Enter 下一个 / Esc 关闭查找)",
     goto_line_placeholder: "输入行号... (Enter 跳转 / Esc 关闭)",

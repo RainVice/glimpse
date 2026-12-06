@@ -180,6 +180,7 @@ pub struct Strings {
     pub tip_close: &'static str,
     pub tip_close_search: &'static str,
     pub tip_close_split: &'static str,
+    pub tip_more_actions: &'static str,
 
     // General host labels, search/jump bars & generic widget messages
     pub search_placeholder: &'static str,

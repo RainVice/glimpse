@@ -146,19 +146,17 @@ fn should_trigger_first_run_bootstrap(plugins_dir: &std::path::Path) -> bool {
     true
 }
 
-/// Opens or focuses the standalone Plugin Manager & Marketplace window (`glimpse-viewer --plugins`).
+/// Opens or focuses the standalone Plugin Manager & Marketplace window (`glimpse-viewer --plugins`),
+/// closing any active floating preview overlay first so the topmost preview never obscures it.
 fn open_plugin_manager_window(tab: PluginManagerTab, query: Option<&str>) {
     let clean_query = query.map(str::trim).filter(|q| !q.is_empty());
+    let cmd = DaemonCommand::OpenPluginManager {
+        tab,
+        query: clean_query.map(str::to_string),
+    };
+    let _ = send_message(&viewer_endpoint(), &cmd);
     let mgr_ep = manager_endpoint();
-    if send_message(
-        &mgr_ep,
-        &DaemonCommand::OpenPluginManager {
-            tab,
-            query: clean_query.map(str::to_string),
-        },
-    )
-    .is_ok()
-    {
+    if send_message(&mgr_ep, &cmd).is_ok() {
         return;
     }
 

@@ -229,12 +229,17 @@ impl PlatformBridge for WindowsPlatform {
         Ok(Some(std::path::PathBuf::from(path_str?)))
     }
 
-    fn show_popup_menu(&self, owner_handle: isize, items: &[(String, bool)]) -> Option<usize> {
+    fn show_popup_menu(
+        &self,
+        owner_handle: isize,
+        items: &[crate::NativeMenuItem],
+    ) -> Option<usize> {
         use windows::Win32::{
             Foundation::{HWND, POINT},
             UI::WindowsAndMessaging::{
-                AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, MF_CHECKED, MF_STRING,
-                TPM_LEFTBUTTON, TPM_NONOTIFY, TPM_RETURNCMD, TrackPopupMenuEx,
+                AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, MF_CHECKED, MF_GRAYED,
+                MF_SEPARATOR, MF_STRING, TPM_LEFTBUTTON, TPM_NONOTIFY, TPM_RETURNCMD,
+                TrackPopupMenuEx,
             },
         };
 
@@ -242,14 +247,27 @@ impl PlatformBridge for WindowsPlatform {
             return None;
         }
         let hmenu = unsafe { CreatePopupMenu().ok()? };
-        for (idx, (label, checked)) in items.iter().enumerate() {
-            let flags = if *checked {
-                MF_STRING | MF_CHECKED
-            } else {
-                MF_STRING
-            };
-            let wide = HSTRING::from(label.as_str());
-            let _ = unsafe { AppendMenuW(hmenu, flags, idx + 1, &wide) };
+        for (idx, item) in items.iter().enumerate() {
+            match item {
+                crate::NativeMenuItem::Separator => {
+                    let _ = unsafe { AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null()) };
+                }
+                crate::NativeMenuItem::Action {
+                    label,
+                    checked,
+                    enabled,
+                } => {
+                    let mut flags = MF_STRING;
+                    if *checked {
+                        flags |= MF_CHECKED;
+                    }
+                    if !*enabled {
+                        flags |= MF_GRAYED;
+                    }
+                    let wide = HSTRING::from(label.as_str());
+                    let _ = unsafe { AppendMenuW(hmenu, flags, idx + 1, &wide) };
+                }
+            }
         }
         let mut pt = POINT::default();
         let _ = unsafe { GetCursorPos(&mut pt) };

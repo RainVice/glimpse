@@ -16,6 +16,7 @@ pub(super) const EN: Strings = Strings {
     tip_close: "Close preview (Space / Esc)",
     tip_close_search: "Close search bar (Esc)",
     tip_close_split: "Close split file preview (Esc)",
+    tip_more_actions: "More actions",
 
     search_placeholder: "Find in preview... (Enter next / Esc close)",
     goto_line_placeholder: "Line number... (Enter jump / Esc close)",

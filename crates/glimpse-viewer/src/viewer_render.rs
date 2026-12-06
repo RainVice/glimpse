@@ -8,7 +8,7 @@ use glimpse_core::{
     ContextMenuItem, EmbeddedTarget, EventTarget, HeaderItem, HostEffect, InspectorField,
     InspectorSection, StatusAlign, StatusItem, UiNode, UiTone, format_bytes,
 };
-use glimpse_platform::{PlatformBridge, native_platform};
+use glimpse_platform::{NativeMenuItem, PlatformBridge, native_platform};
 use gpui_kit::{
     assets::IconName as LucideIcon,
     base::{Disableable as _, Scrollbar, TextSelection},
@@ -24,6 +24,10 @@ use gpui_kit::{
 
 use crate::{
     SelectAllText, ToggleSearch,
+    header_layout::{
+        HeaderLayoutPlan, HostHeaderAction, OverflowAction, OverflowMenuEntry,
+        compute_header_layout, push_clean_separator,
+    },
     islands::{
         ActivePaneResize, IslandPane, island_canvas_bg, island_card, island_panel_header,
         render_island_workspace,
@@ -80,6 +84,21 @@ impl GlimpseViewer {
             ("Glimpse".to_string(), None, None)
         };
 
+        let has_sidebar = active_view.is_some_and(|v| v.left_sidebar.is_some());
+        let pager_text = (self.paths.len() > 1)
+            .then(|| format!("{}/{}", self.current_index + 1, self.paths.len()));
+        let plugin_items: &[HeaderItem] = active_view
+            .map(|v| v.header_items.as_slice())
+            .unwrap_or(&[]);
+        let viewport_w: f32 = window.viewport_size().width.into();
+        let plan = compute_header_layout(
+            viewport_w,
+            has_sidebar,
+            has_embedded,
+            pager_text.as_deref(),
+            plugin_items,
+        );
+
         // 1. Left interactive controls (Sidebar toggle, Back from embedded, Topmost, Pin)
         // Strictly isolated from dragging and double-click fullscreen.
         let mut left_controls = div()
@@ -89,6 +108,7 @@ impl GlimpseViewer {
             .gap_1()
             .flex_shrink_0()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+        let mut has_left_buttons = false;
 
         // Standard Left Sidebar toggle appears automatically whenever the active plugin provides one.
         if let Some(view) = active_view
@@ -98,6 +118,7 @@ impl GlimpseViewer {
                 .active_surface()
                 .sidebar_open
                 .unwrap_or(sb.default_open);
+            has_left_buttons = true;
             left_controls = left_controls.child(
                 Button::new("hdr-toggle-sidebar")
                     .with_variant(active_toggle_variant(is_open, cx))
@@ -113,6 +134,7 @@ impl GlimpseViewer {
         }
 
         if has_embedded {
+            has_left_buttons = true;
             left_controls = left_controls.child(
                 Button::new("hdr-close-embedded")
                     .with_variant(ButtonVariant::Ghost)
@@ -125,8 +147,9 @@ impl GlimpseViewer {
             );
         }
 
-        left_controls = left_controls
-            .child(
+        if plan.show_topmost {
+            has_left_buttons = true;
+            left_controls = left_controls.child(
                 Button::new("hdr-topmost")
                     .with_variant(active_toggle_variant(self.prefs.topmost, cx))
                     .compact()
@@ -141,8 +164,12 @@ impl GlimpseViewer {
                         native_platform().set_overlay_topmost(this.raw_hwnd, this.prefs.topmost);
                         cx.notify();
                     })),
-            )
-            .child(
+            );
+        }
+
+        if plan.show_pin {
+            has_left_buttons = true;
+            left_controls = left_controls.child(
                 Button::new("hdr-pin")
                     .with_variant(active_toggle_variant(self.prefs.pinned, cx))
                     .compact()
@@ -160,8 +187,11 @@ impl GlimpseViewer {
                         this.prefs.pinned = !this.prefs.pinned;
                         cx.notify();
                     })),
-            )
-            .child(
+            );
+        }
+
+        if has_left_buttons {
+            left_controls = left_controls.child(
                 div()
                     .w(px(1.0))
                     .h(px(16.0))
@@ -169,6 +199,7 @@ impl GlimpseViewer {
                     .bg(border)
                     .flex_shrink_0(),
             );
+        }
 
         // 2. Non-interactive center title + spacer strip — the ONLY window drag / double-click region.
         let mut drag_strip = div()
@@ -179,7 +210,7 @@ impl GlimpseViewer {
             .gap_2()
             .flex_1()
             .h_full()
-            .min_w(px(28.0))
+            .min_w(px(120.0))
             .px_1()
             .overflow_hidden()
             .window_control_area(WindowControlArea::Drag);
@@ -199,12 +230,15 @@ impl GlimpseViewer {
             drag_strip = drag_strip.child(
                 Icon::new(map_icon(tok))
                     .size(px(15.0))
-                    .text_color(active_accent_colors(cx).1),
+                    .text_color(active_accent_colors(cx).1)
+                    .flex_shrink_0(),
             );
         }
 
         drag_strip = drag_strip.child(
             div()
+                .flex_1()
+                .min_w(px(0.0))
                 .text_sm()
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(fg)
@@ -213,7 +247,9 @@ impl GlimpseViewer {
                 .child(title_text),
         );
 
-        if let Some(sub) = subtitle_text {
+        if plan.show_subtitle
+            && let Some(sub) = subtitle_text
+        {
             drag_strip = drag_strip.child(
                 div()
                     .text_xs()
@@ -233,8 +269,8 @@ impl GlimpseViewer {
             .flex_shrink_0()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
 
-        if let Some(view) = active_view {
-            for item in &view.header_items {
+        for &idx in &plan.visible_plugin_indices {
+            if let Some(item) = plugin_items.get(idx) {
                 plugin_zone = plugin_zone.child(self.render_header_item(item, is_embedded, cx));
             }
         }
@@ -248,7 +284,9 @@ impl GlimpseViewer {
             .flex_shrink_0()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
 
-        if self.paths.len() > 1 {
+        if plan.show_pager
+            && let Some(pager_lbl) = pager_text
+        {
             right_group = right_group
                 .child(
                     Button::new("hdr-prev-file")
@@ -260,11 +298,7 @@ impl GlimpseViewer {
                             this.navigate_delta(-1, window, cx);
                         })),
                 )
-                .child(div().text_xs().text_color(muted).px_1().child(format!(
-                    "{}/{}",
-                    self.current_index + 1,
-                    self.paths.len()
-                )))
+                .child(div().text_xs().text_color(muted).px_1().child(pager_lbl))
                 .child(
                     Button::new("hdr-next-file")
                         .with_variant(ButtonVariant::Ghost)
@@ -277,8 +311,8 @@ impl GlimpseViewer {
                 );
         }
 
-        right_group = right_group
-            .child(
+        if plan.show_search {
+            right_group = right_group.child(
                 Button::new("hdr-search")
                     .with_variant(active_toggle_variant(self.search.show, cx))
                     .compact()
@@ -287,8 +321,11 @@ impl GlimpseViewer {
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.on_toggle_search(&ToggleSearch, window, cx);
                     })),
-            )
-            .child(
+            );
+        }
+
+        if plan.show_copy {
+            right_group = right_group.child(
                 Button::new("hdr-copy")
                     .with_variant(ButtonVariant::Ghost)
                     .compact()
@@ -297,8 +334,11 @@ impl GlimpseViewer {
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.copy_current(Some(window), cx);
                     })),
-            )
-            .child(
+            );
+        }
+
+        if plan.show_inspector {
+            right_group = right_group.child(
                 Button::new("hdr-inspector")
                     .with_variant(active_toggle_variant(self.prefs.show_spotter, cx))
                     .compact()
@@ -308,8 +348,11 @@ impl GlimpseViewer {
                         this.prefs.show_spotter = !this.prefs.show_spotter;
                         cx.notify();
                     })),
-            )
-            .child(
+            );
+        }
+
+        if plan.show_open_default {
+            right_group = right_group.child(
                 Button::new("hdr-open-default")
                     .with_variant(ButtonVariant::Ghost)
                     .compact()
@@ -323,8 +366,11 @@ impl GlimpseViewer {
                             }
                         }
                     })),
-            )
-            .child(
+            );
+        }
+
+        if plan.show_fullscreen {
+            right_group = right_group.child(
                 Button::new("hdr-fullscreen")
                     .with_variant(ButtonVariant::Ghost)
                     .compact()
@@ -342,17 +388,33 @@ impl GlimpseViewer {
                         window.toggle_fullscreen();
                         cx.notify();
                     })),
-            )
-            .child(
-                Button::new("hdr-close")
+            );
+        }
+
+        if plan.has_overflow() {
+            let overflow_plan = plan.clone();
+            right_group = right_group.child(
+                Button::new("hdr-overflow-menu")
                     .with_variant(ButtonVariant::Ghost)
                     .compact()
-                    .icon(IconName::Close)
-                    .tooltip(s.tip_close)
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.dismiss_or_hide(window, cx);
+                    .icon(IconName::Ellipsis)
+                    .tooltip(s.tip_more_actions)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_header_overflow_menu(&overflow_plan, is_embedded, window, cx);
                     })),
             );
+        }
+
+        right_group = right_group.child(
+            Button::new("hdr-close")
+                .with_variant(ButtonVariant::Ghost)
+                .compact()
+                .icon(IconName::Close)
+                .tooltip(s.tip_close)
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.dismiss_or_hide(window, cx);
+                })),
+        );
 
         let mut header = island_card(cx)
             .flex_row()
@@ -360,11 +422,14 @@ impl GlimpseViewer {
             .gap_1()
             .px_2()
             .h(px(44.0))
-            .flex_shrink_0()
-            .child(left_controls)
-            .child(drag_strip);
+            .flex_shrink_0();
 
-        if active_view.is_some_and(|v| !v.header_items.is_empty()) {
+        if has_left_buttons {
+            header = header.child(left_controls);
+        }
+        header = header.child(drag_strip);
+
+        if !plan.visible_plugin_indices.is_empty() {
             header = header.child(plugin_zone).child(
                 div()
                     .w(px(1.0))
@@ -376,6 +441,226 @@ impl GlimpseViewer {
         }
 
         header.child(right_group).into_any_element()
+    }
+
+    fn open_header_overflow_menu(
+        &mut self,
+        plan: &HeaderLayoutPlan,
+        is_embedded: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut entries: Vec<OverflowMenuEntry> = Vec::new();
+        let surf = self.surface_for(is_embedded);
+
+        if let Some(view) = self.active_view() {
+            for &idx in &plan.overflow_plugin_indices {
+                let Some(item) = view.header_items.get(idx) else {
+                    continue;
+                };
+                match item {
+                    HeaderItem::Button {
+                        label,
+                        tooltip,
+                        active,
+                        disabled,
+                        binding,
+                        action,
+                        ..
+                    } => {
+                        let live_active = self
+                            .is_action_live_active(action, is_embedded)
+                            .unwrap_or_else(|| {
+                                resolve_bound_bool(&surf.surface_states, binding.as_ref(), *active)
+                            });
+                        let text = label
+                            .as_deref()
+                            .or(tooltip.as_deref())
+                            .unwrap_or("Action")
+                            .to_string();
+                        entries.push(OverflowMenuEntry {
+                            item: NativeMenuItem::action_with_enabled(
+                                text,
+                                live_active,
+                                !*disabled,
+                            ),
+                            action: OverflowAction::Plugin(action.clone()),
+                        });
+                    }
+                    HeaderItem::Segmented {
+                        selected, options, ..
+                    } => {
+                        push_clean_separator(&mut entries);
+                        for opt in options {
+                            entries.push(OverflowMenuEntry {
+                                item: NativeMenuItem::action(&opt.label, opt.value == *selected),
+                                action: OverflowAction::Plugin(opt.action.clone()),
+                            });
+                        }
+                        push_clean_separator(&mut entries);
+                    }
+                    HeaderItem::Stepper {
+                        label,
+                        tooltip,
+                        on_dec,
+                        on_reset,
+                        on_inc,
+                        ..
+                    } => {
+                        push_clean_separator(&mut entries);
+                        let reset_lbl = tooltip.as_deref().unwrap_or(label.as_str()).to_string();
+                        entries.push(OverflowMenuEntry {
+                            item: NativeMenuItem::action(format!("−  ({label})"), false),
+                            action: OverflowAction::Plugin(on_dec.clone()),
+                        });
+                        if let Some(reset) = on_reset {
+                            entries.push(OverflowMenuEntry {
+                                item: NativeMenuItem::action(reset_lbl, false),
+                                action: OverflowAction::Plugin(reset.clone()),
+                            });
+                        }
+                        entries.push(OverflowMenuEntry {
+                            item: NativeMenuItem::action(format!("+  ({label})"), false),
+                            action: OverflowAction::Plugin(on_inc.clone()),
+                        });
+                        push_clean_separator(&mut entries);
+                    }
+                    HeaderItem::Select {
+                        selected,
+                        options,
+                        binding,
+                        on_change,
+                        ..
+                    } => {
+                        let live_selected =
+                            resolve_bound_string(&surf.surface_states, binding.as_ref(), selected);
+                        let live_opts =
+                            resolve_bound_options(&surf.surface_states, binding.as_ref(), options);
+                        if !live_opts.is_empty() {
+                            push_clean_separator(&mut entries);
+                            for opt in live_opts {
+                                let tgt = on_change.with_value(&opt.value);
+                                entries.push(OverflowMenuEntry {
+                                    item: NativeMenuItem::action(
+                                        &opt.label,
+                                        opt.value == live_selected,
+                                    ),
+                                    action: OverflowAction::Plugin(tgt),
+                                });
+                            }
+                            push_clean_separator(&mut entries);
+                        }
+                    }
+                    HeaderItem::Badge { text, .. } => {
+                        entries.push(OverflowMenuEntry {
+                            item: NativeMenuItem::action_with_enabled(text, false, false),
+                            action: OverflowAction::None,
+                        });
+                    }
+                    HeaderItem::Divider => push_clean_separator(&mut entries),
+                }
+            }
+        }
+
+        if !plan.overflow_host_actions.is_empty() {
+            push_clean_separator(&mut entries);
+            let s = self.locale.strings();
+            let is_fs = window.is_fullscreen();
+            for &act in &plan.overflow_host_actions {
+                let (label, checked) = match act {
+                    HostHeaderAction::Topmost => (
+                        if self.prefs.topmost {
+                            s.tip_topmost_on
+                        } else {
+                            s.tip_topmost_off
+                        },
+                        self.prefs.topmost,
+                    ),
+                    HostHeaderAction::Pin => (
+                        if self.prefs.pinned {
+                            s.tip_pin_on
+                        } else {
+                            s.tip_pin_off
+                        },
+                        self.prefs.pinned,
+                    ),
+                    HostHeaderAction::PrevFile => (s.tip_prev_file, false),
+                    HostHeaderAction::NextFile => (s.tip_next_file, false),
+                    HostHeaderAction::Search => (s.tip_search, self.search.show),
+                    HostHeaderAction::Copy => (s.tip_copy, false),
+                    HostHeaderAction::Inspector => (s.tip_inspector, self.prefs.show_spotter),
+                    HostHeaderAction::OpenDefault => (s.tip_open_default, false),
+                    HostHeaderAction::Fullscreen => (
+                        if is_fs {
+                            s.tip_exit_fullscreen
+                        } else {
+                            s.tip_fullscreen
+                        },
+                        is_fs,
+                    ),
+                };
+                entries.push(OverflowMenuEntry {
+                    item: NativeMenuItem::action(label, checked),
+                    action: OverflowAction::Host(act),
+                });
+            }
+        }
+
+        // Strip trailing separator if any.
+        while entries
+            .last()
+            .is_some_and(|e| matches!(e.item, NativeMenuItem::Separator))
+        {
+            entries.pop();
+        }
+        if entries.is_empty() {
+            return;
+        }
+
+        let menu_items: Vec<NativeMenuItem> = entries.iter().map(|e| e.item.clone()).collect();
+        let Some(chosen) = native_platform().show_popup_menu(self.raw_hwnd, &menu_items) else {
+            return;
+        };
+        let Some(entry) = entries.get(chosen) else {
+            return;
+        };
+        match &entry.action {
+            OverflowAction::Plugin(target) => {
+                self.dispatch_event(target.clone(), is_embedded, window, cx);
+            }
+            OverflowAction::Host(act) => match act {
+                HostHeaderAction::Topmost => {
+                    self.prefs.topmost = !self.prefs.topmost;
+                    native_platform().set_overlay_topmost(self.raw_hwnd, self.prefs.topmost);
+                    cx.notify();
+                }
+                HostHeaderAction::Pin => {
+                    self.prefs.pinned = !self.prefs.pinned;
+                    cx.notify();
+                }
+                HostHeaderAction::PrevFile => self.navigate_delta(-1, window, cx),
+                HostHeaderAction::NextFile => self.navigate_delta(1, window, cx),
+                HostHeaderAction::Search => self.on_toggle_search(&ToggleSearch, window, cx),
+                HostHeaderAction::Copy => self.copy_current(Some(window), cx),
+                HostHeaderAction::Inspector => {
+                    self.prefs.show_spotter = !self.prefs.show_spotter;
+                    cx.notify();
+                }
+                HostHeaderAction::OpenDefault => {
+                    if let Some(path) = self.active_display_path() {
+                        let _ = native_platform().open_with_default(&path);
+                        if !self.prefs.pinned {
+                            self.dismiss_or_hide(window, cx);
+                        }
+                    }
+                }
+                HostHeaderAction::Fullscreen => {
+                    window.toggle_fullscreen();
+                    cx.notify();
+                }
+            },
+            OverflowAction::None => {}
+        }
     }
 
     fn render_header_item(

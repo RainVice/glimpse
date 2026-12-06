@@ -20,6 +20,7 @@ pub fn extract_raw_window_handle(window: &Window) -> isize {
     };
     match handle.as_raw() {
         RawWindowHandle::Win32(win32) => win32.hwnd.get(),
+        RawWindowHandle::AppKit(appkit) => appkit.ns_view.as_ptr() as isize,
         _ => 0,
     }
 }

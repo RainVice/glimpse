@@ -1,4 +1,10 @@
-use std::{cell::Cell, rc::Rc, sync::Arc};
+use std::{
+    cell::Cell,
+    io::Cursor,
+    rc::Rc,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use glimpse_core::{ImageFormatKind, Strings};
 use gpui_kit::{
@@ -408,7 +414,139 @@ pub fn wrap_transformed_svg(svg_bytes: &[u8], transform: ImageTransform) -> Vec<
 /// Decoded visual surface handed to `render_interactive_media_stage`.
 pub enum PreparedMediaSurface<'a> {
     Raster(&'a Arc<Image>),
-    RenderedSvg(&'a Arc<RenderImage>),
+    Rendered(&'a Arc<RenderImage>, usize),
+}
+
+/// Normalizes a frame delay from GIF/APNG/WebP (matches browser floor for 0ms frames).
+pub fn normalized_frame_delay(delay: image::Delay) -> Duration {
+    let dur = Duration::from(delay);
+    if dur <= Duration::from_millis(10) {
+        Duration::from_millis(100)
+    } else {
+        dur.max(Duration::from_millis(20))
+    }
+}
+
+/// Fast, zero-allocation PNG chunk scan checking for an APNG `acTL` header with > 1 frame.
+pub fn is_apng_bytes(bytes: &[u8]) -> bool {
+    const PNG_SIG: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+    if bytes.len() < 33 || !bytes.starts_with(PNG_SIG) {
+        return false;
+    }
+    let mut pos = 8usize;
+    while pos + 12 <= bytes.len() {
+        let len = u32::from_be_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]])
+            as usize;
+        let kind = &bytes[pos + 4..pos + 8];
+        if kind == b"IDAT" || kind == b"IEND" {
+            return false;
+        }
+        if kind == b"acTL" && len >= 8 && pos + 12 <= bytes.len() {
+            let num_frames = u32::from_be_bytes([
+                bytes[pos + 8],
+                bytes[pos + 9],
+                bytes[pos + 10],
+                bytes[pos + 11],
+            ]);
+            return num_frames > 1;
+        }
+        let Some(next) = pos.checked_add(12).and_then(|v| v.checked_add(len)) else {
+            return false;
+        };
+        pos = next;
+    }
+    false
+}
+
+/// Pure-Rust APNG multi-frame decoder producing a BGRA GPUI [`RenderImage`].
+pub fn decode_apng_render_image(bytes: &[u8]) -> Option<Arc<RenderImage>> {
+    use image::AnimationDecoder as _;
+    if !is_apng_bytes(bytes) {
+        return None;
+    }
+    let decoder = image::codecs::png::PngDecoder::new(Cursor::new(bytes)).ok()?;
+    let apng = decoder.apng().ok()?;
+    const MAX_APNG_FRAMES: usize = 600;
+    let mut frames = Vec::new();
+    for mut frame in apng.into_frames().take(MAX_APNG_FRAMES).flatten() {
+        for pixel in frame.buffer_mut().pixels_mut() {
+            pixel.0.swap(0, 2); // RGBA -> BGRA for GPUI RenderImage
+        }
+        frames.push(frame);
+    }
+    (frames.len() > 1).then(|| Arc::new(RenderImage::new(frames)))
+}
+
+/// Deadline-driven multi-frame GPU animation playback state (works even in no-focus overlays).
+pub struct AnimatedRasterState {
+    pub base: Arc<RenderImage>,
+    pub active: Arc<RenderImage>,
+    pub transform_code: u8,
+    pub frame_index: usize,
+    pub next_frame_at: Instant,
+}
+
+impl AnimatedRasterState {
+    pub fn new(render_img: Arc<RenderImage>) -> Self {
+        let now = Instant::now();
+        let delay = normalized_frame_delay(render_img.delay(0));
+        Self {
+            active: Arc::clone(&render_img),
+            base: render_img,
+            transform_code: 0,
+            frame_index: 0,
+            next_frame_at: now + delay,
+        }
+    }
+
+    pub fn advance(&mut self, now: Instant) -> bool {
+        let count = self.active.frame_count();
+        if count <= 1 || now < self.next_frame_at {
+            return false;
+        }
+        self.frame_index = (self.frame_index + 1) % count;
+        let delay = normalized_frame_delay(self.active.delay(self.frame_index));
+        self.next_frame_at = now + delay;
+        true
+    }
+
+    pub fn time_until_next_frame(&self, now: Instant) -> Duration {
+        self.next_frame_at
+            .saturating_duration_since(now)
+            .max(Duration::from_millis(8))
+    }
+}
+
+/// Paints a specific frame of a multi-frame [`RenderImage`] directly on the GPU canvas without
+/// depending on GPUI's focus-gated `img()` animation loop.
+fn paint_animated_frame_canvas(
+    render_img: Arc<RenderImage>,
+    frame_idx: usize,
+    rounded: bool,
+) -> Canvas<()> {
+    canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            if render_img.frame_count() == 0 {
+                return;
+            }
+            let safe_idx = frame_idx.min(render_img.frame_count() - 1);
+            let draw_bounds = ObjectFit::Contain.get_bounds(bounds, render_img.size(safe_idx));
+            let radii = if rounded {
+                Corners::all(px(6.0))
+            } else {
+                Corners::default()
+            };
+            let _ = window.paint_image(
+                bounds,
+                draw_bounds,
+                radii,
+                Arc::clone(&render_img),
+                safe_idx,
+                false,
+            );
+        },
+    )
 }
 
 /// GPU checkerboard canvas painted behind transparent images/SVGs.
@@ -508,8 +646,21 @@ pub fn render_interactive_media_stage(
 
     let media_el: AnyElement = match surface {
         Some(PreparedMediaSurface::Raster(image)) => style_img(img(Arc::clone(image))),
-        Some(PreparedMediaSurface::RenderedSvg(render_img)) => {
-            style_img(img(Arc::clone(render_img)))
+        Some(PreparedMediaSurface::Rendered(render_img, frame_idx)) => {
+            if render_img.frame_count() > 1 {
+                let c = paint_animated_frame_canvas(Arc::clone(render_img), frame_idx, false);
+                if native_fit {
+                    c.w(px(eff_w as f32))
+                        .h(px(eff_h as f32))
+                        .max_w_full()
+                        .max_h_full()
+                        .into_any_element()
+                } else {
+                    c.w(px(draw_w)).h(px(draw_h)).into_any_element()
+                }
+            } else {
+                style_img(img(Arc::clone(render_img)))
+            }
         }
         None => div()
             .text_sm()
@@ -644,12 +795,29 @@ pub fn render_inline_media(
             }
             im.rounded_md().into_any_element()
         }
-        Some(PreparedMediaSurface::RenderedSvg(render_img)) => {
-            let mut im = img(Arc::clone(render_img)).object_fit(ObjectFit::Contain);
-            if let Some(mh) = max_height {
-                im = im.max_h(px(mh));
+        Some(PreparedMediaSurface::Rendered(render_img, frame_idx)) => {
+            if render_img.frame_count() > 1 {
+                let sz = render_img.size(frame_idx.min(render_img.frame_count() - 1));
+                let mut disp_w = width.unwrap_or(sz.width.0.max(1) as u32) as f32;
+                let mut disp_h = height.unwrap_or(sz.height.0.max(1) as u32) as f32;
+                if let Some(mh) = max_height
+                    && disp_h > mh
+                {
+                    let ratio = mh / disp_h;
+                    disp_w *= ratio;
+                    disp_h = mh;
+                }
+                paint_animated_frame_canvas(Arc::clone(render_img), frame_idx, true)
+                    .w(px(disp_w.max(16.0)))
+                    .h(px(disp_h.max(16.0)))
+                    .into_any_element()
+            } else {
+                let mut im = img(Arc::clone(render_img)).object_fit(ObjectFit::Contain);
+                if let Some(mh) = max_height {
+                    im = im.max_h(px(mh));
+                }
+                im.rounded_md().into_any_element()
             }
-            im.rounded_md().into_any_element()
         }
         None => div()
             .px_4()
@@ -848,5 +1016,58 @@ mod tests {
         stage.toggle_one_to_one();
         assert!(!stage.is_one_to_one());
         assert_eq!(stage.scale, None);
+    }
+
+    #[::core::prelude::v1::test]
+    fn sniffs_apng_and_advances_animated_raster_frames_on_deadline() {
+        // Build a minimal valid static 1x1 PNG -> must NOT be detected as APNG.
+        let mut static_png = Vec::new();
+        {
+            let enc = image::codecs::png::PngEncoder::new(&mut static_png);
+            use image::ImageEncoder as _;
+            enc.write_image(&[255, 0, 0, 255], 1, 1, image::ExtendedColorType::Rgba8)
+                .unwrap();
+        }
+        assert!(!is_apng_bytes(&static_png));
+        assert!(decode_apng_render_image(&static_png).is_none());
+
+        // Inject a synthetic acTL chunk with num_frames = 2 right before IDAT to verify chunk scan.
+        let idat_pos = static_png.windows(4).position(|w| w == b"IDAT").unwrap() - 4;
+        let mut fake_apng = Vec::new();
+        fake_apng.extend_from_slice(&static_png[..idat_pos]);
+        fake_apng.extend_from_slice(&8u32.to_be_bytes());
+        fake_apng.extend_from_slice(b"acTL");
+        fake_apng.extend_from_slice(&2u32.to_be_bytes()); // num_frames = 2
+        fake_apng.extend_from_slice(&0u32.to_be_bytes()); // num_plays = 0
+        fake_apng.extend_from_slice(&0u32.to_be_bytes()); // crc placeholder
+        fake_apng.extend_from_slice(&static_png[idat_pos..]);
+        assert!(is_apng_bytes(&fake_apng));
+
+        // Verify AnimatedRasterState advances only once deadline elapses and wraps cleanly.
+        let f0 = image::Frame::from_parts(
+            image::RgbaImage::from_pixel(2, 2, image::Rgba([0, 0, 255, 255])),
+            0,
+            0,
+            image::Delay::from_numer_denom_ms(50, 1),
+        );
+        let f1 = image::Frame::from_parts(
+            image::RgbaImage::from_pixel(2, 2, image::Rgba([0, 255, 0, 255])),
+            0,
+            0,
+            image::Delay::from_numer_denom_ms(0, 1), // 0ms clamped to 100ms
+        );
+        assert_eq!(
+            normalized_frame_delay(image::Delay::from_numer_denom_ms(0, 1)),
+            Duration::from_millis(100)
+        );
+        let render_img = Arc::new(RenderImage::new(vec![f0, f1]));
+        let mut anim = AnimatedRasterState::new(render_img);
+        assert_eq!(anim.frame_index, 0);
+        let t0 = anim.next_frame_at - Duration::from_millis(10);
+        assert!(!anim.advance(t0));
+        assert!(anim.advance(anim.next_frame_at));
+        assert_eq!(anim.frame_index, 1);
+        assert!(anim.advance(anim.next_frame_at));
+        assert_eq!(anim.frame_index, 0);
     }
 }

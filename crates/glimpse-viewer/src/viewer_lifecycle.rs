@@ -299,6 +299,7 @@ impl GlimpseViewer {
                 let tick = weak_self
                     .update_in(cx, |this, window, cx| {
                         this.poll_background_results(cx);
+                        this.tick_animated_rasters(cx);
                         this.sync_scroll_visuals(cx);
                         this.sync_native_surface(window, cx);
                         this.sync_native_webview(window, cx);
@@ -320,6 +321,45 @@ impl GlimpseViewer {
         .detach();
 
         viewer
+    }
+
+    fn tick_animated_rasters(&mut self, cx: &mut Context<Self>) {
+        if !self.visible {
+            return;
+        }
+        let now = Instant::now();
+        let mut advanced = false;
+        for anim in self.surface.animated_rasters.values_mut() {
+            if anim.advance(now) {
+                advanced = true;
+            }
+        }
+        if let Some(emb) = &mut self.embedded {
+            for anim in emb.surface.animated_rasters.values_mut() {
+                if anim.advance(now) {
+                    advanced = true;
+                }
+            }
+        }
+        if advanced {
+            cx.notify();
+        }
+    }
+
+    fn next_animation_wait(&self) -> Option<Duration> {
+        let now = Instant::now();
+        let mut min_wait: Option<Duration> = None;
+        for anim in self.surface.animated_rasters.values() {
+            let w = anim.time_until_next_frame(now);
+            min_wait = Some(min_wait.map_or(w, |cur| cur.min(w)));
+        }
+        if let Some(emb) = &self.embedded {
+            for anim in emb.surface.animated_rasters.values() {
+                let w = anim.time_until_next_frame(now);
+                min_wait = Some(min_wait.map_or(w, |cur| cur.min(w)));
+            }
+        }
+        min_wait
     }
 
     fn maintenance_interval(&self) -> Option<Duration> {
@@ -354,6 +394,9 @@ impl GlimpseViewer {
                 !self.native_surface.is_failed(&s.id) && !self.native_surface.has_live_surface()
             });
 
+        let anim_wait = self.next_animation_wait();
+        let clamp_anim = |base: Duration| anim_wait.map_or(base, |w| base.min(w));
+
         if has_inflight_hl
             || has_pending_remote
             || has_webframe
@@ -361,11 +404,11 @@ impl GlimpseViewer {
             || self.webview.is_visible()
             || self.webview.is_pending_reveal()
         {
-            return Some(Duration::from_millis(16));
+            return Some(clamp_anim(Duration::from_millis(16)));
         }
 
         if let Some(surface_poll) = self.native_surface.poll_interval() {
-            return Some(surface_poll.min(Duration::from_millis(100)));
+            return Some(clamp_anim(surface_poll.min(Duration::from_millis(100))));
         }
 
         let has_virtual_scroll = !self.surface.virtual_texts.is_empty()
@@ -378,13 +421,13 @@ impl GlimpseViewer {
             let recently_scrolled = self
                 .last_scroll_activity
                 .is_some_and(|t| t.elapsed() < Duration::from_millis(450));
-            Some(Duration::from_millis(if recently_scrolled {
+            Some(clamp_anim(Duration::from_millis(if recently_scrolled {
                 16
             } else {
                 50
-            }))
+            })))
         } else {
-            Some(Duration::from_millis(250))
+            Some(clamp_anim(Duration::from_millis(250)))
         }
     }
 
@@ -655,7 +698,13 @@ impl GlimpseViewer {
                 }
                 true
             }
-            DaemonCommand::OpenPluginManager { .. } | DaemonCommand::RefreshUpdates => true,
+            DaemonCommand::OpenPluginManager { .. } => {
+                if self.visible {
+                    self.dismiss_or_hide(window, cx);
+                }
+                true
+            }
+            DaemonCommand::RefreshUpdates => true,
             DaemonCommand::Quit => {
                 self.native_surface.destroy_all();
                 self.worker.shutdown();

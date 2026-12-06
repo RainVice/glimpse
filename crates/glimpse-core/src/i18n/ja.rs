@@ -16,6 +16,7 @@ pub(super) const JA: Strings = Strings {
     tip_close: "プレビューを閉じる (Space / Esc)",
     tip_close_search: "検索バーを閉じる (Esc)",
     tip_close_split: "プレビューを閉じてツリーに戻る (Esc)",
+    tip_more_actions: "その他の操作",
 
     search_placeholder: "プレビュー内を検索... (Enter 次へ / Esc 閉じる)",
     goto_line_placeholder: "行番号を入力... (Enter 移動 / Esc 閉じる)",

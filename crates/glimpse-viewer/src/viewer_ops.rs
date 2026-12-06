@@ -35,8 +35,9 @@ use crate::{
     ui_runtime::{
         controls::{SliderDragStart, slider_value_from_pointer},
         media_stage::{
-            ImageStageState, sniff_image_format_and_dims, to_gpui_image_format,
-            transform_render_image, wrap_transformed_svg,
+            AnimatedRasterState, ImageStageState, decode_apng_render_image,
+            sniff_image_format_and_dims, to_gpui_image_format, transform_render_image,
+            wrap_transformed_svg,
         },
         page_flow::{PAGE_FLOW_MAX_ZOOM, PAGE_FLOW_MIN_ZOOM, PageFlowState},
         virtual_text::{MAX_TEXT_SELECTION_POOL, PreparedTextView, ViewportSliceKey},
@@ -137,6 +138,12 @@ impl GlimpseViewer {
         }
         for (_, (render_img, _)) in surface.transformed_rasters.drain() {
             let _ = window.drop_image(render_img);
+        }
+        for (_, anim) in surface.animated_rasters.drain() {
+            if !Arc::ptr_eq(&anim.active, &anim.base) {
+                let _ = window.drop_image(anim.active);
+            }
+            let _ = window.drop_image(anim.base);
         }
         let mut drop_img = |img: Arc<Image>| {
             if let Some(render_img) = img.clone().get_render_image(window, cx) {
@@ -432,6 +439,9 @@ impl GlimpseViewer {
         window.set_window_title(&format!("Glimpse — {}", view.title));
 
         self.prepare_view_surfaces(&view, false, path, window, cx);
+        if !self.surface.animated_rasters.is_empty() {
+            self.maintenance_wake.notify();
+        }
         if !same_scroll_preserve
             || self.native_surface.live_spec() != self.surface.active_native_surface.as_ref()
         {
@@ -786,7 +796,36 @@ impl GlimpseViewer {
             }
         }
 
-        // 2. Raster image D4 transforms (PNG/JPEG/WebP/GIF/BMP/TIFF/ICO)
+        // 2A. Animated multi-frame GIF/APNG/WebP D4 transforms (preserve frame index & delays)
+        let anim_keys: Vec<String> = surface.animated_rasters.keys().cloned().collect();
+        for key in anim_keys {
+            let tf = surface
+                .media_transforms
+                .get(&key)
+                .copied()
+                .unwrap_or_default();
+            let code = tf.canonical_code();
+            let Some(anim) = surface.animated_rasters.get_mut(&key) else {
+                continue;
+            };
+            if anim.transform_code == code {
+                continue;
+            }
+            let next_active = if code == 0 {
+                Arc::clone(&anim.base)
+            } else if let Some(transformed) = transform_render_image(&anim.base, tf) {
+                transformed
+            } else {
+                continue;
+            };
+            let old_active = std::mem::replace(&mut anim.active, next_active);
+            if !Arc::ptr_eq(&old_active, &anim.base) {
+                let _ = window.drop_image(old_active);
+            }
+            anim.transform_code = code;
+        }
+
+        // 2B. Static raster image D4 transforms (PNG/JPEG/WebP/GIF/BMP/TIFF/ICO)
         let transformed_ids: Vec<(String, crate::ui_runtime::media_stage::ImageTransform)> =
             surface
                 .media_transforms
@@ -794,7 +833,9 @@ impl GlimpseViewer {
                 .map(|(k, &tf)| (k.clone(), tf))
                 .collect();
         for (media_id, tf) in transformed_ids {
-            if surface.svg_sources.contains_key(&media_id) {
+            if surface.svg_sources.contains_key(&media_id)
+                || surface.animated_rasters.contains_key(&media_id)
+            {
                 continue;
             }
             if tf.is_identity() {
@@ -855,6 +896,7 @@ impl GlimpseViewer {
                     if fmt == ImageFormatKind::Svg {
                         surface.svg_sources.insert(url.clone(), bytes);
                     } else {
+                        maybe_prepare_animated_raster(&url, fmt, &bytes, surface, cx);
                         let image = Arc::new(Image::from_bytes(to_gpui_image_format(fmt), bytes));
                         surface.remote_images.insert(url, (image, w, h));
                     }
@@ -1335,6 +1377,7 @@ impl GlimpseViewer {
                     }
                     let _ = proc.spawn();
                 }
+                self.dismiss_or_hide(window, cx);
             }
         }
     }
@@ -1620,9 +1663,9 @@ impl GlimpseViewer {
         let has_native_child =
             self.native_surface.has_visible_child_view() || self.webview.is_visible();
         if has_native_child {
-            let menu_items: Vec<(String, bool)> = options
+            let menu_items: Vec<glimpse_platform::NativeMenuItem> = options
                 .iter()
-                .map(|o| (o.label.clone(), o.value == selected))
+                .map(|o| glimpse_platform::NativeMenuItem::action(&o.label, o.value == selected))
                 .collect();
             if let Some(idx) = native_platform().show_popup_menu(self.raw_hwnd, &menu_items)
                 && let Some(chosen) = options.get(idx)
@@ -1631,9 +1674,9 @@ impl GlimpseViewer {
                 self.dispatch_event(target, is_embedded, window, cx);
                 return;
             }
-            // If native popup was unsupported (e.g. non-Windows), fall through cleanly to cycling
-            // or GPUI popover so the control remains 100% usable.
-            #[cfg(target_os = "windows")]
+            // On Windows/macOS where the native popup handles dismissal directly, stop here
+            // instead of flashing an occluded GPUI popover beneath the native child view.
+            #[cfg(any(target_os = "windows", target_os = "macos"))]
             return;
         }
 
@@ -2843,8 +2886,37 @@ pub fn build_host_basic_fields(path: &Path) -> Vec<InspectorField> {
     fields
 }
 
+/// Detects multi-frame GIF, APNG, and animated WebP payloads and registers a native
+/// GPU `AnimatedRasterState` (zero WebView, zero overhead for single-frame images).
+fn maybe_prepare_animated_raster(
+    key: &str,
+    format: ImageFormatKind,
+    bytes: &[u8],
+    surface: &mut ViewSurfaceState,
+    cx: &App,
+) {
+    if surface.animated_rasters.contains_key(key) {
+        return;
+    }
+    let decoded = match format {
+        ImageFormatKind::Png => decode_apng_render_image(bytes),
+        ImageFormatKind::Gif | ImageFormatKind::Webp => {
+            Image::from_bytes(to_gpui_image_format(format), bytes.to_vec())
+                .to_image_data(cx.svg_renderer())
+                .ok()
+                .filter(|render_img| render_img.frame_count() > 1)
+        }
+        _ => None,
+    };
+    if let Some(render_img) = decoded {
+        surface
+            .animated_rasters
+            .insert(key.to_string(), AnimatedRasterState::new(render_img));
+    }
+}
+
 fn prepare_media_source(
-    svg_key: &str,
+    media_key: &str,
     source: &MediaSource,
     view: &PluginView,
     surface: &mut ViewSurfaceState,
@@ -2858,18 +2930,21 @@ fn prepare_media_source(
                 if *format == ImageFormatKind::Svg {
                     surface
                         .svg_sources
-                        .insert(svg_key.to_string(), bytes.clone());
+                        .insert(media_key.to_string(), bytes.clone());
                     if let Ok(parsed) = cx.svg_renderer().parse_svg(bytes) {
                         surface
                             .parsed_svgs
-                            .insert(svg_key.to_string(), (Arc::new(parsed), 0));
+                            .insert(media_key.to_string(), (Arc::new(parsed), 0));
                     }
-                } else if !surface.blob_images.contains_key(blob_id) {
-                    let img = Arc::new(Image::from_bytes(
-                        to_gpui_image_format(*format),
-                        bytes.clone(),
-                    ));
-                    surface.blob_images.insert(blob_id.clone(), img);
+                } else {
+                    maybe_prepare_animated_raster(media_key, *format, bytes, surface, cx);
+                    if !surface.blob_images.contains_key(blob_id) {
+                        let img = Arc::new(Image::from_bytes(
+                            to_gpui_image_format(*format),
+                            bytes.clone(),
+                        ));
+                        surface.blob_images.insert(blob_id.clone(), img);
+                    }
                 }
             }
         }
@@ -2878,9 +2953,9 @@ fn prepare_media_source(
             if let Ok(parsed) = cx.svg_renderer().parse_svg(&bytes) {
                 surface
                     .parsed_svgs
-                    .insert(svg_key.to_string(), (Arc::new(parsed), 0));
+                    .insert(media_key.to_string(), (Arc::new(parsed), 0));
             }
-            surface.svg_sources.insert(svg_key.to_string(), bytes);
+            surface.svg_sources.insert(media_key.to_string(), bytes);
         }
         MediaSource::FilePath { path } => {
             if !surface.file_images.contains_key(path) {
@@ -2899,10 +2974,11 @@ fn prepare_media_source(
                         if let Ok(parsed) = cx.svg_renderer().parse_svg(&bytes) {
                             surface
                                 .parsed_svgs
-                                .insert(svg_key.to_string(), (Arc::new(parsed), 0));
+                                .insert(media_key.to_string(), (Arc::new(parsed), 0));
                         }
-                        surface.svg_sources.insert(svg_key.to_string(), bytes);
+                        surface.svg_sources.insert(media_key.to_string(), bytes);
                     } else {
+                        maybe_prepare_animated_raster(media_key, fmt, &bytes, surface, cx);
                         let img = Arc::new(Image::from_bytes(to_gpui_image_format(fmt), bytes));
                         surface.file_images.insert(path.clone(), (img, w, h));
                     }

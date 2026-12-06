@@ -1442,19 +1442,31 @@ fn resolve_media_surface<'a>(
     source: &MediaSource,
     env: &'a UiRenderEnv<'a>,
 ) -> (Option<PreparedMediaSurface<'a>>, Option<u32>, Option<u32>) {
-    // 1. Transformed raster GPU RenderImage takes top precedence when rotated/flipped.
-    if let Some((render_img, _)) = env.surface.transformed_rasters.get(media_id) {
+    // 1. Native multi-frame animated GIF/APNG/WebP (already carries any active D4 transform).
+    if let Some(anim) = env.surface.animated_rasters.get(media_id) {
         return (
-            Some(PreparedMediaSurface::RenderedSvg(render_img)),
+            Some(PreparedMediaSurface::Rendered(
+                &anim.active,
+                anim.frame_index,
+            )),
             None,
             None,
         );
     }
 
-    // 2. Dynamically rasterized pure-Rust SVG takes precedence when present for this node/blob.
+    // 2. Transformed static raster GPU RenderImage takes precedence when rotated/flipped.
+    if let Some((render_img, _)) = env.surface.transformed_rasters.get(media_id) {
+        return (
+            Some(PreparedMediaSurface::Rendered(render_img, 0)),
+            None,
+            None,
+        );
+    }
+
+    // 3. Dynamically rasterized pure-Rust SVG takes precedence when present for this node/blob.
     if let Some((render_img, _)) = env.surface.rendered_svgs.get(media_id) {
         return (
-            Some(PreparedMediaSurface::RenderedSvg(render_img)),
+            Some(PreparedMediaSurface::Rendered(render_img, 0)),
             None,
             None,
         );
@@ -1462,9 +1474,19 @@ fn resolve_media_surface<'a>(
 
     match source {
         MediaSource::Blob { blob_id, .. } => {
+            if let Some(anim) = env.surface.animated_rasters.get(blob_id) {
+                return (
+                    Some(PreparedMediaSurface::Rendered(
+                        &anim.active,
+                        anim.frame_index,
+                    )),
+                    None,
+                    None,
+                );
+            }
             if let Some((render_img, _)) = env.surface.rendered_svgs.get(blob_id) {
                 return (
-                    Some(PreparedMediaSurface::RenderedSvg(render_img)),
+                    Some(PreparedMediaSurface::Rendered(render_img, 0)),
                     None,
                     None,
                 );
@@ -1475,6 +1497,17 @@ fn resolve_media_surface<'a>(
             (None, None, None)
         }
         MediaSource::FilePath { path } => {
+            if let Some(anim) = env.surface.animated_rasters.get(path) {
+                let dims = env.surface.file_images.get(path).map(|(_, w, h)| (*w, *h));
+                return (
+                    Some(PreparedMediaSurface::Rendered(
+                        &anim.active,
+                        anim.frame_index,
+                    )),
+                    dims.map(|d| d.0),
+                    dims.map(|d| d.1),
+                );
+            }
             if let Some((img, w, h)) = env.surface.file_images.get(path) {
                 (Some(PreparedMediaSurface::Raster(img)), Some(*w), Some(*h))
             } else {
@@ -1482,9 +1515,20 @@ fn resolve_media_surface<'a>(
             }
         }
         MediaSource::RemoteUrl { url } => {
+            if let Some(anim) = env.surface.animated_rasters.get(url) {
+                let dims = env.surface.remote_images.get(url).map(|(_, w, h)| (*w, *h));
+                return (
+                    Some(PreparedMediaSurface::Rendered(
+                        &anim.active,
+                        anim.frame_index,
+                    )),
+                    dims.map(|d| d.0),
+                    dims.map(|d| d.1),
+                );
+            }
             if let Some((render_img, _)) = env.surface.rendered_svgs.get(url) {
                 return (
-                    Some(PreparedMediaSurface::RenderedSvg(render_img)),
+                    Some(PreparedMediaSurface::Rendered(render_img, 0)),
                     None,
                     None,
                 );

@@ -178,6 +178,7 @@ impl PluginManagerWindow {
 
         let raw_hwnd = extract_raw_window_handle(window);
         native_platform().configure_standard_window(raw_hwnd, dark_mode);
+        native_platform().focus_standard_window(raw_hwnd);
 
         let s = locale.strings();
         window.set_window_title(&format!("Glimpse — {}", s.pm_window_title));
