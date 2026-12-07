@@ -33,6 +33,10 @@ use crate::{
     islands::{
         IslandPane, island_canvas_bg, island_card, island_panel_header, render_island_workspace,
     },
+    settings_view::{
+        KeyRecordOutcome, SettingsCallbacks, SettingsState, broadcast_reload_config,
+        render_settings_panel,
+    },
     ui_runtime::active_accent_colors,
     viewer_lifecycle::resolve_theme_mode,
 };
@@ -140,6 +144,7 @@ struct DisplayPluginRow {
 /// Launched via `glimpse-viewer --plugins` in its own process so it appears in the taskbar,
 /// can be minimized, never interferes with Spacebar previews, and frees 100% RAM on close.
 pub struct PluginManagerWindow {
+    focus_handle: FocusHandle,
     raw_hwnd: isize,
     locale: Locale,
     theme_pref: ThemePreference,
@@ -154,6 +159,9 @@ pub struct PluginManagerWindow {
     catalog_error: Option<String>,
     busy_plugins: HashSet<String>,
     batch_progress: Option<BatchProgress>,
+    hidden_for_background: bool,
+    background_had_error: bool,
+    settings: SettingsState,
     status_notice: Option<String>,
     list_scroll_handle: ScrollHandle,
     async_tx: mpsc::Sender<ManagerAsyncResult>,
@@ -176,6 +184,7 @@ impl PluginManagerWindow {
         Theme::change(resolved_mode, Some(window), cx);
         let dark_mode = resolved_mode.is_dark();
 
+        let focus_handle = cx.focus_handle();
         let raw_hwnd = extract_raw_window_handle(window);
         native_platform().configure_standard_window(raw_hwnd, dark_mode);
         native_platform().focus_standard_window(raw_hwnd);
@@ -216,10 +225,20 @@ impl PluginManagerWindow {
             }
         });
 
+        // Intercept OS window close (Alt+F4 / taskbar close): hide into background when installs
+        // or updates are still running so downloads never get aborted mid-flight.
+        let close_entity = cx.entity().downgrade();
+        window.on_window_should_close(cx, move |_window, cx| {
+            close_entity
+                .update(cx, |this, cx| this.request_close(cx))
+                .unwrap_or(true)
+        });
+
         let (async_tx, async_rx) = mpsc::channel();
         let installed = load_installed_sorted();
 
         let mut mgr = Self {
+            focus_handle,
             raw_hwnd,
             locale,
             theme_pref,
@@ -234,6 +253,9 @@ impl PluginManagerWindow {
             catalog_error: None,
             busy_plugins: HashSet::new(),
             batch_progress: None,
+            hidden_for_background: false,
+            background_had_error: false,
+            settings: SettingsState::load(),
             status_notice: None,
             list_scroll_handle: ScrollHandle::new(),
             async_tx,
@@ -284,6 +306,33 @@ impl PluginManagerWindow {
         self.batch_progress.is_some()
     }
 
+    fn has_active_tasks(&self) -> bool {
+        !self.busy_plugins.is_empty() || self.batch_progress.is_some()
+    }
+
+    /// Handles close requests from both the custom `×` button and OS window close.
+    /// Returns `true` when safe to quit immediately, or `false` after hiding to background so
+    /// active plugin downloads/installs finish cleanly without interruption.
+    fn request_close(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.has_active_tasks() {
+            cx.quit();
+            return true;
+        }
+        self.hidden_for_background = true;
+        self.background_had_error = false;
+        native_platform().hide_standard_window(self.raw_hwnd);
+        let s = self.locale.strings();
+        let _ = send_message(
+            &daemon_endpoint(),
+            &DaemonCommand::Notify {
+                title: "Glimpse".to_string(),
+                body: s.pm_bg_install_running.to_string(),
+                open_plugin_manager: true,
+            },
+        );
+        false
+    }
+
     fn handle_ipc_command(
         &mut self,
         cmd: DaemonCommand,
@@ -292,7 +341,11 @@ impl PluginManagerWindow {
     ) -> bool {
         match cmd {
             DaemonCommand::OpenPluginManager { tab, query } => {
+                self.hidden_for_background = false;
                 self.active_tab = tab;
+                if tab == PluginManagerTab::Settings {
+                    self.settings.refresh_from_disk();
+                }
                 if let Some(q) = query {
                     let trimmed = q.trim().to_string();
                     self.search_query = trimmed.clone();
@@ -312,6 +365,7 @@ impl PluginManagerWindow {
                 true
             }
             DaemonCommand::SetLocale { tag } => {
+                self.settings.language_override = tag.clone();
                 self.locale = match tag.as_deref().and_then(Locale::from_tag) {
                     Some(loc) => loc,
                     None => Locale::detect_system(),
@@ -367,6 +421,7 @@ impl PluginManagerWindow {
     }
 
     fn poll_async_results(&mut self, cx: &mut Context<Self>) {
+        let was_busy = self.has_active_tasks();
         let mut changed = false;
         while let Ok(msg) = self.async_rx.try_recv() {
             changed = true;
@@ -413,6 +468,7 @@ impl PluginManagerWindow {
                             });
                         }
                         Err(err) => {
+                            self.background_had_error = true;
                             self.status_notice = Some(format!("{} {err}", s.pm_toast_failed));
                         }
                     }
@@ -437,12 +493,35 @@ impl PluginManagerWindow {
                         };
                         self.status_notice = Some(format!("{label} ({installed_count})"));
                     } else {
+                        self.background_had_error = true;
                         self.status_notice =
                             Some(format!("{} {}", s.pm_toast_failed, errors.join("; ")));
                     }
                 }
             }
         }
+
+        // If the window was hidden to finish installs in the background and all tasks just ended,
+        // send a completion notification and exit cleanly so zero background RAM stays allocated.
+        if was_busy && !self.has_active_tasks() && self.hidden_for_background {
+            let s = self.locale.strings();
+            let body = if self.background_had_error {
+                s.pm_bg_install_partial_body
+            } else {
+                s.pm_bg_install_done_body
+            };
+            let _ = send_message(
+                &daemon_endpoint(),
+                &DaemonCommand::Notify {
+                    title: s.pm_bg_install_done_title.to_string(),
+                    body: body.to_string(),
+                    open_plugin_manager: self.background_had_error,
+                },
+            );
+            cx.quit();
+            return;
+        }
+
         if changed {
             cx.notify();
         }
@@ -707,14 +786,17 @@ impl PluginManagerWindow {
             .items_center()
             .gap(px(6.0))
             .flex_shrink_0()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+
+        if self.active_tab != PluginManagerTab::Settings {
+            actions = actions.child(
                 div()
                     .w(px(220.0))
                     .child(Input::new(&self.search_input).small()),
             );
+        }
 
-        if update_count > 0 {
+        if update_count > 0 && self.active_tab != PluginManagerTab::Settings {
             let label = if let Some(bp) = self.batch_progress.as_ref().filter(|b| !b.is_core_pack) {
                 format!(
                     "{} ({}/{}) · {}",
@@ -739,42 +821,46 @@ impl PluginManagerWindow {
             );
         }
 
+        if self.active_tab != PluginManagerTab::Settings {
+            actions = actions
+                .child(
+                    Button::new("pm-btn-check")
+                        .with_variant(ButtonVariant::Ghost)
+                        .compact()
+                        .icon(LucideIcon::RefreshCw)
+                        .label(if self.loading_catalog {
+                            s.pm_btn_checking
+                        } else {
+                            s.pm_btn_check_updates
+                        })
+                        .disabled(self.loading_catalog)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.refresh_catalog(true, cx);
+                        })),
+                )
+                .child(
+                    Button::new("pm-btn-open-dir")
+                        .with_variant(ButtonVariant::Ghost)
+                        .compact()
+                        .icon(LucideIcon::FolderOpen)
+                        .tooltip(s.pm_btn_open_folder)
+                        .on_click(cx.listener(|_, _, _, _| {
+                            let dir = default_plugins_dir();
+                            let _ = fs::create_dir_all(&dir);
+                            let _ = native_platform().open_with_default(&dir);
+                        })),
+                )
+                .child(
+                    div()
+                        .w(px(1.0))
+                        .h(px(16.0))
+                        .mx(px(2.0))
+                        .bg(border)
+                        .flex_shrink_0(),
+                );
+        }
+
         actions = actions
-            .child(
-                Button::new("pm-btn-check")
-                    .with_variant(ButtonVariant::Ghost)
-                    .compact()
-                    .icon(LucideIcon::RefreshCw)
-                    .label(if self.loading_catalog {
-                        s.pm_btn_checking
-                    } else {
-                        s.pm_btn_check_updates
-                    })
-                    .disabled(self.loading_catalog)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.refresh_catalog(true, cx);
-                    })),
-            )
-            .child(
-                Button::new("pm-btn-open-dir")
-                    .with_variant(ButtonVariant::Ghost)
-                    .compact()
-                    .icon(LucideIcon::FolderOpen)
-                    .tooltip(s.pm_btn_open_folder)
-                    .on_click(cx.listener(|_, _, _, _| {
-                        let dir = default_plugins_dir();
-                        let _ = fs::create_dir_all(&dir);
-                        let _ = native_platform().open_with_default(&dir);
-                    })),
-            )
-            .child(
-                div()
-                    .w(px(1.0))
-                    .h(px(16.0))
-                    .mx(px(2.0))
-                    .bg(border)
-                    .flex_shrink_0(),
-            )
             .child(
                 Button::new("pm-win-min")
                     .with_variant(ButtonVariant::Ghost)
@@ -804,8 +890,8 @@ impl PluginManagerWindow {
                     .compact()
                     .icon(LucideIcon::X)
                     .tooltip(s.tip_close)
-                    .on_click(cx.listener(|_, _, _, cx| {
-                        cx.quit();
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.request_close(cx);
                     })),
             );
 
@@ -875,6 +961,12 @@ impl PluginManagerWindow {
                 .when(!active, |d| d.hover(move |st| st.bg(hover_bg)))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.active_tab = tab;
+                    if tab == PluginManagerTab::Settings {
+                        this.settings.refresh_from_disk();
+                    } else {
+                        this.settings.recording_slot = None;
+                        this.settings.validation_error = None;
+                    }
                     this.list_scroll_handle.set_offset(point(px(0.0), px(0.0)));
                     cx.notify();
                 }))
@@ -947,9 +1039,22 @@ impl PluginManagerWindow {
                 market_count,
                 false,
                 cx,
+            ))
+            .child(div().w_full().h(px(1.0)).my_1().bg(border))
+            .child(nav_item(
+                "pm-nav-settings",
+                PluginManagerTab::Settings,
+                LucideIcon::Settings,
+                s.pm_tab_settings,
+                0,
+                false,
+                cx,
             ));
 
-        if self.active_tab != PluginManagerTab::Updates {
+        if !matches!(
+            self.active_tab,
+            PluginManagerTab::Updates | PluginManagerTab::Settings
+        ) {
             nav_group = nav_group.child(div().w_full().h(px(1.0)).my_2().bg(border));
             for cat in CategoryFilter::ALL {
                 let active = self.category == cat;
@@ -1136,6 +1241,7 @@ impl PluginManagerWindow {
                 PluginManagerTab::Installed => row.installed_version.is_some(),
                 PluginManagerTab::Updates => row.has_update,
                 PluginManagerTab::Marketplace => true,
+                PluginManagerTab::Settings => false,
             })
             .filter(|row| {
                 self.active_tab == PluginManagerTab::Updates
@@ -1159,6 +1265,7 @@ impl PluginManagerWindow {
             PluginManagerTab::Installed => s.pm_tab_installed,
             PluginManagerTab::Updates => s.pm_tab_updates,
             PluginManagerTab::Marketplace => s.pm_tab_marketplace,
+            PluginManagerTab::Settings => s.pm_tab_settings,
         };
 
         let panel_hdr = island_panel_header(cx).child(
@@ -1242,6 +1349,7 @@ impl PluginManagerWindow {
                     PluginManagerTab::Installed => s.pm_empty_installed,
                     PluginManagerTab::Updates => s.pm_empty_updates,
                     PluginManagerTab::Marketplace => s.pm_empty_marketplace,
+                    PluginManagerTab::Settings => "",
                 }
             };
             let core_banner = if self.active_tab == PluginManagerTab::Installed && q.is_empty() {
@@ -1607,6 +1715,145 @@ impl PluginManagerWindow {
             .child(body_content)
             .into_any_element()
     }
+
+    fn render_settings_tab(&self, cx: &mut Context<Self>) -> AnyElement {
+        let s = self.locale.strings();
+        let fg = cx.theme().foreground;
+        let panel_hdr = island_panel_header(cx).child(
+            div()
+                .text_size(px(12.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(fg)
+                .child(s.pm_tab_settings),
+        );
+
+        let e_auto = cx.entity().clone();
+        let e_theme = cx.entity().clone();
+        let e_lang = cx.entity().clone();
+        let e_rec = cx.entity().clone();
+        let e_clr = cx.entity().clone();
+        let e_rst = cx.entity().clone();
+        let e_rst_all = cx.entity().clone();
+
+        let body = render_settings_panel(
+            &self.settings,
+            self.locale,
+            self.theme_pref,
+            self.dark_mode,
+            SettingsCallbacks {
+                on_toggle_autostart: Box::new(move |_, cx| {
+                    e_auto.update(cx, |this, cx| {
+                        let next = !this.settings.autostart;
+                        let s = this.locale.strings();
+                        match native_platform().set_autostart(next) {
+                            Ok(()) => {
+                                this.settings.autostart = next;
+                                this.status_notice = Some(s.toast_saved.to_string());
+                            }
+                            Err(err) => {
+                                this.status_notice = Some(format!("{} {err}", s.toast_save_failed));
+                            }
+                        }
+                        cx.notify();
+                    });
+                }),
+                on_set_theme: Box::new(move |mode, window, cx| {
+                    e_theme.update(cx, |this, cx| {
+                        let mut cfg = AppConfig::load();
+                        cfg.theme = mode;
+                        let s = this.locale.strings();
+                        if let Err(err) = cfg.save() {
+                            this.status_notice = Some(format!("{} {err}", s.toast_save_failed));
+                        } else {
+                            this.theme_pref = mode;
+                            let resolved = resolve_theme_mode(mode, window.appearance());
+                            this.dark_mode = resolved.is_dark();
+                            Theme::change(resolved, Some(window), cx);
+                            native_platform().set_overlay_dark_mode(this.raw_hwnd, this.dark_mode);
+                            let cmd = DaemonCommand::SetTheme { mode };
+                            let _ = send_message(&viewer_endpoint(), &cmd);
+                            broadcast_reload_config();
+                            this.status_notice = Some(s.toast_saved.to_string());
+                        }
+                        cx.notify();
+                    });
+                }),
+                on_set_language: Box::new(move |tag, window, cx| {
+                    e_lang.update(cx, |this, cx| {
+                        let mut cfg = AppConfig::load();
+                        cfg.language = tag.clone();
+                        let s_prev = this.locale.strings();
+                        if let Err(err) = cfg.save() {
+                            this.status_notice =
+                                Some(format!("{} {err}", s_prev.toast_save_failed));
+                        } else {
+                            this.settings.language_override = tag.clone();
+                            this.locale = match tag.as_deref().and_then(Locale::from_tag) {
+                                Some(loc) => loc,
+                                None => Locale::detect_system(),
+                            };
+                            let s = this.locale.strings();
+                            window.set_window_title(&format!("Glimpse — {}", s.pm_window_title));
+                            this.search_input.update(cx, |input, cx| {
+                                input.set_placeholder(s.pm_search_placeholder, window, cx);
+                            });
+                            let cmd = DaemonCommand::SetLocale { tag };
+                            let _ = send_message(&viewer_endpoint(), &cmd);
+                            broadcast_reload_config();
+                            this.status_notice = Some(s.toast_saved.to_string());
+                        }
+                        cx.notify();
+                    });
+                }),
+                on_start_record: Box::new(move |slot, window, cx| {
+                    e_rec.update(cx, |this, cx| {
+                        if this.settings.recording_slot == Some(slot) {
+                            this.settings.recording_slot = None;
+                        } else {
+                            this.settings.recording_slot = Some(slot);
+                            window.focus(&this.focus_handle, cx);
+                        }
+                        this.settings.validation_error = None;
+                        cx.notify();
+                    });
+                }),
+                on_clear_global: Box::new(move |_, cx| {
+                    e_clr.update(cx, |this, cx| {
+                        let s = this.locale.strings();
+                        this.status_notice = this.settings.clear_global_hotkey(s);
+                        cx.notify();
+                    });
+                }),
+                on_reset_slot: Box::new(move |slot, _, cx| {
+                    e_rst.update(cx, |this, cx| {
+                        let s = this.locale.strings();
+                        this.status_notice = this.settings.reset_slot(slot, s);
+                        cx.notify();
+                    });
+                }),
+                on_reset_all: Box::new(move |_, cx| {
+                    e_rst_all.update(cx, |this, cx| {
+                        let s = this.locale.strings();
+                        this.status_notice = this.settings.reset_all_hotkeys(s);
+                        cx.notify();
+                    });
+                }),
+            },
+            cx,
+        );
+
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .size_full()
+            .min_w(px(0.0))
+            .min_h(px(0.0))
+            .overflow_hidden()
+            .child(panel_hdr)
+            .child(body)
+            .into_any_element()
+    }
 }
 
 impl Render for PluginManagerWindow {
@@ -1614,7 +1861,11 @@ impl Render for PluginManagerWindow {
         let all_rows = self.build_merged_rows();
         let header = self.render_header(window, cx);
         let sidebar = self.render_sidebar(&all_rows, cx);
-        let content = self.render_plugin_list(&all_rows, cx);
+        let content = if self.active_tab == PluginManagerTab::Settings {
+            self.render_settings_tab(cx)
+        } else {
+            self.render_plugin_list(&all_rows, cx)
+        };
 
         let workspace = render_island_workspace(
             vec![
@@ -1628,6 +1879,23 @@ impl Render for PluginManagerWindow {
 
         let mut root = div()
             .id("glimpse-plugin-manager-root")
+            .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                if this.active_tab == PluginManagerTab::Settings
+                    && this.settings.recording_slot.is_some()
+                {
+                    let s = this.locale.strings();
+                    if let KeyRecordOutcome::Updated { notice } =
+                        this.settings.handle_key_down(ev, s)
+                    {
+                        if let Some(msg) = notice {
+                            this.status_notice = Some(msg);
+                        }
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                }
+            }))
             .relative()
             .flex()
             .flex_col()

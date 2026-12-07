@@ -1,6 +1,15 @@
-use std::{fs, path::PathBuf};
+use std::{
+    fs::{self, File},
+    io::{self, Write},
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
+};
 
 use serde::{Deserialize, Serialize};
+
+use crate::hotkeys::HotkeyConfig;
+
+static ATOMIC_WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Persisted UI color theme preference (`system` follows the host OS Light/Dark mode).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -35,6 +44,9 @@ pub struct AppConfig {
     /// Optional custom plugin marketplace `index.json` URL override.
     #[serde(default)]
     pub plugin_registry_url: Option<String>,
+    /// Customizable global preview trigger & viewer keyboard shortcuts.
+    #[serde(default)]
+    pub hotkeys: HotkeyConfig,
 }
 
 const fn default_idle_exit_secs() -> u64 {
@@ -58,17 +70,18 @@ impl Default for AppConfig {
             preloader_capacity: default_preloader_capacity(),
             auto_check_updates: default_auto_check_updates(),
             plugin_registry_url: None,
+            hotkeys: HotkeyConfig::default(),
         }
     }
 }
 
 impl AppConfig {
-    /// Returns the per-user Glimpse config file path (`config.toml`).
-    pub fn config_path() -> PathBuf {
+    /// Returns the single per-user Glimpse configuration directory managed exclusively by the host.
+    pub fn config_dir() -> PathBuf {
         #[cfg(target_os = "windows")]
         {
             if let Ok(appdata) = std::env::var("APPDATA") {
-                return PathBuf::from(appdata).join("Glimpse").join("config.toml");
+                return PathBuf::from(appdata).join("Glimpse");
             }
         }
         #[cfg(target_os = "macos")]
@@ -77,17 +90,18 @@ impl AppConfig {
                 return PathBuf::from(home)
                     .join("Library")
                     .join("Application Support")
-                    .join("Glimpse")
-                    .join("config.toml");
+                    .join("Glimpse");
             }
         }
         if let Ok(home) = std::env::var("HOME") {
-            return PathBuf::from(home)
-                .join(".config")
-                .join("glimpse")
-                .join("config.toml");
+            return PathBuf::from(home).join(".config").join("glimpse");
         }
-        std::env::temp_dir().join("glimpse").join("config.toml")
+        std::env::temp_dir().join("glimpse")
+    }
+
+    /// Returns the per-user Glimpse core config file path (`config.toml`).
+    pub fn config_path() -> PathBuf {
+        Self::config_dir().join("config.toml")
     }
 
     /// Loads persisted configuration from disk, falling back cleanly to defaults.
@@ -100,13 +114,62 @@ impl AppConfig {
     }
 
     /// Saves configuration to disk atomically (creating parent directories as needed).
-    pub fn save(&self) -> std::io::Result<()> {
-        let path = Self::config_path();
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
+    pub fn save(&self) -> io::Result<()> {
+        write_toml_atomic(&Self::config_path(), self)
+    }
+}
+
+/// Atomically serializes `value` as pretty TOML and replaces `path` via a sibling temp file.
+pub(crate) fn write_toml_atomic<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let body = toml::to_string_pretty(value)
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+
+    let seq = ATOMIC_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("glimpse");
+    let tmp_path = path.with_file_name(format!(".{file_name}.{}.{seq}.tmp", std::process::id()));
+
+    let write_res = (|| -> io::Result<()> {
+        let mut f = File::create(&tmp_path)?;
+        f.write_all(body.as_bytes())?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    match fs::rename(&tmp_path, path) {
+        Ok(()) => Ok(()),
+        Err(rename_err) => {
+            // Windows `MoveFile` may refuse overwrite when destination exists; fallback safely.
+            #[cfg(target_os = "windows")]
+            {
+                let _ = fs::remove_file(path);
+                if fs::rename(&tmp_path, path).is_ok() {
+                    return Ok(());
+                }
+            }
+            let _ = fs::remove_file(&tmp_path);
+            Err(rename_err)
         }
-        let body = toml::to_string_pretty(self)
-            .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
-        fs::write(&path, body)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deserializes_partial_config_with_default_hotkeys() {
+        let cfg: AppConfig = toml::from_str("theme = \"dark\"\n").unwrap();
+        assert_eq!(cfg.theme, ThemePreference::Dark);
+        assert_eq!(cfg.hotkeys, HotkeyConfig::default());
     }
 }

@@ -1,4 +1,9 @@
-use std::{collections::HashMap, fs::File, io::Read, path::PathBuf};
+use std::{
+    collections::{BTreeMap, HashMap},
+    fs::File,
+    io::Read,
+    path::PathBuf,
+};
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -1074,6 +1079,17 @@ pub enum UiNode {
         empty_message: Option<String>,
         on_sort: Option<EventTarget>,
     },
+    /// Format-blind editorial rich table with proportional column alignment, strict internal
+    /// horizontal scrolling, and an optional hover-revealed full-window expand modal.
+    RichTable {
+        id: String,
+        headers: Vec<Vec<InlineSpan>>,
+        rows: Vec<Vec<Vec<InlineSpan>>>,
+        #[serde(default)]
+        alignments: Vec<TableAlignment>,
+        #[serde(default = "default_true")]
+        expandable: bool,
+    },
     MediaStage {
         id: String,
         source: MediaSource,
@@ -1449,6 +1465,11 @@ pub struct PluginView {
     /// Binary attachments keyed by `blob_id`; detached into zero-copy sidecar frames over C-ABI/IPC.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub blobs: HashMap<String, Vec<u8>>,
+    /// Declarative host-governed preference updates scoped strictly to [`Self::plugin_id`]
+    /// (`Some(v)` sets a key, `None` deletes it). Validated and persisted by the host into
+    /// `plugin_prefs.toml`; plugins never write preferences to disk directly.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub persist_prefs: BTreeMap<String, Option<String>>,
 }
 
 impl PluginView {
@@ -1469,7 +1490,14 @@ impl PluginView {
             redirect_path: None,
             default_copy: None,
             blobs: HashMap::new(),
+            persist_prefs: BTreeMap::new(),
         }
+    }
+
+    /// Records a declarative preference update for the host to validate and persist into
+    /// `plugin_prefs.toml` under this view's `plugin_id` namespace.
+    pub fn set_persisted_pref(&mut self, key: impl Into<String>, value: Option<String>) {
+        self.persist_prefs.insert(key.into(), value);
     }
 
     /// Populates omitted `NativeSurface::plugin_path` fields across `body` and `left_sidebar`.
@@ -1833,5 +1861,41 @@ mod tests {
         let raw = serde_json::to_string(&snap).unwrap();
         let back: SurfaceStateSnapshot = serde_json::from_str(&raw).unwrap();
         assert_eq!(back, snap);
+    }
+
+    #[test]
+    fn roundtrips_rich_table_and_persist_prefs() {
+        let table = UiNode::RichTable {
+            id: "tbl-1".into(),
+            headers: vec![vec![InlineSpan::Bold { text: "Col".into() }]],
+            rows: vec![vec![vec![InlineSpan::Plain { text: "Val".into() }]]],
+            alignments: vec![TableAlignment::Center],
+            expandable: true,
+        };
+        let mut view = PluginView::new("dev.glimpse.html", "demo.html", table);
+        view.set_persisted_pref("mode", Some("webview".into()));
+
+        let json = serde_json::to_string(&view).unwrap();
+        let back: PluginView = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            back.persist_prefs.get("mode").and_then(|v| v.as_deref()),
+            Some("webview")
+        );
+        match back.body {
+            UiNode::RichTable {
+                id,
+                headers,
+                rows,
+                alignments,
+                expandable,
+            } => {
+                assert_eq!(id, "tbl-1");
+                assert_eq!(headers.len(), 1);
+                assert_eq!(rows.len(), 1);
+                assert_eq!(alignments, vec![TableAlignment::Center]);
+                assert!(expandable);
+            }
+            other => panic!("expected RichTable, got {other:?}"),
+        }
     }
 }

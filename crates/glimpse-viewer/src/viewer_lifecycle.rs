@@ -9,7 +9,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use glimpse_core::{AppConfig, Locale, PreviewCache, ThemePreference, WebFrameSource};
+use glimpse_core::{
+    AppConfig, Locale, PluginPrefsStore, PreviewCache, ThemePreference, WebFrameSource,
+};
 use glimpse_ipc::DaemonCommand;
 use glimpse_platform::{PlatformBridge, native_platform};
 use gpui_kit::{
@@ -61,6 +63,8 @@ impl GlimpseViewer {
         let config = AppConfig::load();
         let locale = Locale::from_config_or_system(&config);
         let theme_pref = config.theme;
+        let hotkeys = config.hotkeys.clone();
+        let plugin_prefs = PluginPrefsStore::load();
         let resolved_mode = resolve_theme_mode(theme_pref, window.appearance());
         Theme::change(resolved_mode, Some(window), cx);
         let dark_mode = resolved_mode.is_dark();
@@ -171,6 +175,8 @@ impl GlimpseViewer {
             locale,
             theme_pref,
             dark_mode,
+            hotkeys,
+            plugin_prefs,
             worker,
             preloader_worker,
             cache,
@@ -198,7 +204,7 @@ impl GlimpseViewer {
             view: None,
             loading_target: None,
             surface: ViewSurfaceState::default(),
-            embedded: None,
+            embedded_stack: Vec::new(),
             search: SearchState {
                 show: false,
                 input: search_input,
@@ -207,6 +213,9 @@ impl GlimpseViewer {
                 matcher: SearchMatcher::default(),
                 match_positions: Vec::new(),
                 active_match: 0,
+                web_total: 0,
+                web_active: 0,
+                web_error: None,
             },
             goto_line: GoToLineState {
                 show: false,
@@ -260,7 +269,7 @@ impl GlimpseViewer {
             .detach();
         }
 
-        // 1. Zero-latency IPC receiver: wakes GPUI in <0.1ms on Spacebar with 0% idle CPU.
+        // 1. Zero-latency IPC receiver: wakes GPUI in <0.1ms on trigger hotkey with 0% idle CPU.
         if let Some(queue) = ipc_queue {
             cx.spawn_in(window, async move |weak_self, cx| {
                 while let Some(cmd) = queue.recv().await {
@@ -334,7 +343,7 @@ impl GlimpseViewer {
                 advanced = true;
             }
         }
-        if let Some(emb) = &mut self.embedded {
+        for emb in &mut self.embedded_stack {
             for anim in emb.surface.animated_rasters.values_mut() {
                 if anim.advance(now) {
                     advanced = true;
@@ -353,7 +362,7 @@ impl GlimpseViewer {
             let w = anim.time_until_next_frame(now);
             min_wait = Some(min_wait.map_or(w, |cur| cur.min(w)));
         }
-        if let Some(emb) = &self.embedded {
+        for emb in &self.embedded_stack {
             for anim in emb.surface.animated_rasters.values() {
                 let w = anim.time_until_next_frame(now);
                 min_wait = Some(min_wait.map_or(w, |cur| cur.min(w)));
@@ -374,7 +383,7 @@ impl GlimpseViewer {
             .virtual_texts
             .values()
             .any(|v| !v.viewport_hl_inflight.is_empty())
-            || self.embedded.as_ref().is_some_and(|e| {
+            || self.embedded_stack.iter().any(|e| {
                 e.surface
                     .virtual_texts
                     .values()
@@ -382,9 +391,9 @@ impl GlimpseViewer {
             });
         let has_pending_remote = self.surface.pending_remote_images > 0
             || self
-                .embedded
-                .as_ref()
-                .is_some_and(|e| e.surface.pending_remote_images > 0);
+                .embedded_stack
+                .iter()
+                .any(|e| e.surface.pending_remote_images > 0);
         let has_webframe = self.active_surface().active_webframe.is_some();
         let has_pending_surface = self
             .active_surface()
@@ -413,7 +422,7 @@ impl GlimpseViewer {
 
         let has_virtual_scroll = !self.surface.virtual_texts.is_empty()
             || !self.surface.scroll_handles.is_empty()
-            || self.embedded.as_ref().is_some_and(|e| {
+            || self.embedded_stack.iter().any(|e| {
                 !e.surface.virtual_texts.is_empty() || !e.surface.scroll_handles.is_empty()
             });
 
@@ -438,15 +447,15 @@ impl GlimpseViewer {
     /// Synchronizes the generic `UiNode::NativeSurface` child container & polls live `SurfaceBinding`
     /// state snapshots. Zero codec/player logic; auto-dispatches `on_fail` or mounts declarative `fallback`.
     pub fn sync_native_surface(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.visible || self.surface.lightbox.is_some() {
+        if !self.visible || self.surface.lightbox.is_some() || self.surface.table_modal.is_some() {
             if self.native_surface.has_live_surface() {
                 self.native_surface.destroy_all();
             }
             return;
         }
 
-        let is_embedded = self.embedded.is_some();
-        let active_surf = self.active_surface();
+        let target = self.active_target();
+        let active_surf = self.surface_for(target);
         let spec = active_surf.active_native_surface.clone();
         let bounds = active_surf.surface_bounds.get();
 
@@ -456,9 +465,9 @@ impl GlimpseViewer {
         {
             if let Some(failed_spec) = spec.as_ref() {
                 if let Some(on_fail) = failed_spec.on_fail.clone() {
-                    self.dispatch_event(on_fail.with_value(&err_msg), is_embedded, window, cx);
+                    self.dispatch_event(on_fail.with_value(&err_msg), target, window, cx);
                 } else {
-                    self.activate_surface_fallback(is_embedded, &failed_spec.id);
+                    self.activate_surface_fallback(target, &failed_spec.id);
                 }
             }
             cx.notify();
@@ -466,7 +475,7 @@ impl GlimpseViewer {
         }
 
         if let Some((surf_id, snap)) = self.native_surface.poll_state(false)
-            && let Some(sf) = self.surface_mut_for(is_embedded)
+            && let Some(sf) = self.surface_mut_for(target)
         {
             let changed = sf.surface_states.get(&surf_id) != Some(&snap);
             if changed {
@@ -477,11 +486,19 @@ impl GlimpseViewer {
     }
 
     /// Synchronizes the optional on-demand child WebView strictly when the active surface contains
-    /// a `UiNode::WebFrame`. Zero WebView process is ever launched for pure GPUI views.
+    /// a `UiNode::WebFrame`. Uses `hide_soft()` on mode switches/modals so returning to WebView
+    /// for the same file is instantaneous (<1 ms, zero reload stall).
     pub fn sync_native_webview(&mut self, window: &Window, cx: &App) {
-        if !self.visible || self.surface.lightbox.is_some() {
+        if !self.visible {
             if self.webview.is_visible() || self.webview.is_pending_reveal() {
-                self.webview.hide();
+                self.webview.hide_and_clear();
+            }
+            return;
+        }
+
+        if self.surface.lightbox.is_some() || self.surface.table_modal.is_some() {
+            if self.webview.is_visible() || self.webview.is_pending_reveal() {
+                self.webview.hide_soft();
             }
             return;
         }
@@ -489,7 +506,7 @@ impl GlimpseViewer {
         let active_surf = self.active_surface();
         let Some(frame) = active_surf.active_webframe.clone() else {
             if self.webview.is_visible() || self.webview.is_pending_reveal() {
-                self.webview.hide();
+                self.webview.hide_soft();
             }
             return;
         };
@@ -543,7 +560,7 @@ impl GlimpseViewer {
             vt.viewport_hl_cache.clear();
             vt.viewport_hl_inflight.clear();
         }
-        if let Some(emb) = &mut self.embedded {
+        for emb in &mut self.embedded_stack {
             for vt in emb.surface.virtual_texts.values_mut() {
                 vt.viewport_hl_cache.clear();
                 vt.viewport_hl_inflight.clear();
@@ -667,6 +684,40 @@ impl GlimpseViewer {
                 cx.notify();
                 true
             }
+            DaemonCommand::ReloadConfig => {
+                let cfg = AppConfig::load();
+                self.hotkeys = cfg.hotkeys.clone();
+                self.plugin_prefs = PluginPrefsStore::load();
+                crate::apply_viewer_hotkeys(cx, &self.hotkeys);
+
+                let next_locale = Locale::from_config_or_system(&cfg);
+                let locale_changed = next_locale != self.locale;
+                if locale_changed {
+                    self.locale = next_locale;
+                    let s = self.locale.strings();
+                    self.search.input.update(cx, |input, cx| {
+                        input.set_placeholder(s.search_placeholder, window, cx);
+                    });
+                    self.goto_line.input.update(cx, |input, cx| {
+                        input.set_placeholder(s.goto_line_placeholder, window, cx);
+                    });
+                }
+
+                let next_theme = cfg.theme;
+                let resolved = resolve_theme_mode(next_theme, window.appearance());
+                let mode_changed = self.dark_mode != resolved.is_dark();
+                self.theme_pref = next_theme;
+                if mode_changed {
+                    self.apply_theme_mode(resolved, window, cx, true);
+                } else if locale_changed {
+                    self.cache.clear();
+                    if self.visible {
+                        self.reload_active_views_for_context(window, cx);
+                    }
+                }
+                cx.notify();
+                true
+            }
             DaemonCommand::SetForegroundContext { in_file_manager } => {
                 self.in_file_manager = in_file_manager;
                 if !self.visible && !self.prefs.pinned {
@@ -692,6 +743,7 @@ impl GlimpseViewer {
                 self.native_surface.destroy_all();
                 self.worker.shutdown();
                 self.preloader_worker.shutdown();
+                self.plugin_prefs = PluginPrefsStore::load();
                 self.cache.clear();
                 if self.visible {
                     self.reload_active_views_for_context(window, cx);
@@ -704,13 +756,13 @@ impl GlimpseViewer {
                 }
                 true
             }
-            DaemonCommand::RefreshUpdates => true,
+            DaemonCommand::RefreshUpdates | DaemonCommand::Notify { .. } => true,
             DaemonCommand::Quit => {
                 self.native_surface.destroy_all();
                 self.worker.shutdown();
                 self.preloader_worker.shutdown();
                 self.webview.destroy();
-                self.clear_embedded_slot(Some(window), cx);
+                self.truncate_embedded_stack(0, Some(window), cx);
                 self.maintenance_wake.notify();
                 cx.quit();
                 false
@@ -740,7 +792,7 @@ impl GlimpseViewer {
             self.worker.shutdown();
             self.preloader_worker.shutdown();
             self.webview.destroy();
-            self.clear_embedded_slot(None, cx);
+            self.truncate_embedded_stack(0, None, cx);
             self.cache.clear();
             cx.quit();
             return false;
@@ -778,8 +830,8 @@ impl GlimpseViewer {
 
         self.active_slider = None;
         self.native_surface.reset_view_state();
-        self.webview.hide();
-        self.clear_embedded_slot(Some(window), cx);
+        self.webview.hide_and_clear();
+        self.truncate_embedded_stack(0, Some(window), cx);
         if let Some(pos) = same_dir_index {
             self.current_index = pos;
         } else {
@@ -794,6 +846,9 @@ impl GlimpseViewer {
         self.search.matcher = SearchMatcher::default();
         self.search.match_positions.clear();
         self.search.active_match = 0;
+        self.search.web_total = 0;
+        self.search.web_active = 0;
+        self.search.web_error = None;
         self.search
             .input
             .update(cx, |input, cx| input.set_value("", window, cx));
@@ -831,9 +886,9 @@ impl GlimpseViewer {
 
         self.active_slider = None;
         self.native_surface.destroy_all();
-        self.webview.hide();
+        self.webview.hide_and_clear();
         self.loading_target = None;
-        self.clear_embedded_slot(Some(window), cx);
+        self.truncate_embedded_stack(0, Some(window), cx);
         self.cache.clear();
         self.release_surface_images(window, cx);
         self.surface = ViewSurfaceState::default();
@@ -843,6 +898,9 @@ impl GlimpseViewer {
         self.search.query = String::new();
         self.search.match_positions = Vec::new();
         self.search.active_match = 0;
+        self.search.web_total = 0;
+        self.search.web_active = 0;
+        self.search.web_error = None;
         self.goto_line.show = false;
         self.goto_line
             .input
@@ -883,7 +941,7 @@ impl GlimpseViewer {
             return;
         }
         let mut changed = sync_surface_virtual_texts(&mut self.surface);
-        if let Some(emb) = &mut self.embedded {
+        for emb in &mut self.embedded_stack {
             changed |= sync_surface_virtual_texts(&mut emb.surface);
         }
         if changed {

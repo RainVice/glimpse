@@ -82,6 +82,16 @@ pub enum DaemonCommand {
     ReloadPlugins,
     /// Notifies `glimpse-daemon` that installed plugins changed so tray badge state refreshes.
     RefreshUpdates,
+    /// Reloads `config.toml` (global trigger hotkey, in-viewer shortcuts, theme, locale) live
+    /// without restarting `glimpse-daemon` or `glimpse-viewer`.
+    ReloadConfig,
+    /// Requests `glimpse-daemon` to display a native OS notification tied to the system tray.
+    Notify {
+        title: String,
+        body: String,
+        #[serde(default)]
+        open_plugin_manager: bool,
+    },
     Quit,
 }
 

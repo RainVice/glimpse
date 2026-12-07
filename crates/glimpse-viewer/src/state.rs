@@ -13,8 +13,9 @@ use std::{
 };
 
 use glimpse_core::{
-    EmbeddedTarget, EventTarget, Locale, MediaSource, PluginView, PreviewCache, PreviewErrorInfo,
-    StyledSpan, SurfaceStateSnapshot, ThemePreference, WebFrameSource,
+    EmbeddedTarget, EventTarget, HotkeyConfig, InlineSpan, Locale, MediaSource, PluginPrefsStore,
+    PluginView, PreviewCache, PreviewErrorInfo, StyledSpan, SurfaceStateSnapshot, TableAlignment,
+    ThemePreference, WebFrameSource,
 };
 use gpui_kit::{base::TextSelectionHandle, component::input::InputState, *};
 
@@ -36,6 +37,25 @@ pub const PANE_INSPECTOR: &str = "inspector";
 pub const PRIMARY_WORKER_IDLE_SECS: u64 = 15;
 pub const PRELOADER_WORKER_IDLE_SECS: u64 = 8;
 pub const MAX_VIEWPORT_HL_CACHE_ENTRIES: usize = 512;
+/// Hard ceiling on recursive `EmbeddedPreview` nesting (e.g. Folder -> Archive -> Archive -> File).
+pub const MAX_EMBEDDED_DEPTH: usize = 4;
+
+/// Unified address targeting either the root preview surface or a nested embedded pane at `depth`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SurfaceTarget {
+    Root,
+    Embedded(usize),
+}
+
+impl SurfaceTarget {
+    /// Returns the child depth opened from this target (`Root` -> `0`, `Embedded(d)` -> `d + 1`).
+    pub const fn child_depth(self) -> usize {
+        match self {
+            Self::Root => 0,
+            Self::Embedded(d) => d + 1,
+        }
+    }
+}
 
 /// Reversible text/highlight overlay applied to a `UiNode::VirtualText` node by any external
 /// contributor capability returning `ContributorActionResponse::ReplaceVirtualText`.
@@ -122,6 +142,15 @@ pub struct LightboxState {
     pub stage: ImageStageState,
 }
 
+/// Host-native full-window preview modal for expanded `UiNode::RichTable` cards.
+pub struct TableModalState {
+    pub headers: Vec<Vec<InlineSpan>>,
+    pub rows: Vec<Vec<Vec<InlineSpan>>>,
+    pub alignments: Vec<TableAlignment>,
+    pub h_scroll: ScrollHandle,
+    pub v_scroll: ScrollHandle,
+}
+
 /// A single viewport-highlighted slice paired with its GPUI style runs.
 pub type ViewportHighlightEntry = (ViewportSliceKey, Vec<(Range<usize>, HighlightStyle)>);
 /// Cached rasterized SVG paired with its `(device_w, device_h, canonical_transform_code)` key.
@@ -130,7 +159,7 @@ pub type RenderedSvgEntry = (Arc<RenderImage>, (u32, u32, u8));
 /// Async viewport highlight result returned from `glimpse-worker`'s highlight capability provider.
 pub struct ViewportHighlightResult {
     pub generation: u64,
-    pub is_embedded: bool,
+    pub target: SurfaceTarget,
     pub node_id: String,
     pub entries: Vec<ViewportHighlightEntry>,
 }
@@ -182,6 +211,7 @@ pub struct ViewSurfaceState {
     pub surface_states: HashMap<String, SurfaceStateSnapshot>,
     pub sidebar_open: Option<bool>,
     pub lightbox: Option<LightboxState>,
+    pub table_modal: Option<TableModalState>,
     /// Cached host basic Inspector fields computed once on view load (avoids 60fps disk probing).
     pub host_basic_fields: Vec<glimpse_core::InspectorField>,
 }
@@ -206,9 +236,27 @@ impl EmbeddedSlotState {
             EmbeddedTarget::Path { path } | EmbeddedTarget::TempFile { path, .. } => path,
         }
     }
+
+    pub fn display_label(&self) -> String {
+        if let Some(title) = self.title_override.as_deref()
+            && !title.trim().is_empty()
+        {
+            return title.to_string();
+        }
+        if let Some(v) = &self.view
+            && !v.title.trim().is_empty()
+        {
+            return v.title.clone();
+        }
+        self.target_path()
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| self.target_path().display().to_string())
+    }
 }
 
-/// Interactive in-document search bar & match navigation state.
+/// Interactive in-document search bar & match navigation state (covers both native GPUI surfaces
+/// and live `UiNode::WebFrame` DOM search via injected bridge).
 pub struct SearchState {
     pub show: bool,
     pub input: Entity<InputState>,
@@ -217,6 +265,9 @@ pub struct SearchState {
     pub matcher: SearchMatcher,
     pub match_positions: Vec<usize>,
     pub active_match: usize,
+    pub web_total: usize,
+    pub web_active: usize,
+    pub web_error: Option<String>,
 }
 
 /// Compact inline Go-to-Line (`Ctrl+G` / `Cmd+G`) jump bar state.
@@ -251,7 +302,7 @@ impl Default for ViewerPreferences {
 /// Window-level captured slider drag state so pointer tracking continues seamlessly even when the
 /// user drags outside the 22px slider bar or beyond the preview window bounds.
 pub struct ActiveSliderDrag {
-    pub is_embedded: bool,
+    pub target: SurfaceTarget,
     pub slider_id: String,
     pub bounds: Bounds<Pixels>,
     pub min: f64,
@@ -270,6 +321,8 @@ pub struct GlimpseViewer {
     pub locale: Locale,
     pub theme_pref: ThemePreference,
     pub dark_mode: bool,
+    pub hotkeys: HotkeyConfig,
+    pub plugin_prefs: PluginPrefsStore,
     pub worker: Arc<WorkerClient>,
     pub preloader_worker: Arc<WorkerClient>,
     pub cache: Arc<PreviewCache>,
@@ -300,9 +353,9 @@ pub struct GlimpseViewer {
     pub view: Option<Arc<PluginView>>,
     pub loading_target: Option<(String, u64, bool)>,
 
-    // Generic format-blind surfaces & embedded slot
+    // Generic format-blind surfaces & recursive multi-level embedded preview stack
     pub surface: ViewSurfaceState,
-    pub embedded: Option<EmbeddedSlotState>,
+    pub embedded_stack: Vec<EmbeddedSlotState>,
     pub search: SearchState,
     pub goto_line: GoToLineState,
     pub prefs: ViewerPreferences,
@@ -310,8 +363,8 @@ pub struct GlimpseViewer {
     // Native child surfaces (WebFrame + generic NativeSurface) & background async channels
     pub webview: NativeWebViewHost,
     pub native_surface: NativeSurfaceHost,
-    pub remote_img_tx: Sender<(u64, bool, String, Vec<u8>)>,
-    pub remote_img_rx: Receiver<(u64, bool, String, Vec<u8>)>,
+    pub remote_img_tx: Sender<(u64, SurfaceTarget, String, Vec<u8>)>,
+    pub remote_img_rx: Receiver<(u64, SurfaceTarget, String, Vec<u8>)>,
     pub hl_tx: Sender<ViewportHighlightResult>,
     pub hl_rx: Receiver<ViewportHighlightResult>,
 

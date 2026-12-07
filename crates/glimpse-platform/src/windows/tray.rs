@@ -44,6 +44,7 @@ const MENU_OPEN_PLUGINS: usize = 1002;
 const MENU_QUIT: usize = 1003;
 const MENU_PLUGIN_MANAGER: usize = 1004;
 const MENU_CHECK_UPDATES: usize = 1005;
+const MENU_SETTINGS: usize = 1006;
 const MENU_LANG_SYSTEM: usize = 1010;
 const MENU_LANG_ZH_CN: usize = 1011;
 const MENU_LANG_ZH_TW: usize = 1012;
@@ -347,6 +348,11 @@ unsafe extern "system" fn tray_wnd_proc(
                             updates_only: true,
                         });
                     }
+                    TrayNotificationAction::OpenPluginManager => {
+                        dispatch_tray_command(TrayCommand::OpenPluginManager {
+                            updates_only: false,
+                        });
+                    }
                     TrayNotificationAction::None => {}
                 }
             }
@@ -371,6 +377,7 @@ unsafe extern "system" fn tray_wnd_proc(
                         .unwrap_or(false);
                     Some(TrayCommand::OpenPluginManager { updates_only })
                 }
+                MENU_SETTINGS => Some(TrayCommand::OpenSettings),
                 MENU_CHECK_UPDATES => Some(TrayCommand::CheckForUpdates),
                 MENU_AUTOSTART => Some(TrayCommand::ToggleAutoStart),
                 MENU_OPEN_PLUGINS => Some(TrayCommand::OpenPluginsFolder),
@@ -446,6 +453,7 @@ unsafe fn show_tray_menu(hwnd: HWND) {
         s.tray_plugin_manager.to_string()
     };
     let w_plugin_manager = to_wide(&pm_label);
+    let w_settings = to_wide(s.tray_settings);
 
     let check_label = if badge.checking {
         s.tray_checking_updates
@@ -524,6 +532,9 @@ unsafe fn show_tray_menu(hwnd: HWND) {
         if badge.app_update_version.is_none() && badge.plugin_update_count > 0 {
             let _ = SetMenuDefaultItem(menu, MENU_PLUGIN_MANAGER as u32, 0);
         }
+
+        // Settings & Custom Shortcuts entry
+        let _ = AppendMenuW(menu, MF_STRING, MENU_SETTINGS, PCWSTR(w_settings.as_ptr()));
 
         // Manual Check for Updates
         let check_flags = if badge.checking {

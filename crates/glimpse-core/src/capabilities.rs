@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::{collections::BTreeMap, path::PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -35,6 +35,10 @@ pub struct RenderContext {
     /// Absolute installation directory of the currently invoked plugin (populated by the host).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plugin_dir: Option<String>,
+    /// Host-governed persisted preferences scoped strictly to the currently invoked plugin ID
+    /// (loaded from `plugin_prefs.toml`; plugins never see other plugins' namespaces).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub plugin_prefs: BTreeMap<String, String>,
 }
 
 fn default_locale_tag() -> String {
@@ -47,6 +51,7 @@ impl Default for RenderContext {
             locale: default_locale_tag(),
             dark_mode: false,
             plugin_dir: None,
+            plugin_prefs: BTreeMap::new(),
         }
     }
 }
@@ -57,11 +62,17 @@ impl RenderContext {
             locale: locale.into(),
             dark_mode,
             plugin_dir: None,
+            plugin_prefs: BTreeMap::new(),
         }
     }
 
     pub fn with_plugin_dir(mut self, dir: impl Into<String>) -> Self {
         self.plugin_dir = Some(dir.into());
+        self
+    }
+
+    pub fn with_plugin_prefs(mut self, prefs: BTreeMap<String, String>) -> Self {
+        self.plugin_prefs = prefs;
         self
     }
 }

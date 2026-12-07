@@ -5,8 +5,8 @@ use std::{
 };
 
 use glimpse_core::{
-    ContextMenuItem, EmbeddedTarget, EventTarget, HeaderItem, HostEffect, InspectorField,
-    InspectorSection, StatusAlign, StatusItem, UiNode, UiTone, format_bytes,
+    ContextMenuItem, EmbeddedTarget, EventTarget, HeaderItem, HostEffect, HotkeySlot,
+    InspectorField, InspectorSection, StatusAlign, StatusItem, UiNode, UiTone, format_bytes,
 };
 use glimpse_platform::{NativeMenuItem, PlatformBridge, native_platform};
 use gpui_kit::{
@@ -33,7 +33,7 @@ use crate::{
         render_island_workspace,
     },
     navigation::GridCopyMode,
-    state::{GlimpseViewer, PANE_INSPECTOR, ViewSurfaceState},
+    state::{GlimpseViewer, PANE_INSPECTOR, SurfaceTarget, ViewSurfaceState},
     ui_runtime::{
         RenderEmbeddedFn, UiRenderCallbacks, UiRenderEnv, active_accent_colors,
         active_toggle_variant,
@@ -45,6 +45,7 @@ use crate::{
         islands_primary_variant, map_icon, map_tone,
         media_stage::{MediaStageCallbacks, render_lightbox_overlay},
         render_ui_node,
+        rich_table::render_table_modal_overlay,
         virtual_text::DEFAULT_TEXT_FONT_SIZE,
     },
     viewer_ops::{build_host_basic_fields, open_url_or_path, reveal_in_folder},
@@ -52,23 +53,40 @@ use crate::{
 };
 
 impl GlimpseViewer {
+    fn tip_with_hotkey(&self, base: &str, slot: HotkeySlot) -> String {
+        let label = self.hotkeys.display_for(slot);
+        if label.is_empty() {
+            return base.to_string();
+        }
+        if base.ends_with(')')
+            && let Some((prefix, _)) = base.rsplit_once(" (")
+        {
+            return format!("{prefix} ({label})");
+        }
+        if base.contains(&label) {
+            base.to_string()
+        } else {
+            format!("{base} ({label})")
+        }
+    }
+
     fn render_header(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let s = self.locale.strings();
         let fg = cx.theme().foreground;
         let muted = cx.theme().muted_foreground;
         let border = cx.theme().border.opacity(0.5);
-        let has_embedded = self.embedded.is_some();
-        let is_embedded = self.embedded.as_ref().is_some_and(|e| e.view.is_some());
-        let active_view = self.active_view();
+        let has_embedded = !self.embedded_stack.is_empty();
+        let active_target = self.active_target();
+        let active_view = self.view_for(active_target);
 
         let (title_text, subtitle_text, title_icon) = if let Some(view) = active_view {
-            let title = if is_embedded {
-                self.embedded
-                    .as_ref()
+            let title = match active_target {
+                SurfaceTarget::Embedded(depth) => self
+                    .embedded_stack
+                    .get(depth)
                     .and_then(|e| e.title_override.clone())
-                    .unwrap_or_else(|| view.title.clone())
-            } else {
-                view.title.clone()
+                    .unwrap_or_else(|| view.title.clone()),
+                SurfaceTarget::Root => view.title.clone(),
             };
             (title, view.subtitle.clone(), view.title_icon)
         } else if let Some((name, size, is_dir)) = &self.loading_target {
@@ -114,7 +132,7 @@ impl GlimpseViewer {
             && let Some(sb) = &view.left_sidebar
         {
             let is_open = self
-                .active_surface()
+                .surface_for(active_target)
                 .sidebar_open
                 .unwrap_or(sb.default_open);
             left_controls = left_controls.child(
@@ -139,7 +157,7 @@ impl GlimpseViewer {
                     .icon(IconName::ChevronLeft)
                     .tooltip(s.tip_close_split)
                     .on_click(cx.listener(|this, _, window, cx| {
-                        this.close_embedded_preview(window, cx);
+                        this.close_top_embedded_preview(window, cx);
                     })),
             );
         }
@@ -150,11 +168,14 @@ impl GlimpseViewer {
                     .with_variant(active_toggle_variant(self.prefs.topmost, cx))
                     .compact()
                     .icon(LucideIcon::ArrowUpToLine)
-                    .tooltip(if self.prefs.topmost {
-                        s.tip_topmost_on
-                    } else {
-                        s.tip_topmost_off
-                    })
+                    .tooltip(self.tip_with_hotkey(
+                        if self.prefs.topmost {
+                            s.tip_topmost_on
+                        } else {
+                            s.tip_topmost_off
+                        },
+                        HotkeySlot::ToggleTopmost,
+                    ))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.prefs.topmost = !this.prefs.topmost;
                         native_platform().set_overlay_topmost(this.raw_hwnd, this.prefs.topmost);
@@ -170,11 +191,14 @@ impl GlimpseViewer {
                     } else {
                         LucideIcon::PinOff
                     })
-                    .tooltip(if self.prefs.pinned {
-                        s.tip_pin_on
-                    } else {
-                        s.tip_pin_off
-                    })
+                    .tooltip(self.tip_with_hotkey(
+                        if self.prefs.pinned {
+                            s.tip_pin_on
+                        } else {
+                            s.tip_pin_off
+                        },
+                        HotkeySlot::TogglePin,
+                    ))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.prefs.pinned = !this.prefs.pinned;
                         cx.notify();
@@ -259,7 +283,7 @@ impl GlimpseViewer {
 
         for &idx in &plan.visible_plugin_indices {
             if let Some(item) = plugin_items.get(idx) {
-                plugin_zone = plugin_zone.child(self.render_header_item(item, is_embedded, cx));
+                plugin_zone = plugin_zone.child(self.render_header_item(item, active_target, cx));
             }
         }
 
@@ -305,7 +329,7 @@ impl GlimpseViewer {
                     .with_variant(active_toggle_variant(self.search.show, cx))
                     .compact()
                     .icon(IconName::Search)
-                    .tooltip(s.tip_search)
+                    .tooltip(self.tip_with_hotkey(s.tip_search, HotkeySlot::ToggleSearch))
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.on_toggle_search(&ToggleSearch, window, cx);
                     })),
@@ -331,7 +355,7 @@ impl GlimpseViewer {
                     .with_variant(active_toggle_variant(self.prefs.show_spotter, cx))
                     .compact()
                     .icon(IconName::Info)
-                    .tooltip(s.tip_inspector)
+                    .tooltip(self.tip_with_hotkey(s.tip_inspector, HotkeySlot::ToggleInspector))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.prefs.show_spotter = !this.prefs.show_spotter;
                         cx.notify();
@@ -345,7 +369,7 @@ impl GlimpseViewer {
                     .with_variant(ButtonVariant::Ghost)
                     .compact()
                     .icon(IconName::ExternalLink)
-                    .tooltip(s.tip_open_default)
+                    .tooltip(self.tip_with_hotkey(s.tip_open_default, HotkeySlot::OpenDefault))
                     .on_click(cx.listener(|this, _, window, cx| {
                         if let Some(path) = this.active_display_path() {
                             let _ = native_platform().open_with_default(&path);
@@ -367,11 +391,14 @@ impl GlimpseViewer {
                     } else {
                         LucideIcon::Maximize2
                     })
-                    .tooltip(if window.is_fullscreen() {
-                        s.tip_exit_fullscreen
-                    } else {
-                        s.tip_fullscreen
-                    })
+                    .tooltip(self.tip_with_hotkey(
+                        if window.is_fullscreen() {
+                            s.tip_exit_fullscreen
+                        } else {
+                            s.tip_fullscreen
+                        },
+                        HotkeySlot::ToggleFullscreen,
+                    ))
                     .on_click(cx.listener(|_, _, window, cx| {
                         window.toggle_fullscreen();
                         cx.notify();
@@ -388,7 +415,7 @@ impl GlimpseViewer {
                     .icon(IconName::Ellipsis)
                     .tooltip(s.tip_more_actions)
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        this.open_header_overflow_menu(&overflow_plan, is_embedded, window, cx);
+                        this.open_header_overflow_menu(&overflow_plan, active_target, window, cx);
                     })),
             );
         }
@@ -432,14 +459,14 @@ impl GlimpseViewer {
     fn open_header_overflow_menu(
         &mut self,
         plan: &HeaderLayoutPlan,
-        is_embedded: bool,
+        surface_target: SurfaceTarget,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let mut entries: Vec<OverflowMenuEntry> = Vec::new();
-        let surf = self.surface_for(is_embedded);
+        let surf = self.surface_for(surface_target);
 
-        if let Some(view) = self.active_view() {
+        if let Some(view) = self.view_for(surface_target) {
             for &idx in &plan.overflow_plugin_indices {
                 let Some(item) = view.header_items.get(idx) else {
                     continue;
@@ -455,7 +482,7 @@ impl GlimpseViewer {
                         ..
                     } => {
                         let live_active = self
-                            .is_action_live_active(action, is_embedded)
+                            .is_action_live_active(action, surface_target)
                             .unwrap_or_else(|| {
                                 resolve_bound_bool(&surf.surface_states, binding.as_ref(), *active)
                             });
@@ -596,7 +623,7 @@ impl GlimpseViewer {
         };
         match &entry.action {
             OverflowAction::Plugin(target) => {
-                self.dispatch_event(target.clone(), is_embedded, window, cx);
+                self.dispatch_event(target.clone(), surface_target, window, cx);
             }
             OverflowAction::Host(act) => match act {
                 HostHeaderAction::PrevFile => self.navigate_delta(-1, window, cx),
@@ -627,7 +654,7 @@ impl GlimpseViewer {
     fn render_header_item(
         &self,
         item: &HeaderItem,
-        is_embedded: bool,
+        surface_target: SurfaceTarget,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let border = cx.theme().border.opacity(0.5);
@@ -645,9 +672,9 @@ impl GlimpseViewer {
                 action,
             } => {
                 // Dynamically hydrate live host toggle states & SurfaceBindings.
-                let surf = self.surface_for(is_embedded);
+                let surf = self.surface_for(surface_target);
                 let live_active = self
-                    .is_action_live_active(action, is_embedded)
+                    .is_action_live_active(action, surface_target)
                     .unwrap_or_else(|| {
                         resolve_bound_bool(&surf.surface_states, binding.as_ref(), *active)
                     });
@@ -691,7 +718,7 @@ impl GlimpseViewer {
                         let target = action.clone();
                         el = el.cursor_pointer().hover(move |s| s.bg(hover_bg)).on_click(
                             cx.listener(move |this, _, window, cx| {
-                                this.dispatch_event(target.clone(), is_embedded, window, cx);
+                                this.dispatch_event(target.clone(), surface_target, window, cx);
                             }),
                         );
                     }
@@ -720,7 +747,7 @@ impl GlimpseViewer {
                 } else {
                     let target = action.clone();
                     btn = btn.on_click(cx.listener(move |this, _, window, cx| {
-                        this.dispatch_event(target.clone(), is_embedded, window, cx);
+                        this.dispatch_event(target.clone(), surface_target, window, cx);
                     }));
                 }
                 btn.into_any_element()
@@ -770,7 +797,7 @@ impl GlimpseViewer {
                         .text_color(if is_sel { accent_fg } else { muted })
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(cx.listener(move |this, _, window, cx| {
-                            this.dispatch_event(target.clone(), is_embedded, window, cx);
+                            this.dispatch_event(target.clone(), surface_target, window, cx);
                         }));
                     if is_sel {
                         btn = btn.bg(accent_bg);
@@ -805,7 +832,7 @@ impl GlimpseViewer {
                     EventTarget::Host {
                         effect: HostEffect::MediaZoom { media_id, .. },
                     } => self
-                        .active_surface()
+                        .surface_for(surface_target)
                         .media_stages
                         .get(media_id)
                         .and_then(|st| st.zoom_percent())
@@ -814,7 +841,7 @@ impl GlimpseViewer {
                     EventTarget::Host {
                         effect: HostEffect::PageFlowZoom { flow_id, .. },
                     } => self
-                        .surface_for(is_embedded)
+                        .surface_for(surface_target)
                         .page_flows
                         .get(flow_id)
                         .map(|st| format!("{}%", st.effective_zoom_pct()))
@@ -836,7 +863,7 @@ impl GlimpseViewer {
                             .compact()
                             .icon(map_icon(*dec_icon))
                             .on_click(cx.listener(move |this, _, window, cx| {
-                                this.dispatch_event(dec_target.clone(), is_embedded, window, cx);
+                                this.dispatch_event(dec_target.clone(), surface_target, window, cx);
                             })),
                     );
 
@@ -850,7 +877,7 @@ impl GlimpseViewer {
                         reset_btn = reset_btn.tooltip(tip.clone());
                     }
                     row = row.child(reset_btn.on_click(cx.listener(move |this, _, window, cx| {
-                        this.dispatch_event(reset_target.clone(), is_embedded, window, cx);
+                        this.dispatch_event(reset_target.clone(), surface_target, window, cx);
                     })));
                 } else {
                     row = row.child(
@@ -868,7 +895,7 @@ impl GlimpseViewer {
                         .compact()
                         .icon(map_icon(*inc_icon))
                         .on_click(cx.listener(move |this, _, window, cx| {
-                            this.dispatch_event(inc_target.clone(), is_embedded, window, cx);
+                            this.dispatch_event(inc_target.clone(), surface_target, window, cx);
                         })),
                 )
                 .into_any_element()
@@ -898,7 +925,7 @@ impl GlimpseViewer {
                 on_change,
                 ..
             } => {
-                let surf = self.surface_for(is_embedded);
+                let surf = self.surface_for(surface_target);
                 let live_selected =
                     resolve_bound_string(&surf.surface_states, binding.as_ref(), selected);
                 let live_opts =
@@ -919,15 +946,23 @@ impl GlimpseViewer {
                     on_change.clone(),
                     Rc::new(move |sid, cur, opts, tgt, window, cx| {
                         entity_open.update(cx, |this, cx| {
-                            this.handle_select_open(is_embedded, sid, cur, opts, tgt, window, cx);
+                            this.handle_select_open(
+                                surface_target,
+                                sid,
+                                cur,
+                                opts,
+                                tgt,
+                                window,
+                                cx,
+                            );
                         });
                     }),
                     Rc::new(move |target, window, cx| {
                         entity_disp.update(cx, |this, cx| {
-                            if let Some(sf) = this.surface_mut_for(is_embedded) {
+                            if let Some(sf) = this.surface_mut_for(surface_target) {
                                 sf.open_select_id = None;
                             }
-                            this.dispatch_event(target, is_embedded, window, cx);
+                            this.dispatch_event(target, surface_target, window, cx);
                         });
                     }),
                     cx,
@@ -944,7 +979,11 @@ impl GlimpseViewer {
         }
     }
 
-    fn is_action_live_active(&self, action: &EventTarget, is_embedded: bool) -> Option<bool> {
+    fn is_action_live_active(
+        &self,
+        action: &EventTarget,
+        surface_target: SurfaceTarget,
+    ) -> Option<bool> {
         match action {
             EventTarget::Host {
                 effect: HostEffect::ToggleWordWrap,
@@ -955,7 +994,7 @@ impl GlimpseViewer {
             EventTarget::Host {
                 effect: HostEffect::MediaToggleCheckerboard { media_id },
             } => Some(
-                self.surface_for(is_embedded)
+                self.surface_for(surface_target)
                     .media_checkerboards
                     .get(media_id)
                     .copied()
@@ -964,7 +1003,7 @@ impl GlimpseViewer {
             EventTarget::Host {
                 effect: HostEffect::MediaFlipH { media_id },
             } => Some(
-                self.surface_for(is_embedded)
+                self.surface_for(surface_target)
                     .media_transforms
                     .get(media_id)
                     .is_some_and(|t| t.flip_h),
@@ -972,7 +1011,7 @@ impl GlimpseViewer {
             EventTarget::Host {
                 effect: HostEffect::MediaFlipV { media_id },
             } => Some(
-                self.surface_for(is_embedded)
+                self.surface_for(surface_target)
                     .media_transforms
                     .get(media_id)
                     .is_some_and(|t| t.flip_v),
@@ -980,7 +1019,7 @@ impl GlimpseViewer {
             EventTarget::Host {
                 effect: HostEffect::MediaZoomOneToOne { media_id },
             } => Some(
-                self.surface_for(is_embedded)
+                self.surface_for(surface_target)
                     .media_stages
                     .get(media_id)
                     .is_some_and(|s| s.is_one_to_one()),
@@ -988,7 +1027,7 @@ impl GlimpseViewer {
             EventTarget::Host {
                 effect: HostEffect::PageFlowSetFit { flow_id, mode },
             } => Some(
-                self.surface_for(is_embedded)
+                self.surface_for(surface_target)
                     .page_flows
                     .get(flow_id)
                     .is_some_and(|st| st.effective_fit() == *mode),
@@ -996,7 +1035,7 @@ impl GlimpseViewer {
             EventTarget::Host {
                 effect: HostEffect::PageFlowToggleDualPage { flow_id },
             } => Some(
-                self.surface_for(is_embedded)
+                self.surface_for(surface_target)
                     .page_flows
                     .get(flow_id)
                     .is_some_and(|st| st.dual_page),
@@ -1006,7 +1045,7 @@ impl GlimpseViewer {
                 action_id,
                 ..
             } => Some(
-                self.surface_for(is_embedded)
+                self.surface_for(surface_target)
                     .virtual_texts
                     .values()
                     .any(|vt| {
@@ -1019,19 +1058,12 @@ impl GlimpseViewer {
         }
     }
 
-    fn surface_for(&self, is_embedded: bool) -> &ViewSurfaceState {
-        if is_embedded && let Some(emb) = &self.embedded {
-            return &emb.surface;
-        }
-        &self.surface
-    }
-
     /// Standardized Bottom Status Bar aggregating plugin + contributor `StatusItem`s plus live
     /// generic surface metrics (busy/active contributor pills, VirtualText line count, search, zoom).
     fn render_status_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let view = self.active_view()?;
-        let is_embedded = self.embedded.as_ref().is_some_and(|e| e.view.is_some());
-        let surface = self.active_surface();
+        let active_target = self.active_target();
+        let view = self.view_for(active_target)?;
+        let surface = self.surface_for(active_target);
         let s = self.locale.strings();
         let muted = cx.theme().muted_foreground;
         let border = cx.theme().border.opacity(0.45);
@@ -1148,7 +1180,7 @@ impl GlimpseViewer {
                 continue;
             }
             push_sep(&mut left_els);
-            left_els.push(self.render_status_item(item, is_embedded, cx));
+            left_els.push(self.render_status_item(item, active_target, cx));
         }
 
         if let Some((_, _, busy_label)) = &busy_job {
@@ -1222,7 +1254,7 @@ impl GlimpseViewer {
                                     cap_name.clone(),
                                     aid.clone(),
                                 ),
-                                is_embedded,
+                                active_target,
                                 window,
                                 cx,
                             );
@@ -1312,7 +1344,7 @@ impl GlimpseViewer {
                 continue;
             }
             push_sep(&mut right_els);
-            right_els.push(self.render_status_item(item, is_embedded, cx));
+            right_els.push(self.render_status_item(item, active_target, cx));
         }
 
         Some(
@@ -1356,7 +1388,7 @@ impl GlimpseViewer {
     fn render_status_item(
         &self,
         item: &StatusItem,
-        is_embedded: bool,
+        surface_target: SurfaceTarget,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let color = map_tone(item.tone, cx);
@@ -1395,7 +1427,7 @@ impl GlimpseViewer {
                 .cursor_pointer()
                 .hover(move |s| s.bg(hover_bg))
                 .on_click(cx.listener(move |this, _, window, cx| {
-                    this.dispatch_event(target.clone(), is_embedded, window, cx);
+                    this.dispatch_event(target.clone(), surface_target, window, cx);
                 }));
         }
 
@@ -1813,10 +1845,23 @@ impl GlimpseViewer {
     fn render_search_bar(&self, cx: &mut Context<Self>) -> AnyElement {
         let s = self.locale.strings();
         let muted = cx.theme().muted_foreground;
-        let total = self.search.match_positions.len();
-        let counter = if self.search.matcher.error().is_some() {
+        let is_web = self.is_active_view_webview();
+        let counter = if is_web {
+            if self.search.web_error.is_some() {
+                s.search_invalid_regex.to_string()
+            } else if !self.search.query.is_empty() {
+                if self.search.web_total == 0 {
+                    s.search_no_matches.to_string()
+                } else {
+                    format!("{}/{}", self.search.web_active + 1, self.search.web_total)
+                }
+            } else {
+                String::new()
+            }
+        } else if self.search.matcher.error().is_some() {
             s.search_invalid_regex.to_string()
         } else if !self.search.query.is_empty() {
+            let total = self.search.match_positions.len();
             if total == 0 {
                 s.search_no_matches.to_string()
             } else {
@@ -1831,17 +1876,10 @@ impl GlimpseViewer {
             .flex_row()
             .items_center()
             .gap_1()
-            .px_2()
-            .py_1()
-            .rounded_lg()
-            .bg(cx.theme().background)
-            .border_1()
-            .border_color(cx.theme().border)
-            .shadow_md()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(
                 div()
-                    .w(px(210.0))
+                    .w(px(220.0))
                     .child(Input::new(&self.search.input).small()),
             )
             .child(
@@ -1919,13 +1957,6 @@ impl GlimpseViewer {
             .flex_row()
             .items_center()
             .gap_2()
-            .px_3()
-            .py_1()
-            .rounded_lg()
-            .bg(cx.theme().background)
-            .border_1()
-            .border_color(cx.theme().border)
-            .shadow_md()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(
                 div()
@@ -1951,9 +1982,34 @@ impl GlimpseViewer {
             .into_any_element()
     }
 
+    /// Docked tool strip placed in normal flex flow between the header and workspace so OS child
+    /// surfaces (`WebFrame` / `NativeSurface`) automatically shrink beneath it with zero occlusion.
+    fn render_docked_tool_strip(&self, cx: &mut Context<Self>) -> AnyElement {
+        let mut bar = island_card(cx)
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .px_2()
+            .py(px(5.0))
+            .flex_shrink_0();
+
+        if self.goto_line.show {
+            bar = bar.child(self.render_goto_line_bar(cx));
+        } else {
+            bar = bar.child(div().flex_1());
+        }
+
+        if self.search.show {
+            bar = bar.child(self.render_search_bar(cx));
+        }
+
+        bar.into_any_element()
+    }
+
     fn build_render_callbacks(
         &self,
-        is_embedded: bool,
+        surface_target: SurfaceTarget,
         cx: &mut Context<Self>,
     ) -> UiRenderCallbacks {
         let entity = cx.entity().clone();
@@ -1970,15 +2026,16 @@ impl GlimpseViewer {
         let e_pfm = entity.clone();
         let e_pfu = entity.clone();
         let e_sld = entity.clone();
-        let e_sel = entity;
+        let e_sel = entity.clone();
+        let e_tbl = entity;
 
         UiRenderCallbacks {
             on_dispatch: Rc::new(move |target, window, cx| {
                 e_disp.update(cx, |this, cx| {
-                    if let Some(sf) = this.surface_mut_for(is_embedded) {
+                    if let Some(sf) = this.surface_mut_for(surface_target) {
                         sf.open_select_id = None;
                     }
-                    this.dispatch_event(target, is_embedded, window, cx);
+                    this.dispatch_event(target, surface_target, window, cx);
                 });
             }),
             on_open_url: Rc::new(|url, _window, _cx| {
@@ -1986,7 +2043,7 @@ impl GlimpseViewer {
             }),
             on_select_cell: Rc::new(move |grid_id, r, c, _window, cx| {
                 e_cell.update(cx, |this, cx| {
-                    if let Some(sf) = this.surface_mut_for(is_embedded) {
+                    if let Some(sf) = this.surface_mut_for(surface_target) {
                         sf.grid_selections.insert(grid_id, (r, c));
                     }
                     cx.notify();
@@ -2009,8 +2066,8 @@ impl GlimpseViewer {
             ),
             on_media_wheel: Rc::new(move |media_id, dir, pos, _window, cx| {
                 e_mw.update(cx, |this, cx| {
-                    let (w, h) = this.media_dims_for(is_embedded, &media_id);
-                    if let Some(sf) = this.surface_mut_for(is_embedded) {
+                    let (w, h) = this.media_dims_for(surface_target, &media_id);
+                    if let Some(sf) = this.surface_mut_for(surface_target) {
                         sf.media_stages
                             .entry(media_id)
                             .or_default()
@@ -2021,7 +2078,7 @@ impl GlimpseViewer {
             }),
             on_media_down: Rc::new(move |media_id, pos, clicks, _window, cx| {
                 e_md.update(cx, |this, cx| {
-                    if let Some(sf) = this.surface_mut_for(is_embedded) {
+                    if let Some(sf) = this.surface_mut_for(surface_target) {
                         let st = sf.media_stages.entry(media_id).or_default();
                         if clicks >= 2 {
                             st.reset();
@@ -2034,7 +2091,7 @@ impl GlimpseViewer {
             }),
             on_media_move: Rc::new(move |media_id, pos, _window, cx| {
                 e_mm.update(cx, |this, cx| {
-                    if let Some(sf) = this.surface_mut_for(is_embedded)
+                    if let Some(sf) = this.surface_mut_for(surface_target)
                         && sf
                             .media_stages
                             .get_mut(&media_id)
@@ -2046,7 +2103,7 @@ impl GlimpseViewer {
             }),
             on_media_up: Rc::new(move |media_id, _window, cx| {
                 e_mu.update(cx, |this, cx| {
-                    if let Some(sf) = this.surface_mut_for(is_embedded)
+                    if let Some(sf) = this.surface_mut_for(surface_target)
                         && sf
                             .media_stages
                             .get_mut(&media_id)
@@ -2058,7 +2115,7 @@ impl GlimpseViewer {
             }),
             on_page_flow_zoom: Rc::new(move |flow_id, dir, pos, _window, cx| {
                 e_pfz.update(cx, |this, cx| {
-                    this.adjust_page_flow_zoom(is_embedded, &flow_id, dir, Some(pos), cx);
+                    this.adjust_page_flow_zoom(surface_target, &flow_id, dir, Some(pos), cx);
                 });
             }),
             on_page_flow_scroll: Rc::new(move |_window, cx| {
@@ -2069,7 +2126,7 @@ impl GlimpseViewer {
             }),
             on_page_flow_down: Rc::new(move |flow_id, pos, clicks, _window, cx| {
                 e_pfd.update(cx, |this, cx| {
-                    this.page_flow_mouse_down(is_embedded, &flow_id, pos, clicks, cx);
+                    this.page_flow_mouse_down(surface_target, &flow_id, pos, clicks, cx);
                 });
             }),
             on_page_flow_move: Rc::new(move |_flow_id, pos, _window, cx| {
@@ -2084,13 +2141,13 @@ impl GlimpseViewer {
             }),
             on_slider_drag_start: Rc::new(move |drag_start, window, cx| {
                 e_sld.update(cx, |this, cx| {
-                    this.begin_slider_drag(is_embedded, drag_start, window, cx);
+                    this.begin_slider_drag(surface_target, drag_start, window, cx);
                 });
             }),
             on_select_open: Rc::new(move |select_id, selected, opts, target, window, cx| {
                 e_sel.update(cx, |this, cx| {
                     this.handle_select_open(
-                        is_embedded,
+                        surface_target,
                         select_id,
                         selected,
                         opts,
@@ -2098,6 +2155,11 @@ impl GlimpseViewer {
                         window,
                         cx,
                     );
+                });
+            }),
+            on_open_table_modal: Rc::new(move |headers, rows, alignments, _window, cx| {
+                e_tbl.update(cx, |this, cx| {
+                    this.open_table_modal(headers, rows, alignments, cx);
                 });
             }),
         }
@@ -2138,66 +2200,151 @@ impl GlimpseViewer {
     fn render_node_in_surface(
         &self,
         node: &UiNode,
-        is_embedded: bool,
+        surface_target: SurfaceTarget,
         cx: &mut Context<Self>,
     ) -> (
         AnyElement,
-        Vec<(String, String, (usize, usize, usize))>,
-        Vec<(String, String, (usize, usize, usize))>,
+        Vec<(SurfaceTarget, Vec<(String, String, (usize, usize, usize))>)>,
     ) {
-        let callbacks = self.build_render_callbacks(is_embedded, cx);
-        let embedded_callbacks = (!is_embedded).then(|| self.build_render_callbacks(true, cx));
-        let embedded_pending_hl: RefCell<Vec<(String, String, (usize, usize, usize))>> =
+        let callbacks = self.build_render_callbacks(surface_target, cx);
+        let child_depth = surface_target.child_depth();
+        let has_child_slot = child_depth < self.embedded_stack.len();
+        let child_callbacks = has_child_slot
+            .then(|| self.build_render_callbacks(SurfaceTarget::Embedded(child_depth), cx));
+        let child_pending_hl: RefCell<Vec<(String, String, (usize, usize, usize))>> =
             RefCell::new(Vec::new());
-        let render_emb =
-            |slot_id: &str, target: &EmbeddedTarget, title_override: Option<&str>, app: &App| {
-                if let Some(emb_cbs) = embedded_callbacks.as_ref() {
-                    let (maybe_sb, body) = render_embedded_slot_islands(
-                        self,
-                        emb_cbs,
-                        &embedded_pending_hl,
-                        slot_id,
-                        target,
-                        title_override,
+        let render_emb = |slot_id: &str,
+                          target: &EmbeddedTarget,
+                          title_override: Option<&str>,
+                          app: &App| {
+            if let Some(emb_cbs) = child_callbacks.as_ref() {
+                let (maybe_sb, body) = render_embedded_slot_islands_at(
+                    self,
+                    child_depth,
+                    emb_cbs,
+                    &child_pending_hl,
+                    slot_id,
+                    target,
+                    title_override,
+                    app,
+                );
+                if let Some(sb_pane) = maybe_sb {
+                    let start_resize = Rc::clone(&emb_cbs.on_start_resize);
+                    render_island_workspace(
+                        vec![
+                            sb_pane,
+                            IslandPane::center(format!("emb-{child_depth}-body-{slot_id}"), body),
+                        ],
+                        self.active_resize.as_ref().map(|r| r.pane_id.as_str()),
+                        move |pid, w, min_w, max_w, side, sx, win, cx| {
+                            start_resize(pid, w, min_w, max_w, side, sx, win, cx);
+                        },
                         app,
-                    );
-                    if let Some(sb_pane) = maybe_sb {
-                        let start_resize = Rc::clone(&emb_cbs.on_start_resize);
-                        render_island_workspace(
-                            vec![
-                                sb_pane,
-                                IslandPane::center(format!("emb-body-{slot_id}"), body),
-                            ],
-                            self.active_resize.as_ref().map(|r| r.pane_id.as_str()),
-                            move |pid, w, min_w, max_w, side, sx, win, cx| {
-                                start_resize(pid, w, min_w, max_w, side, sx, win, cx);
-                            },
-                            app,
-                        )
-                    } else {
-                        body
-                    }
+                    )
                 } else {
-                    div().into_any_element()
+                    body
                 }
-            };
+            } else {
+                div().into_any_element()
+            }
+        };
 
+        let active_slot = self
+            .embedded_stack
+            .get(child_depth)
+            .map(|e| e.slot_id.as_str());
+        let doc_order_start = match surface_target {
+            SurfaceTarget::Root => 0,
+            SurfaceTarget::Embedded(d) => ((d + 1) as u64) * 50_000,
+        };
         let env = self.build_render_env(
-            self.surface_for(is_embedded),
+            self.surface_for(surface_target),
             &callbacks,
-            (!is_embedded).then_some(&render_emb),
-            (!is_embedded)
-                .then(|| self.embedded.as_ref().map(|e| e.slot_id.as_str()))
-                .flatten(),
-            0,
+            has_child_slot.then_some(&render_emb),
+            active_slot,
+            doc_order_start,
         );
 
         let body_el = render_ui_node(node, &env, cx);
-        let pending_hl = env.pending_hl_slices.into_inner();
-        (body_el, pending_hl, embedded_pending_hl.into_inner())
+        let mut all_hl = Vec::new();
+        let own_hl = env.pending_hl_slices.into_inner();
+        if !own_hl.is_empty() {
+            all_hl.push((surface_target, own_hl));
+        }
+        let sub_hl = child_pending_hl.into_inner();
+        if !sub_hl.is_empty() {
+            all_hl.push((SurfaceTarget::Embedded(child_depth), sub_hl));
+        }
+        (body_el, all_hl)
     }
 
-    fn render_main_workspace(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    /// Clickable ancestor breadcrumb bar shown when nested depth exceeds visible wide columns
+    /// (`avail_w < 920px` or `depth > 2`). Clicking any crumb closes deeper levels directly.
+    fn render_nested_breadcrumb_bar(
+        &self,
+        up_to_level: usize,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let muted = cx.theme().muted_foreground;
+        let fg = cx.theme().foreground;
+        let hover_bg = cx.theme().secondary.opacity(0.65);
+
+        let root_name = self
+            .view
+            .as_ref()
+            .map(|v| v.title.clone())
+            .or_else(|| {
+                self.current_path()
+                    .and_then(|p| p.file_name())
+                    .map(|n| n.to_string_lossy().into_owned())
+            })
+            .unwrap_or_else(|| "Root".to_string());
+
+        let mut bar = island_panel_header(cx).gap(px(2.0)).overflow_hidden();
+
+        for lvl in 0..=up_to_level {
+            if lvl > 0 {
+                bar = bar.child(
+                    Icon::new(IconName::ChevronRight)
+                        .size(px(11.0))
+                        .text_color(muted.opacity(0.6))
+                        .flex_shrink_0(),
+                );
+            }
+            let label = if lvl == 0 {
+                root_name.clone()
+            } else {
+                self.embedded_stack
+                    .get(lvl - 1)
+                    .map(|e| e.display_label())
+                    .unwrap_or_else(|| "…".to_string())
+            };
+            let is_current = lvl == up_to_level;
+            let mut crumb = div()
+                .id(ElementId::Name(format!("nested-crumb-{lvl}").into()))
+                .px(px(5.0))
+                .py(px(1.5))
+                .rounded_sm()
+                .text_xs()
+                .truncate()
+                .max_w(px(130.0))
+                .text_color(if is_current { fg } else { muted })
+                .when(is_current, |d| d.font_weight(FontWeight::SEMIBOLD));
+            if !is_current {
+                crumb = crumb
+                    .cursor_pointer()
+                    .hover(move |st| st.bg(hover_bg))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.close_embedded_at(lvl, window, cx);
+                    }));
+            }
+            bar = bar.child(crumb.child(label));
+        }
+
+        bar.into_any_element()
+    }
+
+    fn render_main_workspace(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let s = self.locale.strings();
         let muted = cx.theme().muted_foreground;
 
@@ -2258,13 +2405,111 @@ impl GlimpseViewer {
                 .into_any_element();
         };
 
+        type HighlightReq = (String, String, (usize, usize, usize));
         let mut panes: Vec<IslandPane> = Vec::new();
+        let mut pending_hl_batches: Vec<(SurfaceTarget, Vec<HighlightReq>)> = Vec::new();
+        let stack_len = self.embedded_stack.len();
 
-        // 1. Optional standardized Left Sidebar contributed by the primary plugin
-        if let Some(sb) = &primary_view.left_sidebar {
-            let is_open = self.surface.sidebar_open.unwrap_or(sb.default_open);
-            if is_open {
-                let callbacks = self.build_render_callbacks(false, cx);
+        let mut avail_w: f32 = window.viewport_size().width.into();
+        if self.prefs.show_spotter {
+            avail_w -= self.pane_width(PANE_INSPECTOR, 260.0) + 8.0;
+        }
+
+        let body_el = if stack_len == 0 {
+            // 1. Optional standardized Left Sidebar contributed by the primary plugin
+            if let Some(sb) = &primary_view.left_sidebar {
+                let is_open = self.surface.sidebar_open.unwrap_or(sb.default_open);
+                if is_open {
+                    let callbacks = self.build_render_callbacks(SurfaceTarget::Root, cx);
+                    let env = self.build_render_env(&self.surface, &callbacks, None, None, 10_000);
+                    let sb_body = render_ui_node(&sb.body, &env, cx);
+                    let mut sb_col = div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .size_full()
+                        .min_h(px(0.0))
+                        .overflow_hidden();
+                    if let Some(title) = &sb.title {
+                        sb_col = sb_col.child(
+                            island_panel_header(cx).child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(muted)
+                                    .truncate()
+                                    .child(title.clone()),
+                            ),
+                        );
+                    }
+                    sb_col = sb_col.child(sb_body);
+                    let width = self.pane_width(&sb.id, sb.default_width);
+                    panes.push(IslandPane::left_sidebar(
+                        sb.id.clone(),
+                        width,
+                        sb.min_width,
+                        sb.max_width,
+                        sb_col.into_any_element(),
+                    ));
+                }
+            }
+
+            // 2. Top-Level Island Flattening (`DESIGN.md`): elevate non-embedded Split left pane
+            match &primary_view.body {
+                UiNode::Split {
+                    id,
+                    left_width,
+                    min_left_width,
+                    max_left_width,
+                    left,
+                    right,
+                } => match right.as_ref() {
+                    UiNode::EmbeddedPreview { .. } => {
+                        let (left_el, hls) =
+                            self.render_node_in_surface(left, SurfaceTarget::Root, cx);
+                        pending_hl_batches.extend(hls);
+                        left_el
+                    }
+                    _ => {
+                        let (left_el, hls1) =
+                            self.render_node_in_surface(left, SurfaceTarget::Root, cx);
+                        let (right_el, hls2) =
+                            self.render_node_in_surface(right, SurfaceTarget::Root, cx);
+                        pending_hl_batches.extend(hls1);
+                        pending_hl_batches.extend(hls2);
+                        let w = self.pane_width(id, *left_width);
+                        panes.push(IslandPane::left_sidebar(
+                            id.clone(),
+                            w,
+                            *min_left_width,
+                            *max_left_width,
+                            left_el,
+                        ));
+                        right_el
+                    }
+                },
+                other => {
+                    let (el, hls) = self.render_node_in_surface(other, SurfaceTarget::Root, cx);
+                    pending_hl_batches.extend(hls);
+                    el
+                }
+            }
+        } else {
+            // Recursive multi-level Islands layout (e.g. Folder | Archive | File).
+            // Wide windows show up to 3 columns side-by-side; narrower windows or deeper stacks
+            // show the deepest 2 columns paired with a clickable ancestor breadcrumb bar.
+            let total_levels = stack_len + 1;
+            let start_level = if avail_w >= 920.0 && total_levels <= 3 {
+                0
+            } else {
+                stack_len - 1
+            };
+
+            if start_level == 0
+                && let Some(sb) = &primary_view.left_sidebar
+                && self.surface.sidebar_open.unwrap_or(sb.default_open)
+            {
+                let callbacks = self.build_render_callbacks(SurfaceTarget::Root, cx);
                 let env = self.build_render_env(&self.surface, &callbacks, None, None, 10_000);
                 let sb_body = render_ui_node(&sb.body, &env, cx);
                 let mut sb_col = div()
@@ -2296,101 +2541,149 @@ impl GlimpseViewer {
                     sb_col.into_any_element(),
                 ));
             }
-        }
 
-        // 2. Top-Level Island Flattening (`DESIGN.md`):
-        //    When the primary body is a `UiNode::Split`, elevate its left pane and any active
-        //    embedded preview's `left_sidebar` (e.g. Markdown TOC / PDF thumbnails) directly into
-        //    sibling top-level floating `IslandPane` cards — zero nested cards, zero flat lines!
-        let mut pending_hl = Vec::new();
-        let mut emb_pending_hl = Vec::new();
-
-        let body_el = match &primary_view.body {
-            UiNode::Split {
-                id,
-                left_width,
-                min_left_width,
-                max_left_width,
-                left,
-                right,
-            } => match right.as_ref() {
-                UiNode::EmbeddedPreview {
-                    slot_id,
-                    target,
-                    title_override,
-                    ..
-                } => {
-                    let is_slot_active = self
-                        .embedded
-                        .as_ref()
-                        .is_some_and(|e| e.slot_id == *slot_id);
-                    if is_slot_active {
-                        let (left_el, phl, ehl) = self.render_node_in_surface(left, false, cx);
-                        pending_hl.extend(phl);
-                        emb_pending_hl.extend(ehl);
-                        let w = self.pane_width(id, *left_width);
-                        panes.push(IslandPane::left_sidebar(
-                            id.clone(),
-                            w,
+            for lvl in start_level..stack_len {
+                let lvl_target = if lvl == 0 {
+                    SurfaceTarget::Root
+                } else {
+                    SurfaceTarget::Embedded(lvl - 1)
+                };
+                let Some(lvl_view) = self.view_for(lvl_target).cloned() else {
+                    continue;
+                };
+                let child_slot_id = self.embedded_stack[lvl].slot_id.clone();
+                let (pane_id, default_w, min_w, max_w, pane_node) = match &lvl_view.body {
+                    UiNode::Split {
+                        id,
+                        left_width,
+                        min_left_width,
+                        max_left_width,
+                        left,
+                        right,
+                    } if matches!(
+                        right.as_ref(),
+                        UiNode::EmbeddedPreview { slot_id, .. } if *slot_id == child_slot_id
+                    ) =>
+                    {
+                        let pid = if lvl == 0 {
+                            id.clone()
+                        } else {
+                            format!("emb{lvl}-{id}")
+                        };
+                        (
+                            pid,
+                            *left_width,
                             *min_left_width,
                             *max_left_width,
-                            left_el,
-                        ));
-
-                        let emb_cbs = self.build_render_callbacks(true, cx);
-                        let emb_hl_cell = RefCell::new(Vec::new());
-                        let (maybe_emb_sb, emb_body) = render_embedded_slot_islands(
-                            self,
-                            &emb_cbs,
-                            &emb_hl_cell,
-                            slot_id,
-                            target,
-                            title_override.as_deref(),
-                            cx,
-                        );
-                        emb_pending_hl.extend(emb_hl_cell.into_inner());
-                        if let Some(sb_pane) = maybe_emb_sb {
-                            panes.push(sb_pane);
-                        }
-                        emb_body
-                    } else {
-                        let (left_el, phl, ehl) = self.render_node_in_surface(left, false, cx);
-                        pending_hl.extend(phl);
-                        emb_pending_hl.extend(ehl);
-                        left_el
+                            left.as_ref(),
+                        )
                     }
+                    other => (format!("nested-pane-{lvl}"), 270.0, 200.0, 480.0, other),
+                };
+
+                let (pane_body, hls) = self.render_node_in_surface(pane_node, lvl_target, cx);
+                pending_hl_batches.extend(hls);
+
+                let mut pane_col = div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .size_full()
+                    .min_h(px(0.0))
+                    .overflow_hidden();
+
+                if lvl == start_level && start_level > 0 {
+                    pane_col = pane_col.child(self.render_nested_breadcrumb_bar(lvl, cx));
+                } else if lvl > 0 {
+                    let depth = lvl - 1;
+                    let title = self.embedded_stack[depth].display_label();
+                    pane_col = pane_col.child(
+                        island_panel_header(cx)
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(muted)
+                                    .truncate()
+                                    .child(title),
+                            )
+                            .child(
+                                Button::new(ElementId::Name(
+                                    format!("emb-pane-close-{depth}").into(),
+                                ))
+                                .with_variant(ButtonVariant::Ghost)
+                                .compact()
+                                .icon(IconName::Close)
+                                .tooltip(s.tip_close_split)
+                                .on_click(cx.listener(
+                                    move |this, _, window, cx| {
+                                        this.close_embedded_at(depth, window, cx);
+                                    },
+                                )),
+                            ),
+                    );
                 }
-                _ => {
-                    let (left_el, phl1, ehl1) = self.render_node_in_surface(left, false, cx);
-                    let (right_el, phl2, ehl2) = self.render_node_in_surface(right, false, cx);
-                    pending_hl.extend(phl1);
-                    pending_hl.extend(phl2);
-                    emb_pending_hl.extend(ehl1);
-                    emb_pending_hl.extend(ehl2);
-                    let w = self.pane_width(id, *left_width);
-                    panes.push(IslandPane::left_sidebar(
-                        id.clone(),
-                        w,
-                        *min_left_width,
-                        *max_left_width,
-                        left_el,
-                    ));
-                    right_el
-                }
-            },
-            other => {
-                let (el, phl, ehl) = self.render_node_in_surface(other, false, cx);
-                pending_hl.extend(phl);
-                emb_pending_hl.extend(ehl);
-                el
+
+                pane_col = pane_col.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .size_full()
+                        .min_h(px(0.0))
+                        .overflow_hidden()
+                        .child(pane_body),
+                );
+
+                let capped_default = if total_levels >= 3 && start_level == 0 {
+                    default_w.min(280.0)
+                } else {
+                    default_w
+                };
+                let w = self.pane_width(&pane_id, capped_default);
+                panes.push(IslandPane::left_sidebar(
+                    pane_id,
+                    w,
+                    min_w,
+                    max_w,
+                    pane_col.into_any_element(),
+                ));
             }
+
+            // Deepest active leaf embedded preview
+            let leaf_depth = stack_len - 1;
+            let leaf_target = SurfaceTarget::Embedded(leaf_depth);
+            let leaf_slot_id = self.embedded_stack[leaf_depth].slot_id.clone();
+            let leaf_emb_target = self.embedded_stack[leaf_depth].target.clone();
+            let leaf_title_override = self.embedded_stack[leaf_depth].title_override.clone();
+            let leaf_cbs = self.build_render_callbacks(leaf_target, cx);
+            let leaf_hl_cell = RefCell::new(Vec::new());
+            let (maybe_leaf_sb, leaf_body) = render_embedded_slot_islands_at(
+                self,
+                leaf_depth,
+                &leaf_cbs,
+                &leaf_hl_cell,
+                &leaf_slot_id,
+                &leaf_emb_target,
+                leaf_title_override.as_deref(),
+                cx,
+            );
+            let leaf_hl = leaf_hl_cell.into_inner();
+            if !leaf_hl.is_empty() {
+                pending_hl_batches.push((leaf_target, leaf_hl));
+            }
+            if let Some(sb_pane) = maybe_leaf_sb {
+                panes.push(sb_pane);
+            }
+            leaf_body
         };
 
-        if !pending_hl.is_empty() {
-            self.request_viewport_highlights(false, pending_hl);
-        }
-        if !emb_pending_hl.is_empty() {
-            self.request_viewport_highlights(true, emb_pending_hl);
+        for (hl_target, slices) in pending_hl_batches {
+            if !slices.is_empty() {
+                self.request_viewport_highlights(hl_target, slices);
+            }
         }
 
         let mut center_col = div()
@@ -2419,14 +2712,14 @@ impl GlimpseViewer {
 
         // Attach standardized context menu (universal host items + plugin context_menu items)
         let entity_ctx = cx.entity().clone();
+        let active_target = self.active_target();
         let active_ctx_items = self
-            .active_view()
+            .view_for(active_target)
             .map(|v| v.context_menu.clone())
             .unwrap_or_default();
-        let is_embedded_ctx = self.embedded.as_ref().is_some_and(|e| e.view.is_some());
-        let has_grid_sel = !self.active_surface().grid_selections.is_empty();
+        let has_grid_sel = !self.surface_for(active_target).grid_selections.is_empty();
         let has_vt = self
-            .active_view()
+            .view_for(active_target)
             .is_some_and(|v| v.body.find_virtual_text().is_some());
         let active_path = self.active_display_path();
 
@@ -2506,7 +2799,7 @@ impl GlimpseViewer {
                                     e.update(cx, |this, cx| {
                                         this.dispatch_event(
                                             target.clone(),
-                                            is_embedded_ctx,
+                                            active_target,
                                             window,
                                             cx,
                                         );
@@ -2589,9 +2882,10 @@ impl GlimpseViewer {
     }
 }
 
-#[allow(clippy::type_complexity)]
-fn render_embedded_slot_islands(
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn render_embedded_slot_islands_at(
     viewer: &GlimpseViewer,
+    depth: usize,
     callbacks: &UiRenderCallbacks,
     pending_hl_out: &RefCell<Vec<(String, String, (usize, usize, usize))>>,
     slot_id: &str,
@@ -2602,7 +2896,7 @@ fn render_embedded_slot_islands(
     let s = viewer.locale.strings();
     let muted = cx.theme().muted_foreground;
 
-    let Some(emb) = &viewer.embedded else {
+    let Some(emb) = viewer.embedded_stack.get(depth) else {
         return (
             None,
             div()
@@ -2681,9 +2975,21 @@ fn render_embedded_slot_islands(
         return (None, div().into_any_element());
     };
 
-    let env = viewer.build_render_env(&emb.surface, callbacks, None, None, 50_000);
+    let doc_start = ((depth + 1) as u64) * 50_000;
+    let env = viewer.build_render_env(&emb.surface, callbacks, None, None, doc_start);
 
-    let body_el = render_ui_node(&child_view.body, &env, cx);
+    // If this leaf container declared a `Split` with an inactive `EmbeddedPreview` right pane,
+    // render its `left` listing full-width cleanly instead of an empty half-pane.
+    let render_root = match &child_view.body {
+        UiNode::Split { left, right, .. }
+            if matches!(right.as_ref(), UiNode::EmbeddedPreview { .. }) =>
+        {
+            left.as_ref()
+        }
+        other => other,
+    };
+
+    let body_el = render_ui_node(render_root, &env, cx);
     let hl = env.pending_hl_slices.into_inner();
     if !hl.is_empty() {
         pending_hl_out.borrow_mut().extend(hl);
@@ -2694,7 +3000,8 @@ fn render_embedded_slot_islands(
     let sb_pane = if let Some(sb) = &child_view.left_sidebar
         && emb.surface.sidebar_open.unwrap_or(sb.default_open)
     {
-        let sb_env = viewer.build_render_env(&emb.surface, callbacks, None, None, 60_000);
+        let sb_env =
+            viewer.build_render_env(&emb.surface, callbacks, None, None, doc_start + 10_000);
         let sb_body = render_ui_node(&sb.body, &sb_env, cx);
         let mut sb_col = div()
             .flex()
@@ -2717,7 +3024,7 @@ fn render_embedded_slot_islands(
         }
         sb_col = sb_col.child(sb_body);
 
-        let pane_id = format!("emb-{}", sb.id);
+        let pane_id = format!("emb{depth}-{}", sb.id);
         let default_w = sb.default_width.min(210.0).max(sb.min_width);
         let width = viewer.pane_width(&pane_id, default_w);
         Some(IslandPane::left_sidebar(
@@ -2777,15 +3084,17 @@ impl Render for GlimpseViewer {
         }
 
         let header = self.render_header(window, cx);
+        let docked_tools =
+            (self.search.show || self.goto_line.show).then(|| self.render_docked_tool_strip(cx));
         let workspace = match crate::crash_guard::run_error_boundary(
             "glimpse-viewer::render",
             self.active_display_path().as_deref(),
-            || self.render_main_workspace(cx),
+            || self.render_main_workspace(window, cx),
         ) {
             Ok(el) => el,
             Err(err) => {
                 self.error_info = Some(*err);
-                self.render_main_workspace(cx)
+                self.render_main_workspace(window, cx)
             }
         };
 
@@ -2812,6 +3121,8 @@ impl Render for GlimpseViewer {
             .on_action(cx.listener(Self::on_select_all_text))
             .on_action(cx.listener(Self::on_toggle_spotter))
             .on_action(cx.listener(Self::on_toggle_pin))
+            .on_action(cx.listener(Self::on_toggle_topmost))
+            .on_action(cx.listener(Self::on_toggle_fullscreen))
             .on_action(cx.listener(Self::on_toggle_word_wrap))
             .on_action(cx.listener(Self::on_zoom_in))
             .on_action(cx.listener(Self::on_zoom_out))
@@ -2820,7 +3131,7 @@ impl Render for GlimpseViewer {
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
                     let mut closed = this.surface.open_select_id.take().is_some();
-                    if let Some(emb) = &mut this.embedded {
+                    for emb in &mut this.embedded_stack {
                         closed |= emb.surface.open_select_id.take().is_some();
                     }
                     if closed {
@@ -2865,51 +3176,48 @@ impl Render for GlimpseViewer {
                     this.end_all_page_flow_drags(cx);
                 }),
             )
-            .child(header)
-            .child(workspace);
+            .child(header);
 
-        if self.search.show {
-            root = root.child(
-                div()
-                    .absolute()
-                    .top(px(58.0))
-                    .right(px(18.0))
-                    .child(self.render_search_bar(cx)),
-            );
+        if let Some(tools) = docked_tools {
+            root = root.child(tools);
         }
 
-        if self.goto_line.show {
-            root = root.child(
-                div()
-                    .absolute()
-                    .top(px(58.0))
-                    .left(px(18.0))
-                    .child(self.render_goto_line_bar(cx)),
-            );
-        }
+        root = root.child(workspace);
+
+        let has_native_child =
+            self.webview.is_visible() || self.native_surface.has_visible_child_view();
 
         if let Some(notice) = &self.status_notice {
             let notice_str = notice.clone();
-            root = root.child(
-                div()
-                    .id("glimpse-status-toast")
-                    .absolute()
-                    .bottom(px(18.0))
-                    .right(px(18.0))
-                    .px_3()
-                    .py_1()
-                    .rounded_full()
-                    .bg(cx.theme().foreground.opacity(0.88))
-                    .text_xs()
-                    .text_color(cx.theme().background)
-                    .shadow_md()
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.status_notice = None;
-                        cx.notify();
-                    }))
-                    .child(notice_str),
-            );
+            let pill = div()
+                .id("glimpse-status-toast")
+                .px_3()
+                .py_1()
+                .rounded_full()
+                .bg(cx.theme().foreground.opacity(0.88))
+                .text_xs()
+                .text_color(cx.theme().background)
+                .shadow_md()
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.status_notice = None;
+                    cx.notify();
+                }))
+                .child(notice_str);
+
+            if has_native_child {
+                // Dock outside OS child-window z-order so WebView2 / WKWebView / mpv never hides it.
+                root = root.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .justify_end()
+                        .flex_shrink_0()
+                        .child(pill),
+                );
+            } else {
+                root = root.child(pill.absolute().bottom(px(18.0)).right(px(18.0)));
+            }
         }
 
         if let Some(lb) = &self.surface.lightbox {
@@ -2979,6 +3287,31 @@ impl Render for GlimpseViewer {
                 cx,
             );
             root = root.child(lb_el);
+        }
+
+        if let Some(modal) = &self.surface.table_modal {
+            let open_url: crate::ui_runtime::rich_text::OpenUrlFn = Rc::new(|url, _, _| {
+                open_url_or_path(&url);
+            });
+            let e_close = cx.entity().clone();
+            let modal_el = render_table_modal_overlay(
+                &modal.headers,
+                &modal.rows,
+                &modal.alignments,
+                &modal.h_scroll,
+                &modal.v_scroll,
+                &self.search.matcher,
+                self.locale.strings(),
+                &open_url,
+                move |_, cx| {
+                    e_close.update(cx, |this, cx| {
+                        this.surface.table_modal = None;
+                        cx.notify();
+                    });
+                },
+                cx,
+            );
+            root = root.child(modal_el);
         }
 
         root.into_any_element()

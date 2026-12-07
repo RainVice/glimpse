@@ -9,7 +9,8 @@ use gpui_kit::{base::TextSelection, component::input::Escape as InputEscape, *};
 
 use crate::{
     CopyCurrent, Dismiss, GoToLine, NextFile, OpenCurrent, PrevFile, SelectAllText, SpaceDismiss,
-    TogglePin, ToggleSearch, ToggleSpotter, ToggleWordWrap, ZoomIn, ZoomOut, ZoomReset,
+    ToggleFullscreen, TogglePin, ToggleSearch, ToggleSpotter, ToggleTopmost, ToggleWordWrap,
+    ZoomIn, ZoomOut, ZoomReset,
     state::GlimpseViewer,
     ui_runtime::{
         SearchMatcher,
@@ -18,6 +19,9 @@ use crate::{
             DEFAULT_TEXT_FONT_SIZE, MAX_TEXT_FONT_SIZE, MIN_TEXT_FONT_SIZE, TEXT_FONT_ZOOM_STEP,
             TEXT_LIST_PAD_Y, text_layout_metrics,
         },
+    },
+    webview::{
+        WEBVIEW_FIND_CLEAR_SCRIPT, build_webview_find_script, build_webview_find_step_script,
     },
 };
 
@@ -77,17 +81,17 @@ impl GlimpseViewer {
         }
 
         // If a PageFlow document viewport exists in the active surface, zoom it directly.
-        let is_embedded = self.embedded.as_ref().is_some_and(|e| e.view.is_some());
+        let target = self.active_target();
         let first_flow_id = self.active_surface().page_flows.keys().next().cloned();
         if let Some(flow_id) = first_flow_id {
-            self.adjust_page_flow_zoom(is_embedded, &flow_id, direction as isize, None, cx);
+            self.adjust_page_flow_zoom(target, &flow_id, direction as isize, None, cx);
             return;
         }
 
         // If an interactive MediaStage exists in the active surface, zoom it.
         let first_media_id = self.active_surface().media_stages.keys().next().cloned();
         if let Some(media_id) = first_media_id {
-            let (w, h) = self.media_dims_for(is_embedded, &media_id);
+            let (w, h) = self.media_dims_for(target, &media_id);
             let surf = self.active_surface_mut();
             if let Some(stage) = surf.media_stages.get_mut(&media_id) {
                 if direction == 0 {
@@ -311,16 +315,12 @@ impl GlimpseViewer {
         {
             return true;
         }
-        if let Some(emb) = &self.embedded
-            && emb
-                .surface
+        self.embedded_stack.iter().any(|emb| {
+            emb.surface
                 .text_inputs
                 .values()
                 .any(|(ent, _)| ent.focus_handle(cx).is_focused(window))
-        {
-            return true;
-        }
-        false
+        })
     }
 
     pub fn is_any_ime_composing(&self, cx: &App) -> bool {
@@ -328,13 +328,54 @@ impl GlimpseViewer {
         {
             return true;
         }
-        self.surface
+        if self
+            .surface
             .text_inputs
             .values()
             .any(|(ent, _)| ent.read(cx).is_composing())
+        {
+            return true;
+        }
+        self.embedded_stack.iter().any(|emb| {
+            emb.surface
+                .text_inputs
+                .values()
+                .any(|(ent, _)| ent.read(cx).is_composing())
+        })
+    }
+
+    /// Returns `true` when the currently active preview surface displays a live `UiNode::WebFrame`.
+    pub fn is_active_view_webview(&self) -> bool {
+        self.active_surface().active_webframe.is_some()
+            && (self.webview.is_visible() || self.webview.is_pending_reveal())
     }
 
     pub fn rebuild_search(&mut self, cx: &mut Context<Self>) {
+        if self.is_active_view_webview() {
+            self.search.matcher = SearchMatcher::default();
+            self.search.match_positions.clear();
+            self.search.active_match = 0;
+            if self.search.query.trim().is_empty() {
+                self.search.web_total = 0;
+                self.search.web_active = 0;
+                self.search.web_error = None;
+                self.webview.eval_script(WEBVIEW_FIND_CLEAR_SCRIPT);
+            } else {
+                let js = build_webview_find_script(
+                    &self.search.query,
+                    self.search.options.case_sensitive,
+                    self.search.options.whole_word,
+                    self.search.options.use_regex,
+                );
+                self.webview.eval_script(&js);
+            }
+            cx.notify();
+            return;
+        }
+
+        self.search.web_total = 0;
+        self.search.web_active = 0;
+        self.search.web_error = None;
         self.search.matcher = SearchMatcher::compile(&self.search.query, self.search.options);
         self.search.active_match = 0;
         self.refresh_search_matches();
@@ -344,6 +385,20 @@ impl GlimpseViewer {
     }
 
     pub fn refresh_search_matches(&mut self) {
+        if self.is_active_view_webview() {
+            self.search.match_positions.clear();
+            self.search.active_match = 0;
+            if !self.search.query.trim().is_empty() {
+                let js = build_webview_find_script(
+                    &self.search.query,
+                    self.search.options.case_sensitive,
+                    self.search.options.whole_word,
+                    self.search.options.use_regex,
+                );
+                self.webview.eval_script(&js);
+            }
+            return;
+        }
         if !self.search.matcher.is_active() {
             self.search.match_positions.clear();
             self.search.active_match = 0;
@@ -400,6 +455,13 @@ impl GlimpseViewer {
     }
 
     pub fn step_search_match(&mut self, delta: isize, cx: &mut Context<Self>) {
+        if self.is_active_view_webview() {
+            if self.search.web_total > 0 {
+                self.webview
+                    .eval_script(&build_webview_find_step_script(delta));
+            }
+            return;
+        }
         let total = self.search.match_positions.len();
         if total == 0 {
             return;
@@ -461,11 +523,17 @@ impl GlimpseViewer {
     }
 
     pub fn close_search_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.webview.has_instance() {
+            self.webview.eval_script(WEBVIEW_FIND_CLEAR_SCRIPT);
+        }
         self.search.show = false;
         self.search.query.clear();
         self.search.matcher = SearchMatcher::default();
         self.search.match_positions.clear();
         self.search.active_match = 0;
+        self.search.web_total = 0;
+        self.search.web_active = 0;
+        self.search.web_error = None;
         self.rebuild_prepared_text_caches();
         self.search
             .input
@@ -586,15 +654,18 @@ impl GlimpseViewer {
     }
 
     pub fn on_dismiss(&mut self, _: &Dismiss, window: &mut Window, cx: &mut Context<Self>) {
-        if self.surface.lightbox.is_some() {
+        if self.surface.table_modal.is_some() {
+            self.surface.table_modal = None;
+            cx.notify();
+        } else if self.surface.lightbox.is_some() {
             self.surface.lightbox = None;
             cx.notify();
         } else if self.goto_line.show {
             self.close_goto_line_bar(window, cx);
         } else if self.search.show {
             self.close_search_bar(window, cx);
-        } else if self.embedded.is_some() {
-            self.close_embedded_preview(window, cx);
+        } else if !self.embedded_stack.is_empty() {
+            self.close_top_embedded_preview(window, cx);
         } else {
             self.dismiss_or_hide(window, cx);
         }
@@ -607,6 +678,11 @@ impl GlimpseViewer {
         cx: &mut Context<Self>,
     ) {
         if self.is_any_text_input_focused(window, cx) {
+            return;
+        }
+        if self.surface.table_modal.is_some() {
+            self.surface.table_modal = None;
+            cx.notify();
             return;
         }
         if self.surface.lightbox.is_some() {
@@ -719,6 +795,27 @@ impl GlimpseViewer {
         cx.notify();
     }
 
+    pub fn on_toggle_topmost(
+        &mut self,
+        _: &ToggleTopmost,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.prefs.topmost = !self.prefs.topmost;
+        native_platform().set_overlay_topmost(self.raw_hwnd, self.prefs.topmost);
+        cx.notify();
+    }
+
+    pub fn on_toggle_fullscreen(
+        &mut self,
+        _: &ToggleFullscreen,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        window.toggle_fullscreen();
+        cx.notify();
+    }
+
     pub fn on_toggle_word_wrap(
         &mut self,
         _: &ToggleWordWrap,
@@ -794,6 +891,22 @@ fn collect_rich_text_matches(
                 out.push(*cursor);
             }
             *cursor += 1;
+        }
+        UiNode::RichTable { headers, rows, .. } => {
+            for cell in headers {
+                if matcher.is_match(&spans_plain_text(cell)) {
+                    out.push(*cursor);
+                }
+                *cursor += 1;
+            }
+            for row in rows {
+                for cell in row {
+                    if matcher.is_match(&spans_plain_text(cell)) {
+                        out.push(*cursor);
+                    }
+                    *cursor += 1;
+                }
+            }
         }
         UiNode::Text { text, .. } => {
             if matcher.is_match(text) {

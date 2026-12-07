@@ -1,21 +1,24 @@
 use std::{
     borrow::Cow,
     cell::Cell,
-    collections::HashSet,
+    collections::{BTreeMap, HashSet},
     fs,
     ops::Range,
     path::{Path, PathBuf},
     rc::Rc,
-    sync::{Arc, atomic::Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
 use glimpse_core::{
     CacheKey, CancelToken, ContributorActionRequest, ContributorActionResponse, EmbeddedTarget,
     EventTarget, FileProbe, HighlightRequest, HighlightResponse, HostEffect, ImageFormatKind,
-    InspectorField, MediaSource, PageFitMode, PluginView, PreviewErrorInfo, RenderContext,
-    SaveSource, SelectOption, UiNode, VirtualTextSnapshot, build_hex_fallback_view, format_bytes,
-    format_epoch_utc,
+    InlineSpan, InspectorField, MediaSource, PageFitMode, PluginView, PreviewErrorInfo,
+    RenderContext, SaveSource, SelectOption, TableAlignment, UiNode, VirtualTextSnapshot,
+    build_hex_fallback_view, format_bytes, format_epoch_utc,
 };
 use glimpse_platform::{PlatformBridge, native_platform};
 use gpui_kit::{
@@ -29,8 +32,9 @@ use crate::{
     native_surface::ActiveNativeSurface,
     state::{
         ActiveSliderDrag, ActiveWebFrame, BusyContributorJob, EmbeddedSlotState, GlimpseViewer,
-        LightboxState, MAX_VIEWPORT_HL_CACHE_ENTRIES, ViewSurfaceState, ViewportHighlightResult,
-        VirtualTextOverlay, VirtualTextSurface,
+        LightboxState, MAX_EMBEDDED_DEPTH, MAX_VIEWPORT_HL_CACHE_ENTRIES, SurfaceTarget,
+        TableModalState, ViewSurfaceState, ViewportHighlightResult, VirtualTextOverlay,
+        VirtualTextSurface,
     },
     ui_runtime::{
         controls::{SliderDragStart, slider_value_from_pointer},
@@ -52,78 +56,120 @@ const RAPID_NAV_BURST_WINDOW: Duration = Duration::from_millis(260);
 const RAPID_NAV_DEBOUNCE: Duration = Duration::from_millis(55);
 const SLIDER_LIVE_THROTTLE: Duration = Duration::from_millis(50);
 
+static EMBEDDED_SLOT_GEN: AtomicU64 = AtomicU64::new(1);
+
 impl GlimpseViewer {
     /// Builds the universal locale + appearance context forwarded to plugins and capabilities.
+    /// Plugin-scoped preferences are injected exclusively by `glimpse-plugin` from `plugin_prefs.toml`.
     pub fn render_context(&self) -> RenderContext {
-        RenderContext {
-            locale: self.locale.to_config_tag().to_string(),
-            dark_mode: self.dark_mode,
-            plugin_dir: None,
-        }
+        RenderContext::new(self.locale.to_config_tag(), self.dark_mode)
     }
 
     pub fn current_path(&self) -> Option<&PathBuf> {
         self.paths.get(self.current_index)
     }
 
-    /// Returns the path of the active previewed target (embedded slot target if open, else primary).
-    pub fn active_display_path(&self) -> Option<PathBuf> {
-        if let Some(emb) = &self.embedded
-            && emb.view.is_some()
-        {
-            return Some(emb.target_path().clone());
+    /// Returns the deepest loaded surface target (walking from top of `embedded_stack` down to `Root`).
+    pub fn active_target(&self) -> SurfaceTarget {
+        for (idx, emb) in self.embedded_stack.iter().enumerate().rev() {
+            if emb.view.is_some() {
+                return SurfaceTarget::Embedded(idx);
+            }
         }
-        self.current_path().cloned()
+        SurfaceTarget::Root
     }
 
-    /// Returns the currently focused [`PluginView`] (embedded child view if open, else primary view).
-    pub fn active_view(&self) -> Option<&Arc<PluginView>> {
-        if let Some(emb) = &self.embedded
-            && let Some(view) = &emb.view
-        {
-            return Some(view);
+    /// Returns the filesystem path associated with `target`.
+    pub fn path_for(&self, target: SurfaceTarget) -> Option<PathBuf> {
+        match target {
+            SurfaceTarget::Root => self.current_path().cloned(),
+            SurfaceTarget::Embedded(depth) => self
+                .embedded_stack
+                .get(depth)
+                .map(|e| e.target_path().clone()),
         }
-        self.view.as_ref()
+    }
+
+    /// Returns the path of the active previewed target (deepest loaded embedded slot, else primary).
+    pub fn active_display_path(&self) -> Option<PathBuf> {
+        self.path_for(self.active_target())
+    }
+
+    /// Returns the currently focused [`PluginView`] (deepest loaded embedded child view, else primary).
+    pub fn active_view(&self) -> Option<&Arc<PluginView>> {
+        self.view_for(self.active_target())
     }
 
     pub fn active_surface(&self) -> &ViewSurfaceState {
-        if self.embedded.as_ref().is_some_and(|e| e.view.is_some()) {
-            &self.embedded.as_ref().unwrap().surface
-        } else {
-            &self.surface
-        }
+        self.surface_for(self.active_target())
     }
 
     pub fn active_surface_mut(&mut self) -> &mut ViewSurfaceState {
-        if self.embedded.as_ref().is_some_and(|e| e.view.is_some()) {
-            &mut self.embedded.as_mut().unwrap().surface
-        } else {
-            &mut self.surface
+        let target = self.active_target();
+        self.surface_mut_for(target).expect("active surface exists")
+    }
+
+    pub fn view_for(&self, target: SurfaceTarget) -> Option<&Arc<PluginView>> {
+        match target {
+            SurfaceTarget::Root => self.view.as_ref(),
+            SurfaceTarget::Embedded(depth) => {
+                self.embedded_stack.get(depth).and_then(|e| e.view.as_ref())
+            }
         }
     }
 
-    pub fn view_for(&self, is_embedded: bool) -> Option<&Arc<PluginView>> {
-        if is_embedded {
-            self.embedded.as_ref().and_then(|e| e.view.as_ref())
-        } else {
-            self.view.as_ref()
+    pub fn surface_opt(&self, target: SurfaceTarget) -> Option<&ViewSurfaceState> {
+        match target {
+            SurfaceTarget::Root => Some(&self.surface),
+            SurfaceTarget::Embedded(depth) => self.embedded_stack.get(depth).map(|e| &e.surface),
         }
     }
 
-    pub fn surface_opt(&self, is_embedded: bool) -> Option<&ViewSurfaceState> {
-        if is_embedded {
-            self.embedded.as_ref().map(|e| &e.surface)
-        } else {
-            Some(&self.surface)
+    pub fn surface_for(&self, target: SurfaceTarget) -> &ViewSurfaceState {
+        self.surface_opt(target).unwrap_or(&self.surface)
+    }
+
+    pub fn surface_mut_for(&mut self, target: SurfaceTarget) -> Option<&mut ViewSurfaceState> {
+        match target {
+            SurfaceTarget::Root => Some(&mut self.surface),
+            SurfaceTarget::Embedded(depth) => {
+                self.embedded_stack.get_mut(depth).map(|e| &mut e.surface)
+            }
         }
     }
 
-    pub fn surface_mut_for(&mut self, is_embedded: bool) -> Option<&mut ViewSurfaceState> {
-        if is_embedded {
-            self.embedded.as_mut().map(|e| &mut e.surface)
-        } else {
-            Some(&mut self.surface)
+    /// Applies and atomically persists a host-governed `plugin_prefs.toml` patch for `plugin_id`.
+    pub fn persist_plugin_prefs(
+        &mut self,
+        plugin_id: &str,
+        patch: &BTreeMap<String, Option<String>>,
+    ) {
+        if patch.is_empty() || plugin_id.trim().is_empty() {
+            return;
         }
+        if self.plugin_prefs.apply_patch(plugin_id, patch) {
+            let _ = self.plugin_prefs.save();
+            self.cache.clear();
+        }
+    }
+
+    /// Opens the full-window table preview modal over the current preview workspace.
+    pub fn open_table_modal(
+        &mut self,
+        headers: Vec<Vec<InlineSpan>>,
+        rows: Vec<Vec<Vec<InlineSpan>>>,
+        alignments: Vec<TableAlignment>,
+        cx: &mut Context<Self>,
+    ) {
+        self.webview.hide_soft();
+        self.surface.table_modal = Some(TableModalState {
+            headers,
+            rows,
+            alignments,
+            h_scroll: ScrollHandle::new(),
+            v_scroll: ScrollHandle::new(),
+        });
+        cx.notify();
     }
 
     /// Releases all GPU image textures & SVG `RenderImage`s owned by `surface` immediately via
@@ -163,6 +209,7 @@ impl GlimpseViewer {
         if let Some(lb) = surface.lightbox.take() {
             drop_img(lb.image);
         }
+        surface.table_modal = None;
         surface.svg_sources.clear();
         surface.parsed_svgs.clear();
         surface.media_sources.clear();
@@ -170,32 +217,59 @@ impl GlimpseViewer {
 
     pub fn release_surface_images(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         Self::release_surface_images_for(&mut self.surface, window, cx);
-        if let Some(emb) = &mut self.embedded {
+        for emb in &mut self.embedded_stack {
             Self::release_surface_images_for(&mut emb.surface, window, cx);
         }
     }
 
-    pub fn clear_embedded_slot(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
-        if let Some(mut emb) = self.embedded.take() {
-            if let Some(win) = window {
+    /// Truncates the recursive embedded preview stack starting at `from_depth`, releasing GPU
+    /// textures and deleting any temporary extracted files owned by removed slots.
+    pub fn truncate_embedded_stack(
+        &mut self,
+        from_depth: usize,
+        mut window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        if from_depth >= self.embedded_stack.len() {
+            return;
+        }
+        let removed: Vec<EmbeddedSlotState> = self.embedded_stack.drain(from_depth..).collect();
+        for mut emb in removed {
+            if let Some(win) = window.as_deref_mut() {
                 Self::release_surface_images_for(&mut emb.surface, win, cx);
             }
             if let Some(tmp) = emb.temp_file_to_cleanup.take() {
                 let _ = fs::remove_file(tmp);
             }
-            self.webview.hide();
         }
+        self.webview.hide_and_clear();
     }
 
-    /// Closes the active embedded preview slot immediately (collapsing its split on the current
-    /// frame) and dispatches the parent plugin's declarative `on_close` event, if declared.
-    pub fn close_embedded_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let on_close = self.embedded.as_mut().and_then(|emb| emb.on_close.take());
-        self.clear_embedded_slot(Some(window), cx);
-        if let Some(target) = on_close {
-            self.dispatch_event(target, false, window, cx);
+    /// Closes the embedded preview slot at `depth` (and any deeper descendants) immediately,
+    /// dispatching its parent plugin's declarative `on_close` event if declared.
+    pub fn close_embedded_at(&mut self, depth: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if depth >= self.embedded_stack.len() {
+            return;
         }
+        let parent_target = if depth == 0 {
+            SurfaceTarget::Root
+        } else {
+            SurfaceTarget::Embedded(depth - 1)
+        };
+        let on_close = self.embedded_stack[depth].on_close.take();
+        self.truncate_embedded_stack(depth, Some(window), cx);
+        if let Some(target) = on_close {
+            self.dispatch_event(target, parent_target, window, cx);
+        }
+        self.refresh_search_matches();
         cx.notify();
+    }
+
+    /// Closes the deepest active embedded preview slot (used by `Esc` and header Back button).
+    pub fn close_top_embedded_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(last) = self.embedded_stack.len().checked_sub(1) {
+            self.close_embedded_at(last, window, cx);
+        }
     }
 
     pub fn load_current(
@@ -218,8 +292,8 @@ impl GlimpseViewer {
                 .is_some_and(|prev| now.duration_since(prev) < RAPID_NAV_BURST_WINDOW);
         self.last_nav_at = Some(now);
 
-        self.webview.hide();
-        self.clear_embedded_slot(Some(window), cx);
+        self.webview.hide_and_clear();
+        self.truncate_embedded_stack(0, Some(window), cx);
         self.status_notice = None;
         self.error_info = None;
         crate::crash_guard::clear_pending_ui_error();
@@ -328,52 +402,45 @@ impl GlimpseViewer {
     }
 
     /// Re-fetches active primary and/or embedded [`PluginView`]s in place after a live locale or
-    /// dark/light theme change, preserving scroll position and any open embedded preview file.
+    /// dark/light theme change, preserving scroll position and any open embedded preview stack.
     pub fn reload_active_views_for_context(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let render_ctx = self.render_context();
 
-        // If an embedded preview is currently open (e.g. a file inside a folder or archive),
-        // refresh the embedded view in place without deleting its backing temp file.
-        if let Some(emb) = &mut self.embedded {
-            emb.decode_generation = emb.decode_generation.wrapping_add(1);
-            let emb_gen = emb.decode_generation;
-            let slot_id = emb.slot_id.clone();
-            let open_path = emb.target_path().clone();
-            let worker = Arc::clone(&self.worker);
-            let cache = Arc::clone(&self.cache);
-            let emb_ctx = render_ctx.clone();
-            cx.spawn_in(window, async move |weak_self, cx| {
-                let p_bg = open_path.clone();
-                let result = cx
-                    .background_executor()
-                    .spawn(
-                        async move { open_via_worker_cached(&p_bg, &worker, &cache, 3, &emb_ctx) },
-                    )
-                    .await;
-                let _ = weak_self.update_in(cx, |this, window, cx| {
-                    let matches_slot = this
-                        .embedded
-                        .as_ref()
-                        .is_some_and(|e| e.slot_id == slot_id && e.decode_generation == emb_gen);
-                    if !matches_slot {
-                        return;
-                    }
-                    if let Ok(child_view) = result {
-                        if let Some(emb) = &mut this.embedded {
-                            Self::release_surface_images_for(&mut emb.surface, window, cx);
-                            emb.surface = ViewSurfaceState::default();
-                            emb.loading = false;
-                            emb.error = None;
-                            emb.view = Some(child_view.clone());
+        if !self.embedded_stack.is_empty() {
+            for depth in 0..self.embedded_stack.len() {
+                let emb_gen = EMBEDDED_SLOT_GEN.fetch_add(1, Ordering::Relaxed);
+                let (slot_id, open_path) = {
+                    let emb = &mut self.embedded_stack[depth];
+                    emb.decode_generation = emb_gen;
+                    (emb.slot_id.clone(), emb.target_path().clone())
+                };
+                let worker = Arc::clone(&self.worker);
+                let cache = Arc::clone(&self.cache);
+                let emb_ctx = render_ctx.clone();
+                cx.spawn_in(window, async move |weak_self, cx| {
+                    let p_bg = open_path.clone();
+                    let result = cx
+                        .background_executor()
+                        .spawn(async move {
+                            open_via_worker_cached(&p_bg, &worker, &cache, 3, &emb_ctx)
+                        })
+                        .await;
+                    let _ = weak_self.update_in(cx, |this, window, cx| {
+                        let matches_slot = this.embedded_stack.get(depth).is_some_and(|e| {
+                            e.slot_id == slot_id && e.decode_generation == emb_gen
+                        });
+                        if !matches_slot {
+                            return;
                         }
-                        this.prepare_view_surfaces(&child_view, true, &open_path, window, cx);
-                        this.refresh_search_matches();
-                        this.maintenance_wake.notify();
-                        cx.notify();
-                    }
-                });
-            })
-            .detach();
+                        if let Ok(child_view) = result {
+                            this.apply_embedded_view_in_place(
+                                depth, child_view, &open_path, window, cx,
+                            );
+                        }
+                    });
+                })
+                .detach();
+            }
             return;
         }
 
@@ -411,6 +478,8 @@ impl GlimpseViewer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.persist_plugin_prefs(&view.plugin_id, &view.persist_prefs);
+
         let same_scroll_preserve = self
             .view
             .as_ref()
@@ -438,7 +507,7 @@ impl GlimpseViewer {
         self.error_info = None;
         window.set_window_title(&format!("Glimpse — {}", view.title));
 
-        self.prepare_view_surfaces(&view, false, path, window, cx);
+        self.prepare_view_surfaces(&view, SurfaceTarget::Root, path, window, cx);
         if !self.surface.animated_rasters.is_empty() {
             self.maintenance_wake.notify();
         }
@@ -454,12 +523,121 @@ impl GlimpseViewer {
             }
         }
 
-        // Check if this view contains a `UiNode::EmbeddedPreview` and auto-sync its nested slot.
+        // Check if this view contains a `UiNode::EmbeddedPreview` and auto-sync depth 0.
         if let Some((slot_id, target, title_override, on_close)) = find_embedded_preview(&view.body)
         {
-            self.sync_embedded_slot(slot_id, target, title_override, on_close, window, cx);
+            self.sync_embedded_slot_at(
+                SurfaceTarget::Root,
+                slot_id,
+                target,
+                title_override,
+                on_close,
+                window,
+                cx,
+            );
         } else {
-            self.clear_embedded_slot(Some(window), cx);
+            self.truncate_embedded_stack(0, Some(window), cx);
+        }
+
+        self.refresh_search_matches();
+        self.maintenance_wake.notify();
+        cx.notify();
+    }
+
+    /// Replaces the `PluginView` inside `embedded_stack[depth]` and recursively syncs any nested
+    /// `UiNode::EmbeddedPreview` emitted by that child container (e.g. Archive inside Folder).
+    pub fn apply_embedded_view(
+        &mut self,
+        depth: usize,
+        view: Arc<PluginView>,
+        path: &Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.apply_embedded_view_inner(depth, view, path, true, window, cx);
+    }
+
+    fn apply_embedded_view_in_place(
+        &mut self,
+        depth: usize,
+        view: Arc<PluginView>,
+        path: &Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.apply_embedded_view_inner(depth, view, path, false, window, cx);
+    }
+
+    fn apply_embedded_view_inner(
+        &mut self,
+        depth: usize,
+        view: Arc<PluginView>,
+        path: &Path,
+        sync_children: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if depth >= self.embedded_stack.len() {
+            return;
+        }
+        self.persist_plugin_prefs(&view.plugin_id, &view.persist_prefs);
+
+        let (prev_scrolls, prev_sidebar_open) = {
+            let emb = &self.embedded_stack[depth];
+            let same = emb
+                .view
+                .as_ref()
+                .is_some_and(|prev| prev.plugin_id == view.plugin_id && prev.title == view.title);
+            if same {
+                (
+                    emb.surface
+                        .scroll_handles
+                        .iter()
+                        .map(|(k, h)| (k.clone(), h.offset()))
+                        .collect::<Vec<_>>(),
+                    emb.surface.sidebar_open,
+                )
+            } else {
+                (Vec::new(), None)
+            }
+        };
+
+        {
+            let emb = &mut self.embedded_stack[depth];
+            Self::release_surface_images_for(&mut emb.surface, window, cx);
+            emb.surface = ViewSurfaceState::default();
+            emb.surface.sidebar_open = prev_sidebar_open;
+            emb.loading = false;
+            emb.error = None;
+            emb.view = Some(view.clone());
+        }
+
+        let target = SurfaceTarget::Embedded(depth);
+        self.prepare_view_surfaces(&view, target, path, window, cx);
+        if let Some(emb) = self.embedded_stack.get(depth) {
+            for (k, off) in prev_scrolls {
+                if let Some(h) = emb.surface.scroll_handles.get(&k) {
+                    h.set_offset(off);
+                }
+            }
+        }
+
+        if sync_children {
+            if let Some((slot_id, next_target, title_override, on_close)) =
+                find_embedded_preview(&view.body)
+            {
+                self.sync_embedded_slot_at(
+                    target,
+                    slot_id,
+                    next_target,
+                    title_override,
+                    on_close,
+                    window,
+                    cx,
+                );
+            } else {
+                self.truncate_embedded_stack(depth + 1, Some(window), cx);
+            }
         }
 
         self.refresh_search_matches();
@@ -468,8 +646,9 @@ impl GlimpseViewer {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn sync_embedded_slot(
+    pub fn sync_embedded_slot_at(
         &mut self,
+        parent: SurfaceTarget,
         slot_id: String,
         target: EmbeddedTarget,
         title_override: Option<String>,
@@ -477,7 +656,17 @@ impl GlimpseViewer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(existing) = &mut self.embedded
+        let depth = parent.child_depth();
+        if depth >= MAX_EMBEDDED_DEPTH {
+            self.status_notice = Some(self.locale.strings().toast_max_nested_depth.to_string());
+            cx.notify();
+            return;
+        }
+        if depth > self.embedded_stack.len() {
+            return;
+        }
+
+        if let Some(existing) = self.embedded_stack.get_mut(depth)
             && existing.slot_id == slot_id
             && existing.target == target
         {
@@ -485,7 +674,8 @@ impl GlimpseViewer {
             existing.on_close = on_close;
             return;
         }
-        self.clear_embedded_slot(Some(window), cx);
+
+        self.truncate_embedded_stack(depth, Some(window), cx);
 
         let temp_cleanup = match &target {
             EmbeddedTarget::TempFile { path, .. } => Some(path.clone()),
@@ -495,8 +685,8 @@ impl GlimpseViewer {
             EmbeddedTarget::Path { path } | EmbeddedTarget::TempFile { path, .. } => path.clone(),
         };
 
-        let gen_id = self.decode_generation.wrapping_add(1);
-        self.embedded = Some(EmbeddedSlotState {
+        let gen_id = EMBEDDED_SLOT_GEN.fetch_add(1, Ordering::Relaxed);
+        self.embedded_stack.push(EmbeddedSlotState {
             slot_id: slot_id.clone(),
             target,
             title_override,
@@ -523,30 +713,22 @@ impl GlimpseViewer {
 
             let _ = weak_self.update_in(cx, |this, window, cx| {
                 let matches_slot = this
-                    .embedded
-                    .as_ref()
+                    .embedded_stack
+                    .get(depth)
                     .is_some_and(|e| e.slot_id == slot_id && e.decode_generation == gen_id);
                 if !matches_slot {
                     return;
                 }
                 match result {
                     Ok(child_view) => {
-                        if let Some(emb) = &mut this.embedded {
-                            emb.loading = false;
-                            emb.error = None;
-                            emb.view = Some(child_view.clone());
-                        }
-                        this.prepare_view_surfaces(&child_view, true, &open_path, window, cx);
-                        this.refresh_search_matches();
-                        this.maintenance_wake.notify();
-                        cx.notify();
+                        this.apply_embedded_view(depth, child_view, &open_path, window, cx);
                     }
                     Err(err) => {
                         let info = extract_worker_error(&err).cloned().unwrap_or_else(|| {
                             PreviewErrorInfo::from_anyhow_or_core("glimpse-viewer", &err)
                                 .with_path(&open_path)
                         });
-                        if let Some(emb) = &mut this.embedded {
+                        if let Some(emb) = this.embedded_stack.get_mut(depth) {
                             emb.loading = false;
                             emb.error = Some(info);
                         }
@@ -563,7 +745,7 @@ impl GlimpseViewer {
     pub fn prepare_view_surfaces(
         &mut self,
         view: &PluginView,
-        is_embedded: bool,
+        target: SurfaceTarget,
         target_path: &Path,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -585,9 +767,12 @@ impl GlimpseViewer {
 
         let base_dir = target_path.parent();
         let search = self.search.matcher.clone();
-        let surface = self
-            .surface_mut_for(is_embedded)
-            .expect("target surface active");
+        let default_checkerboard = self
+            .plugin_prefs
+            .for_plugin(&view.plugin_id)
+            .get("checkerboard")
+            .is_some_and(|v| v == "true");
+        let surface = self.surface_mut_for(target).expect("target surface active");
         surface.host_basic_fields = build_host_basic_fields(target_path);
 
         let mut roots = vec![&view.body];
@@ -602,6 +787,7 @@ impl GlimpseViewer {
                 surface,
                 &search,
                 base_dir,
+                default_checkerboard,
                 &mut remote_urls,
                 &mut input_specs,
                 &mut selectable_count,
@@ -647,31 +833,31 @@ impl GlimpseViewer {
                         this.last_ime_composing_at = Some(Instant::now());
                     }
                     let val = input.read(cx).value().to_string();
-                    if let Some(s) = this.surface_mut_for(is_embedded)
+                    if let Some(s) = this.surface_mut_for(target)
                         && let Some((_, stored)) = s.text_inputs.get_mut(&id_for_sub)
                     {
                         *stored = val.clone();
                     }
                     match event {
                         InputEvent::Change => {
-                            if let Some(target) = &on_change {
-                                let t = inject_event_payload(target, val);
-                                this.dispatch_event(t, is_embedded, window, cx);
+                            if let Some(evt) = &on_change {
+                                let t = inject_event_payload(evt, val);
+                                this.dispatch_event(t, target, window, cx);
                             } else {
                                 cx.notify();
                             }
                         }
                         InputEvent::PressEnter { .. } => {
-                            if let Some(target) = &on_submit {
-                                let t = inject_event_payload(target, val);
-                                this.dispatch_event(t, is_embedded, window, cx);
+                            if let Some(evt) = &on_submit {
+                                let t = inject_event_payload(evt, val);
+                                this.dispatch_event(t, target, window, cx);
                             }
                         }
                         _ => {}
                     }
                 },
             );
-            let target_surface = self.surface_mut_for(is_embedded).unwrap();
+            let target_surface = self.surface_mut_for(target).unwrap();
             target_surface
                 .text_inputs
                 .insert(input_id, (entity, initial_val));
@@ -688,9 +874,7 @@ impl GlimpseViewer {
                 .collect();
             let img_gen = self.remote_image_gen.load(Ordering::Relaxed);
             let tx = self.remote_img_tx.clone();
-            self.surface_mut_for(is_embedded)
-                .unwrap()
-                .pending_remote_images = unique_urls.len();
+            self.surface_mut_for(target).unwrap().pending_remote_images = unique_urls.len();
 
             for url in unique_urls {
                 let tx_one = tx.clone();
@@ -700,7 +884,7 @@ impl GlimpseViewer {
                         return;
                     }
                     if let Some(bytes) = fetch_remote_image_bytes(&url) {
-                        let _ = tx_one.send((img_gen, is_embedded, url, bytes));
+                        let _ = tx_one.send((img_gen, target, url, bytes));
                     }
                 });
             }
@@ -713,7 +897,7 @@ impl GlimpseViewer {
     pub fn ensure_media_surfaces_prepared(&mut self, window: &mut Window, cx: &App) {
         let scale_factor = window.scale_factor().max(1.0);
         Self::prepare_surface_media(&mut self.surface, scale_factor, window, cx);
-        if let Some(emb) = &mut self.embedded {
+        for emb in &mut self.embedded_stack {
             Self::prepare_surface_media(&mut emb.surface, scale_factor, window, cx);
         }
     }
@@ -886,11 +1070,11 @@ impl GlimpseViewer {
         let cur_img_gen = self.remote_image_gen.load(Ordering::Relaxed);
         let mut changed = false;
 
-        while let Ok((img_gen, is_embedded, url, bytes)) = self.remote_img_rx.try_recv() {
+        while let Ok((img_gen, target, url, bytes)) = self.remote_img_rx.try_recv() {
             if img_gen != cur_img_gen {
                 continue;
             }
-            if let Some(surface) = self.surface_mut_for(is_embedded) {
+            if let Some(surface) = self.surface_mut_for(target) {
                 surface.pending_remote_images = surface.pending_remote_images.saturating_sub(1);
                 if let Some((fmt, w, h)) = sniff_image_format_and_dims(&bytes) {
                     if fmt == ImageFormatKind::Svg {
@@ -909,7 +1093,7 @@ impl GlimpseViewer {
             if res.generation != self.decode_generation {
                 continue;
             }
-            if let Some(surface) = self.surface_mut_for(res.is_embedded)
+            if let Some(surface) = self.surface_mut_for(res.target)
                 && let Some(vt) = surface.virtual_texts.get_mut(&res.node_id)
             {
                 if vt.viewport_hl_cache.len() + res.entries.len() > MAX_VIEWPORT_HL_CACHE_ENTRIES {
@@ -933,13 +1117,13 @@ impl GlimpseViewer {
     /// mid-line horizontal slices of minified multi-MB files).
     pub fn request_viewport_highlights(
         &mut self,
-        is_embedded: bool,
+        target: SurfaceTarget,
         requests: Vec<(String, String, ViewportSliceKey)>,
     ) {
         if requests.is_empty() {
             return;
         }
-        let Some(view) = self.view_for(is_embedded).cloned() else {
+        let Some(view) = self.view_for(target).cloned() else {
             return;
         };
 
@@ -951,7 +1135,7 @@ impl GlimpseViewer {
 
         let mut grouped: std::collections::HashMap<(String, String), Vec<ViewportSliceKey>> =
             std::collections::HashMap::new();
-        let Some(surf) = self.surface_mut_for(is_embedded) else {
+        let Some(surf) = self.surface_mut_for(target) else {
             return;
         };
 
@@ -1080,7 +1264,7 @@ impl GlimpseViewer {
                 if !results.is_empty() {
                     let _ = tx.send(ViewportHighlightResult {
                         generation,
-                        is_embedded,
+                        target,
                         node_id,
                         entries: results,
                     });
@@ -1092,17 +1276,17 @@ impl GlimpseViewer {
     /// Universal event dispatcher for ALL header items, status pills, buttons, rows, tabs, and menus.
     pub fn dispatch_event(
         &mut self,
-        target: EventTarget,
-        is_embedded: bool,
+        event_target: EventTarget,
+        surface_target: SurfaceTarget,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        match target {
+        match event_target {
             EventTarget::Host { effect } => {
-                self.execute_host_effect(effect, is_embedded, window, cx);
+                self.execute_host_effect(effect, surface_target, window, cx);
             }
             EventTarget::Plugin { event_id, payload } => {
-                self.dispatch_plugin_event(is_embedded, event_id, payload, window, cx);
+                self.dispatch_plugin_event(surface_target, event_id, payload, window, cx);
             }
             EventTarget::Contributor {
                 plugin_id,
@@ -1112,7 +1296,7 @@ impl GlimpseViewer {
                 busy_label,
             } => {
                 self.dispatch_contributor_event(
-                    is_embedded,
+                    surface_target,
                     plugin_id,
                     capability,
                     action_id,
@@ -1128,7 +1312,7 @@ impl GlimpseViewer {
     pub fn execute_host_effect(
         &mut self,
         effect: HostEffect,
-        is_embedded: bool,
+        target: SurfaceTarget,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1141,14 +1325,13 @@ impl GlimpseViewer {
             }
             HostEffect::CopyBlobImage { blob_id, format } => {
                 if let Some(img) = self
-                    .surface_opt(is_embedded)
+                    .surface_opt(target)
                     .and_then(|sf| sf.blob_images.get(&blob_id))
                 {
                     cx.write_to_clipboard(ClipboardItem::new_image(img.as_ref()));
                     self.status_notice = Some(s.toast_image_copied.into());
-                } else if let Some(bytes) = self
-                    .view_for(is_embedded)
-                    .and_then(|v| v.blobs.get(&blob_id))
+                } else if let Some(bytes) =
+                    self.view_for(target).and_then(|v| v.blobs.get(&blob_id))
                 {
                     let img = Image::from_bytes(to_gpui_image_format(format), bytes.clone());
                     cx.write_to_clipboard(ClipboardItem::new_image(&img));
@@ -1173,11 +1356,11 @@ impl GlimpseViewer {
                 caption,
             } => {
                 let img_opt = self
-                    .surface_opt(is_embedded)
+                    .surface_opt(target)
                     .and_then(|sf| sf.blob_images.get(&blob_id))
                     .cloned()
                     .or_else(|| {
-                        self.view_for(is_embedded)
+                        self.view_for(target)
                             .and_then(|v| v.blobs.get(&blob_id))
                             .map(|bytes| {
                                 Arc::new(Image::from_bytes(
@@ -1187,7 +1370,7 @@ impl GlimpseViewer {
                             })
                     });
                 if let Some(image) = img_opt {
-                    self.webview.hide();
+                    self.webview.hide_soft();
                     self.surface.lightbox = Some(LightboxState {
                         image,
                         caption,
@@ -1201,15 +1384,18 @@ impl GlimpseViewer {
             HostEffect::InstallPluginPackage { path } => {
                 self.install_plugin_package(PathBuf::from(path), cx);
             }
-            HostEffect::OpenEmbeddedPreview { slot_id, target } => {
-                self.sync_embedded_slot(slot_id, target, None, None, window, cx);
+            HostEffect::OpenEmbeddedPreview {
+                slot_id,
+                target: emb_target,
+            } => {
+                self.sync_embedded_slot_at(target, slot_id, emb_target, None, None, window, cx);
             }
             HostEffect::CloseEmbeddedPreview { .. } => {
-                self.clear_embedded_slot(Some(window), cx);
+                self.truncate_embedded_stack(target.child_depth(), Some(window), cx);
                 cx.notify();
             }
             HostEffect::ScrollListTo { list_id, index } => {
-                if let Some(sf) = self.surface_mut_for(is_embedded) {
+                if let Some(sf) = self.surface_mut_for(target) {
                     if let Some(flow) = sf.page_flows.get_mut(&list_id) {
                         let clamped = index.min(flow.page_count.saturating_sub(1));
                         flow.active_page = clamped;
@@ -1237,17 +1423,17 @@ impl GlimpseViewer {
                 }
             }
             HostEffect::PageFlowZoom { flow_id, delta } => {
-                self.adjust_page_flow_zoom(is_embedded, &flow_id, delta as isize, None, cx);
+                self.adjust_page_flow_zoom(target, &flow_id, delta as isize, None, cx);
             }
             HostEffect::PageFlowSetFit { flow_id, mode } => {
-                self.set_page_flow_fit(is_embedded, &flow_id, mode, cx);
+                self.set_page_flow_fit(target, &flow_id, mode, cx);
             }
             HostEffect::PageFlowToggleDualPage { flow_id } => {
-                self.toggle_page_flow_dual_page(is_embedded, &flow_id, cx);
+                self.toggle_page_flow_dual_page(target, &flow_id, cx);
             }
             HostEffect::MediaZoom { media_id, delta } => {
-                let (w, h) = self.media_dims_for(is_embedded, &media_id);
-                if let Some(sf) = self.surface_mut_for(is_embedded) {
+                let (w, h) = self.media_dims_for(target, &media_id);
+                if let Some(sf) = self.surface_mut_for(target) {
                     sf.media_stages.entry(media_id).or_default().zoom_at(
                         w,
                         h,
@@ -1258,7 +1444,7 @@ impl GlimpseViewer {
                 cx.notify();
             }
             HostEffect::MediaReset { media_id } => {
-                if let Some(sf) = self.surface_mut_for(is_embedded) {
+                if let Some(sf) = self.surface_mut_for(target) {
                     if let Some(stage) = sf.media_stages.get_mut(&media_id) {
                         stage.reset();
                     }
@@ -1270,13 +1456,13 @@ impl GlimpseViewer {
                 cx.notify();
             }
             HostEffect::MediaRotateCw { media_id } => {
-                if let Some(sf) = self.surface_mut_for(is_embedded) {
+                if let Some(sf) = self.surface_mut_for(target) {
                     sf.media_transforms.entry(media_id).or_default().rotate_cw();
                 }
                 cx.notify();
             }
             HostEffect::MediaRotateCcw { media_id } => {
-                if let Some(sf) = self.surface_mut_for(is_embedded) {
+                if let Some(sf) = self.surface_mut_for(target) {
                     sf.media_transforms
                         .entry(media_id)
                         .or_default()
@@ -1285,7 +1471,7 @@ impl GlimpseViewer {
                 cx.notify();
             }
             HostEffect::MediaFlipH { media_id } => {
-                if let Some(sf) = self.surface_mut_for(is_embedded) {
+                if let Some(sf) = self.surface_mut_for(target) {
                     sf.media_transforms
                         .entry(media_id)
                         .or_default()
@@ -1294,7 +1480,7 @@ impl GlimpseViewer {
                 cx.notify();
             }
             HostEffect::MediaFlipV { media_id } => {
-                if let Some(sf) = self.surface_mut_for(is_embedded) {
+                if let Some(sf) = self.surface_mut_for(target) {
                     sf.media_transforms
                         .entry(media_id)
                         .or_default()
@@ -1303,7 +1489,7 @@ impl GlimpseViewer {
                 cx.notify();
             }
             HostEffect::MediaZoomOneToOne { media_id } => {
-                if let Some(sf) = self.surface_mut_for(is_embedded) {
+                if let Some(sf) = self.surface_mut_for(target) {
                     sf.media_stages
                         .entry(media_id)
                         .or_default()
@@ -1312,9 +1498,22 @@ impl GlimpseViewer {
                 cx.notify();
             }
             HostEffect::MediaToggleCheckerboard { media_id } => {
-                if let Some(sf) = self.surface_mut_for(is_embedded) {
+                let next_val = if let Some(sf) = self.surface_mut_for(target) {
                     let entry = sf.media_checkerboards.entry(media_id).or_insert(false);
                     *entry = !*entry;
+                    Some(*entry)
+                } else {
+                    None
+                };
+                if let Some(enabled) = next_val
+                    && let Some(plugin_id) = self.view_for(target).map(|v| v.plugin_id.clone())
+                {
+                    let mut patch = BTreeMap::new();
+                    patch.insert(
+                        "checkerboard".to_string(),
+                        Some(if enabled { "true" } else { "false" }.to_string()),
+                    );
+                    self.persist_plugin_prefs(&plugin_id, &patch);
                 }
                 cx.notify();
             }
@@ -1331,7 +1530,7 @@ impl GlimpseViewer {
                     .native_surface
                     .send_command(&surface_id, &command, payload.as_deref())
                     && let Some((sid, snap)) = self.native_surface.poll_state(true)
-                    && let Some(sf) = self.surface_mut_for(is_embedded)
+                    && let Some(sf) = self.surface_mut_for(target)
                 {
                     sf.surface_states.insert(sid, snap);
                     cx.notify();
@@ -1341,7 +1540,7 @@ impl GlimpseViewer {
                 suggested_name,
                 source,
             } => {
-                self.execute_save_file(suggested_name, source, is_embedded, cx);
+                self.execute_save_file(suggested_name, source, target, cx);
             }
             HostEffect::ToggleWordWrap => {
                 self.prefs.word_wrap = !self.prefs.word_wrap;
@@ -1386,7 +1585,7 @@ impl GlimpseViewer {
         &mut self,
         suggested_name: String,
         source: SaveSource,
-        is_embedded: bool,
+        target: SurfaceTarget,
         cx: &mut Context<Self>,
     ) {
         enum ResolvedSave {
@@ -1399,7 +1598,7 @@ impl GlimpseViewer {
             SaveSource::Text { content } => ResolvedSave::Bytes(content.into_bytes()),
             SaveSource::Blob { blob_id } => {
                 let Some(bytes) = self
-                    .view_for(is_embedded)
+                    .view_for(target)
                     .and_then(|v| v.blobs.get(&blob_id))
                     .cloned()
                 else {
@@ -1527,7 +1726,7 @@ impl GlimpseViewer {
     /// immediately followed by the initial live `on_change` for instant click-to-seek.
     pub fn begin_slider_drag(
         &mut self,
-        is_embedded: bool,
+        target: SurfaceTarget,
         start: SliderDragStart,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1539,12 +1738,12 @@ impl GlimpseViewer {
             start.max,
             start.step,
         );
-        if let Some(sf) = self.surface_mut_for(is_embedded) {
+        if let Some(sf) = self.surface_mut_for(target) {
             sf.slider_drags.insert(start.slider_id.clone(), initial);
         }
         let formatted = Self::format_slider_value(initial);
         self.active_slider = Some(ActiveSliderDrag {
-            is_embedded,
+            target,
             slider_id: start.slider_id,
             bounds: start.bounds,
             min: start.min,
@@ -1557,16 +1756,11 @@ impl GlimpseViewer {
         });
 
         if let Some(drag_start_target) = start.on_drag_start {
-            self.dispatch_event(
-                drag_start_target.with_value(&formatted),
-                is_embedded,
-                window,
-                cx,
-            );
+            self.dispatch_event(drag_start_target.with_value(&formatted), target, window, cx);
         }
         let resolved_change = start.on_change.with_value(&formatted);
         if matches!(resolved_change, EventTarget::Host { .. }) {
-            self.dispatch_event(resolved_change, is_embedded, window, cx);
+            self.dispatch_event(resolved_change, target, window, cx);
         } else {
             cx.notify();
         }
@@ -1587,7 +1781,7 @@ impl GlimpseViewer {
             self.finish_active_slider_drag(Some(pos), window, cx);
             return;
         }
-        let (is_embedded, slider_id, next, dispatch_target) = {
+        let (target, slider_id, next, dispatch_target) = {
             let Some(drag) = self.active_slider.as_mut() else {
                 return;
             };
@@ -1598,20 +1792,20 @@ impl GlimpseViewer {
             let should_dispatch = value_changed
                 && matches!(drag.on_change, EventTarget::Host { .. })
                 && drag.last_dispatch_at.elapsed() >= SLIDER_LIVE_THROTTLE;
-            let target = if should_dispatch {
+            let evt = if should_dispatch {
                 drag.last_dispatch_at = Instant::now();
                 Some(drag.on_change.with_value(&Self::format_slider_value(next)))
             } else {
                 None
             };
-            (drag.is_embedded, drag.slider_id.clone(), next, target)
+            (drag.target, drag.slider_id.clone(), next, evt)
         };
 
-        if let Some(sf) = self.surface_mut_for(is_embedded) {
+        if let Some(sf) = self.surface_mut_for(target) {
             sf.slider_drags.insert(slider_id, next);
         }
-        if let Some(target) = dispatch_target {
-            self.dispatch_event(target, is_embedded, window, cx);
+        if let Some(evt) = dispatch_target {
+            self.dispatch_event(evt, target, window, cx);
         } else {
             cx.notify();
         }
@@ -1633,7 +1827,7 @@ impl GlimpseViewer {
             }
             None => drag.last_value,
         };
-        if let Some(sf) = self.surface_mut_for(drag.is_embedded) {
+        if let Some(sf) = self.surface_mut_for(drag.target) {
             sf.slider_drags.remove(&drag.slider_id);
         }
         let formatted = Self::format_slider_value(final_val);
@@ -1641,7 +1835,7 @@ impl GlimpseViewer {
             .on_commit
             .unwrap_or(drag.on_change)
             .with_value(&formatted);
-        self.dispatch_event(final_target, drag.is_embedded, window, cx);
+        self.dispatch_event(final_target, drag.target, window, cx);
     }
 
     /// Opens a `Select` dropdown via OS-native popup menu when an OS child surface (`NativeSurface` /
@@ -1649,7 +1843,7 @@ impl GlimpseViewer {
     #[allow(clippy::too_many_arguments)]
     pub fn handle_select_open(
         &mut self,
-        is_embedded: bool,
+        target: SurfaceTarget,
         select_id: String,
         selected: String,
         options: Vec<SelectOption>,
@@ -1670,8 +1864,8 @@ impl GlimpseViewer {
             if let Some(idx) = native_platform().show_popup_menu(self.raw_hwnd, &menu_items)
                 && let Some(chosen) = options.get(idx)
             {
-                let target = on_change.with_value(&chosen.value);
-                self.dispatch_event(target, is_embedded, window, cx);
+                let evt = on_change.with_value(&chosen.value);
+                self.dispatch_event(evt, target, window, cx);
                 return;
             }
             // On Windows/macOS where the native popup handles dismissal directly, stop here
@@ -1680,7 +1874,7 @@ impl GlimpseViewer {
             return;
         }
 
-        if let Some(sf) = self.surface_mut_for(is_embedded) {
+        if let Some(sf) = self.surface_mut_for(target) {
             if sf.open_select_id.as_deref() == Some(select_id.as_str()) {
                 sf.open_select_id = None;
             } else {
@@ -1693,11 +1887,11 @@ impl GlimpseViewer {
     /// Toggles single-page / dual-page spread layout on a `UiNode::PageFlow`.
     pub fn toggle_page_flow_dual_page(
         &mut self,
-        is_embedded: bool,
+        target: SurfaceTarget,
         flow_id: &str,
         cx: &mut Context<Self>,
     ) {
-        let Some(sf) = self.surface_mut_for(is_embedded) else {
+        let Some(sf) = self.surface_mut_for(target) else {
             return;
         };
         let handle = sf.scroll_handles.get(flow_id).cloned();
@@ -1720,8 +1914,8 @@ impl GlimpseViewer {
 
     /// Activates the declarative `fallback` subtree of a failed `UiNode::NativeSurface` (e.g.
     /// wiring its nested `UiNode::WebFrame` strictly after native surface initialization fails).
-    pub fn activate_surface_fallback(&mut self, is_embedded: bool, surface_id: &str) {
-        let Some(view) = self.view_for(is_embedded).cloned() else {
+    pub fn activate_surface_fallback(&mut self, target: SurfaceTarget, surface_id: &str) {
+        let Some(view) = self.view_for(target).cloned() else {
             return;
         };
         let fallback_wf = view.body.find_map(&mut |node| match node {
@@ -1746,7 +1940,7 @@ impl GlimpseViewer {
             _ => None,
         });
         if let Some(wf) = fallback_wf
-            && let Some(sf) = self.surface_mut_for(is_embedded)
+            && let Some(sf) = self.surface_mut_for(target)
         {
             sf.active_webframe = Some(wf);
         }
@@ -1758,61 +1952,78 @@ impl GlimpseViewer {
         if events.is_empty() {
             return;
         }
-        let is_embedded = self.embedded.is_some();
+        let target = self.active_target();
         for (event_id, payload) in events {
-            if event_id == "__save_base64__" {
-                if let Some(raw) = payload
-                    && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
-                    && let Some(name) = val.get("name").and_then(|v| v.as_str())
-                    && let Some(b64) = val.get("base64").and_then(|v| v.as_str())
-                    && let Some(bytes) = decode_base64(b64)
-                {
-                    self.save_raw_bytes(name.to_string(), bytes, cx);
+            match event_id.as_str() {
+                "__save_base64__" => {
+                    if let Some(raw) = payload
+                        && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
+                        && let Some(name) = val.get("name").and_then(|v| v.as_str())
+                        && let Some(b64) = val.get("base64").and_then(|v| v.as_str())
+                        && let Some(bytes) = decode_base64(b64)
+                    {
+                        self.save_raw_bytes(name.to_string(), bytes, cx);
+                    }
                 }
-            } else if event_id == "__copy_text__" {
-                if let Some(text) = payload {
-                    self.execute_host_effect(
-                        HostEffect::CopyText { text, toast: None },
-                        is_embedded,
-                        window,
-                        cx,
-                    );
+                "__copy_text__" => {
+                    if let Some(text) = payload {
+                        self.execute_host_effect(
+                            HostEffect::CopyText { text, toast: None },
+                            target,
+                            window,
+                            cx,
+                        );
+                    }
                 }
-            } else {
-                self.dispatch_plugin_event(is_embedded, event_id, payload, window, cx);
+                "__web_find_state__" => {
+                    if let Some(raw) = payload
+                        && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
+                    {
+                        self.search.web_total =
+                            val.get("total").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                        self.search.web_active =
+                            val.get("active").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                        self.search.web_error = val
+                            .get("error")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string);
+                        cx.notify();
+                    }
+                }
+                "__open_search__" => {
+                    self.search.show = true;
+                    self.search
+                        .input
+                        .update(cx, |input, cx| input.focus(window, cx));
+                    cx.notify();
+                }
+                "__close_search__" => {
+                    if self.search.show {
+                        self.close_search_bar(window, cx);
+                    }
+                }
+                _ => {
+                    self.dispatch_plugin_event(target, event_id, payload, window, cx);
+                }
             }
         }
     }
 
     fn dispatch_plugin_event(
         &mut self,
-        is_embedded: bool,
+        target: SurfaceTarget,
         event_id: String,
         payload: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (plugin_id, path, session_state) = if is_embedded {
-            let Some(emb) = &self.embedded else {
-                return;
-            };
-            let Some(v) = &emb.view else {
-                return;
-            };
-            (
-                v.plugin_id.clone(),
-                emb.target_path().clone(),
-                v.session_state.clone(),
-            )
-        } else {
-            let Some(v) = &self.view else {
-                return;
-            };
-            let Some(p) = self.current_path().cloned() else {
-                return;
-            };
-            (v.plugin_id.clone(), p, v.session_state.clone())
+        let Some(v) = self.view_for(target) else {
+            return;
         };
+        let Some(path) = self.path_for(target) else {
+            return;
+        };
+        let (plugin_id, session_state) = (v.plugin_id.clone(), v.session_state.clone());
 
         let worker = Arc::clone(&self.worker);
         let gen_id = self.decode_generation;
@@ -1841,16 +2052,13 @@ impl GlimpseViewer {
                 match result {
                     Ok(WorkerDispatchResult::View(new_view)) => {
                         let arc_view: Arc<PluginView> = Arc::from(new_view);
-                        if is_embedded {
-                            if let Some(emb) = &mut this.embedded {
-                                Self::release_surface_images_for(&mut emb.surface, window, cx);
-                                emb.surface = ViewSurfaceState::default();
-                                emb.view = Some(arc_view.clone());
+                        match target {
+                            SurfaceTarget::Root => {
+                                this.apply_primary_view(arc_view, &path, window, cx);
                             }
-                            this.prepare_view_surfaces(&arc_view, true, &path, window, cx);
-                            cx.notify();
-                        } else {
-                            this.apply_primary_view(arc_view, &path, window, cx);
+                            SurfaceTarget::Embedded(depth) => {
+                                this.apply_embedded_view(depth, arc_view, &path, window, cx);
+                            }
                         }
                     }
                     Ok(WorkerDispatchResult::Effects {
@@ -1858,22 +2066,27 @@ impl GlimpseViewer {
                         session_state: next_session,
                     }) => {
                         if let Some(next_st) = next_session {
-                            if is_embedded {
-                                if let Some(emb) = &mut this.embedded
-                                    && let Some(v) = &mut emb.view
-                                {
-                                    let mut cloned = (**v).clone();
-                                    cloned.session_state = Some(next_st);
-                                    *v = Arc::new(cloned);
+                            match target {
+                                SurfaceTarget::Root => {
+                                    if let Some(v) = &mut this.view {
+                                        let mut cloned = (**v).clone();
+                                        cloned.session_state = Some(next_st);
+                                        *v = Arc::new(cloned);
+                                    }
                                 }
-                            } else if let Some(v) = &mut this.view {
-                                let mut cloned = (**v).clone();
-                                cloned.session_state = Some(next_st);
-                                *v = Arc::new(cloned);
+                                SurfaceTarget::Embedded(depth) => {
+                                    if let Some(emb) = this.embedded_stack.get_mut(depth)
+                                        && let Some(v) = &mut emb.view
+                                    {
+                                        let mut cloned = (**v).clone();
+                                        cloned.session_state = Some(next_st);
+                                        *v = Arc::new(cloned);
+                                    }
+                                }
                             }
                         }
                         for eff in effects {
-                            this.execute_host_effect(eff, is_embedded, window, cx);
+                            this.execute_host_effect(eff, target, window, cx);
                         }
                     }
                     Err(err) => {
@@ -1889,7 +2102,7 @@ impl GlimpseViewer {
     #[allow(clippy::too_many_arguments)]
     fn dispatch_contributor_event(
         &mut self,
-        is_embedded: bool,
+        target: SurfaceTarget,
         plugin_id: String,
         capability: String,
         action_id: String,
@@ -1898,25 +2111,16 @@ impl GlimpseViewer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (view, target_path) = if is_embedded {
-            let Some(emb) = &self.embedded else {
-                return;
-            };
-            let Some(v) = emb.view.clone() else {
-                return;
-            };
-            (v, emb.target_path().clone())
-        } else {
-            let Some(v) = self.view.clone() else {
-                return;
-            };
-            let Some(p) = self.current_path().cloned() else {
-                return;
-            };
-            (v, p)
+        let Some(view) = self.view_for(target).cloned() else {
+            return;
+        };
+        let Some(target_path) = self.path_for(target) else {
+            return;
         };
 
-        let surf = self.surface_mut_for(is_embedded).unwrap();
+        let Some(surf) = self.surface_mut_for(target) else {
+            return;
+        };
 
         // 1. Instant 0 ms toggle if a reversible `VirtualTextOverlay` already exists for this action.
         let matching_vt_id = surf.virtual_texts.iter().find_map(|(id, vt)| {
@@ -1930,7 +2134,7 @@ impl GlimpseViewer {
             let raw_orig = find_virtual_text_by_id(&view.body, &node_id)
                 .map(|(_, content, _, _)| content.to_string());
             let orig_hl = find_virtual_text_hl_by_id(&view.body, &node_id);
-            let surf = self.surface_mut_for(is_embedded).unwrap();
+            let surf = self.surface_mut_for(target).unwrap();
             if let Some(vt) = surf.virtual_texts.get_mut(&node_id)
                 && let Some(ov) = &mut vt.overlay
             {
@@ -2012,7 +2216,7 @@ impl GlimpseViewer {
                 if this.decode_generation != gen_id {
                     return;
                 }
-                if let Some(sf) = this.surface_mut_for(is_embedded) {
+                if let Some(sf) = this.surface_mut_for(target) {
                     sf.busy_contributor = None;
                 }
 
@@ -2025,7 +2229,7 @@ impl GlimpseViewer {
                     }) => {
                         let search = this.search.matcher.clone();
                         if let Some(vt) = this
-                            .surface_mut_for(is_embedded)
+                            .surface_mut_for(target)
                             .map(|s| s.virtual_texts.entry(node_id).or_default())
                         {
                             vt.viewport_hl_cache.clear();
@@ -2050,21 +2254,18 @@ impl GlimpseViewer {
                     }
                     Ok(ContributorActionResponse::ReplaceView { view: new_view }) => {
                         let arc_view: Arc<PluginView> = Arc::from(new_view);
-                        if is_embedded {
-                            if let Some(emb) = &mut this.embedded {
-                                Self::release_surface_images_for(&mut emb.surface, window, cx);
-                                emb.surface = ViewSurfaceState::default();
-                                emb.view = Some(arc_view.clone());
+                        match target {
+                            SurfaceTarget::Root => {
+                                this.apply_primary_view(arc_view, &target_path, window, cx);
                             }
-                            this.prepare_view_surfaces(&arc_view, true, &target_path, window, cx);
-                            cx.notify();
-                        } else {
-                            this.apply_primary_view(arc_view, &target_path, window, cx);
+                            SurfaceTarget::Embedded(depth) => {
+                                this.apply_embedded_view(depth, arc_view, &target_path, window, cx);
+                            }
                         }
                     }
                     Ok(ContributorActionResponse::Effects { effects }) => {
                         for eff in effects {
-                            this.execute_host_effect(eff, is_embedded, window, cx);
+                            this.execute_host_effect(eff, target, window, cx);
                         }
                         cx.notify();
                     }
@@ -2081,8 +2282,8 @@ impl GlimpseViewer {
         .detach();
     }
 
-    pub fn media_dims_for(&self, is_embedded: bool, media_id: &str) -> (u32, u32) {
-        if let Some(v) = self.view_for(is_embedded)
+    pub fn media_dims_for(&self, target: SurfaceTarget, media_id: &str) -> (u32, u32) {
+        if let Some(v) = self.view_for(target)
             && let Some((w, h)) = find_media_dims(&v.body, media_id)
         {
             return (w.unwrap_or(800).max(1), h.unwrap_or(600).max(1));
@@ -2095,10 +2296,10 @@ impl GlimpseViewer {
         if let Some(view) = self.view.clone() {
             rebuild_vt_caches_for(&view.body, &mut self.surface, &search);
         }
-        if let Some(emb) = &mut self.embedded
-            && let Some(view) = emb.view.clone()
-        {
-            rebuild_vt_caches_for(&view.body, &mut emb.surface, &search);
+        for emb in &mut self.embedded_stack {
+            if let Some(view) = emb.view.clone() {
+                rebuild_vt_caches_for(&view.body, &mut emb.surface, &search);
+            }
         }
     }
 
@@ -2196,7 +2397,7 @@ impl GlimpseViewer {
         let fallback_vp = (fallback_w.max(240.0), fallback_h);
 
         Self::sync_surface_page_flows(&mut self.surface, fallback_vp);
-        if let Some(emb) = &mut self.embedded {
+        for emb in &mut self.embedded_stack {
             Self::sync_surface_page_flows(&mut emb.surface, fallback_vp);
         }
     }
@@ -2258,29 +2459,29 @@ impl GlimpseViewer {
     /// with zero plugin worker re-rendering.
     pub fn adjust_page_flow_zoom(
         &mut self,
-        is_embedded: bool,
+        target: SurfaceTarget,
         flow_id: &str,
         delta: isize,
         cursor_pos: Option<Point<Pixels>>,
         cx: &mut Context<Self>,
     ) {
-        let target = if delta == 0 {
+        let zoom_target = if delta == 0 {
             PageFlowZoomTarget::Reset
         } else {
             PageFlowZoomTarget::Step(delta)
         };
-        self.apply_page_flow_zoom(is_embedded, flow_id, target, cursor_pos, cx);
+        self.apply_page_flow_zoom(target, flow_id, zoom_target, cursor_pos, cx);
     }
 
     fn apply_page_flow_zoom(
         &mut self,
-        is_embedded: bool,
+        surface_target: SurfaceTarget,
         flow_id: &str,
         target: PageFlowZoomTarget,
         cursor_pos: Option<Point<Pixels>>,
         cx: &mut Context<Self>,
     ) {
-        let Some(sf) = self.surface_mut_for(is_embedded) else {
+        let Some(sf) = self.surface_mut_for(surface_target) else {
             return;
         };
         let handle = sf.scroll_handles.get(flow_id).cloned();
@@ -2374,7 +2575,7 @@ impl GlimpseViewer {
     /// double click toggles comfortably between fit mode and cursor-anchored 175% magnification.
     pub fn page_flow_mouse_down(
         &mut self,
-        is_embedded: bool,
+        target: SurfaceTarget,
         flow_id: &str,
         pos: Point<Pixels>,
         click_count: usize,
@@ -2382,21 +2583,21 @@ impl GlimpseViewer {
     ) {
         if click_count >= 2 {
             let is_zoomed_in = self
-                .surface_opt(is_embedded)
+                .surface_opt(target)
                 .and_then(|sf| sf.page_flows.get(flow_id))
                 .is_some_and(|f| {
                     f.effective_fit() == PageFitMode::Manual || f.effective_zoom_ratio() > 1.15
                 });
-            let target = if is_zoomed_in {
+            let zoom_target = if is_zoomed_in {
                 PageFlowZoomTarget::Reset
             } else {
                 PageFlowZoomTarget::Exact(1.75)
             };
-            self.apply_page_flow_zoom(is_embedded, flow_id, target, Some(pos), cx);
+            self.apply_page_flow_zoom(target, flow_id, zoom_target, Some(pos), cx);
             return;
         }
 
-        let Some(sf) = self.surface_mut_for(is_embedded) else {
+        let Some(sf) = self.surface_mut_for(target) else {
             return;
         };
         if let Some(h) = sf.scroll_handles.get(flow_id).cloned()
@@ -2420,7 +2621,7 @@ impl GlimpseViewer {
         cx: &mut Context<Self>,
     ) {
         let mut changed = Self::update_surface_page_flow_drag(&mut self.surface, pos, left_pressed);
-        if let Some(emb) = &mut self.embedded {
+        for emb in &mut self.embedded_stack {
             changed |= Self::update_surface_page_flow_drag(&mut emb.surface, pos, left_pressed);
         }
         if changed {
@@ -2469,7 +2670,7 @@ impl GlimpseViewer {
         for flow in self.surface.page_flows.values_mut() {
             changed |= flow.end_drag();
         }
-        if let Some(emb) = &mut self.embedded {
+        for emb in &mut self.embedded_stack {
             for flow in emb.surface.page_flows.values_mut() {
                 changed |= flow.end_drag();
             }
@@ -2482,12 +2683,12 @@ impl GlimpseViewer {
     /// Switches fit mode (`FitWidth` / `FitPage` / `Auto`) on a `UiNode::PageFlow` in place.
     pub fn set_page_flow_fit(
         &mut self,
-        is_embedded: bool,
+        target: SurfaceTarget,
         flow_id: &str,
         mode: PageFitMode,
         cx: &mut Context<Self>,
     ) {
-        let Some(sf) = self.surface_mut_for(is_embedded) else {
+        let Some(sf) = self.surface_mut_for(target) else {
             return;
         };
         let handle = sf.scroll_handles.get(flow_id).cloned();
@@ -2593,6 +2794,7 @@ fn collect_node_surfaces(
     surface: &mut ViewSurfaceState,
     search: &crate::ui_runtime::SearchMatcher,
     base_dir: Option<&Path>,
+    default_checkerboard: bool,
     remote_urls: &mut Vec<String>,
     input_specs: &mut Vec<InputSpec>,
     selectable_count: &mut usize,
@@ -2608,6 +2810,7 @@ fn collect_node_surfaces(
                     surface,
                     search,
                     base_dir,
+                    default_checkerboard,
                     remote_urls,
                     input_specs,
                     selectable_count,
@@ -2624,6 +2827,7 @@ fn collect_node_surfaces(
                 surface,
                 search,
                 base_dir,
+                default_checkerboard,
                 remote_urls,
                 input_specs,
                 selectable_count,
@@ -2638,6 +2842,7 @@ fn collect_node_surfaces(
                 surface,
                 search,
                 base_dir,
+                default_checkerboard,
                 remote_urls,
                 input_specs,
                 selectable_count,
@@ -2650,6 +2855,7 @@ fn collect_node_surfaces(
                 surface,
                 search,
                 base_dir,
+                default_checkerboard,
                 remote_urls,
                 input_specs,
                 selectable_count,
@@ -2665,6 +2871,7 @@ fn collect_node_surfaces(
                     surface,
                     search,
                     base_dir,
+                    default_checkerboard,
                     remote_urls,
                     input_specs,
                     selectable_count,
@@ -2680,6 +2887,9 @@ fn collect_node_surfaces(
         }
         UiNode::RichText { .. } => {
             *selectable_count += 1;
+        }
+        UiNode::RichTable { id, .. } => {
+            surface.scroll_handles.entry(id.clone()).or_default();
         }
         UiNode::VirtualText {
             id,
@@ -2708,6 +2918,7 @@ fn collect_node_surfaces(
                     surface,
                     search,
                     base_dir,
+                    default_checkerboard,
                     remote_urls,
                     input_specs,
                     selectable_count,
@@ -2727,6 +2938,7 @@ fn collect_node_surfaces(
                             surface,
                             search,
                             base_dir,
+                            default_checkerboard,
                             remote_urls,
                             input_specs,
                             selectable_count,
@@ -2746,6 +2958,12 @@ fn collect_node_surfaces(
             if *interactive {
                 surface.media_stages.entry(id.clone()).or_default();
                 surface.media_sources.insert(id.clone(), source.clone());
+                if default_checkerboard {
+                    surface
+                        .media_checkerboards
+                        .entry(id.clone())
+                        .or_insert(true);
+                }
             }
             prepare_media_source(id, source, view, surface, base_dir, remote_urls, cx);
         }

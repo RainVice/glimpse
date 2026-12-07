@@ -212,11 +212,7 @@ mod tests {
         let req = WorkerRequest::Open {
             path: PathBuf::from("/tmp/sample.rs"),
             max_redirects: 3,
-            context: RenderContext {
-                locale: "zh-CN".into(),
-                dark_mode: true,
-                plugin_dir: None,
-            },
+            context: RenderContext::new("zh-CN", true),
         };
         let mut buf = Vec::new();
         write_worker_request(&mut buf, &req).unwrap();

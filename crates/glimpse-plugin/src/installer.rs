@@ -146,6 +146,7 @@ pub fn uninstall_plugin(plugin_id: &str, plugins_dir: impl AsRef<Path>) -> Resul
     if target_dir.exists() {
         retry_fs_op(|| fs::remove_dir_all(&target_dir))?;
     }
+    let _ = glimpse_core::PluginPrefsStore::remove_plugin_and_save(&safe_id);
     Ok(())
 }
 

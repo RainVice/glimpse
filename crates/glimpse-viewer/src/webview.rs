@@ -483,9 +483,23 @@ mod native {
             }
         }
 
+        /// Hides the child WebView immediately (`< 1ms`) while preserving its loaded DOM/page
+        /// state so toggling modes within the same file (e.g. WebView <-> Source) never stalls
+        /// the UI thread or reloads the page when switching back.
+        pub fn hide_soft(&mut self) {
+            self.pending_reveal_since = None;
+            if let Some(wv) = &self.webview
+                && self.visible
+            {
+                let _ = wv.set_visible(false);
+                self.visible = false;
+                self.hidden_since = Some(Instant::now());
+            }
+        }
+
         /// Hides the warm child WebView and clears its DOM to `about:blank` without killing the
-        /// underlying WebView2 / WKWebView process, making subsequent WebFrame opens instant (<30ms).
-        pub fn hide(&mut self) {
+        /// underlying WebView2 / WKWebView process (used when switching files or closing preview).
+        pub fn hide_and_clear(&mut self) {
             self.expecting_content.store(false, Ordering::Release);
             self.pending_reveal_since = None;
             if let Ok(mut guard) = self.shared_html.lock() {
@@ -557,7 +571,7 @@ mod native {
             bg_rgba: (u8, u8, u8, u8),
         ) {
             let Some(target) = target else {
-                self.hide();
+                self.hide_soft();
                 return;
             };
 
@@ -632,7 +646,7 @@ mod native {
                     let fallback_elapsed = self
                         .pending_reveal_since
                         .is_some_and(|since| since.elapsed() >= WEBVIEW_REVEAL_FALLBACK);
-                    if ready || fallback_elapsed {
+                    if ready || fallback_elapsed || self.pending_reveal_since.is_none() {
                         let _ = wv.set_visible(true);
                         self.visible = true;
                         self.hidden_since = None;
@@ -665,6 +679,7 @@ mod native {
                 .with_visible(false)
                 .with_focused(false)
                 .with_background_color(bg_rgba)
+                .with_initialization_script(super::WEBVIEW_FIND_INIT_SCRIPT)
                 .with_custom_protocol(LOCAL_SCHEME.to_string(), move |_id, req| {
                     let method = req.method().as_str();
                     let uri_path = req.uri().path();
@@ -836,7 +851,9 @@ mod native {
 
         pub fn eval_script(&self, _script: &str) {}
 
-        pub fn hide(&mut self) {}
+        pub fn hide_soft(&mut self) {}
+
+        pub fn hide_and_clear(&mut self) {}
 
         pub fn reap_if_idle(&mut self, _max_idle: Duration) -> bool {
             false
@@ -855,6 +872,236 @@ mod native {
         }
     }
 }
+
+/// Non-destructive CSS Custom Highlight API find-in-page script injected into every WebView page
+/// (`LocalFile`, `Html`, `Url`). Supports case sensitivity, whole word, regex, Shadow DOM, live
+/// match counters over `window.ipc.postMessage`, and intercepts `Ctrl/Cmd+F` to open Glimpse's
+/// native docked search bar instead of the browser popup.
+#[cfg_attr(not(any(target_os = "windows", target_os = "macos")), allow(dead_code))]
+pub const WEBVIEW_FIND_INIT_SCRIPT: &str = r#"(function(){
+if (window.__glimpseFindInstalled) return;
+window.__glimpseFindInstalled = true;
+const SKIP_TAGS = new Set(['SCRIPT','STYLE','NOSCRIPT','TEMPLATE','TITLE','HEAD']);
+const MAX_MATCHES = 2000;
+let ranges = [];
+let activeIdx = 0;
+let lastQuery = '';
+
+function postEmit(id, payload) {
+  try {
+    if (window.ipc && typeof window.ipc.postMessage === 'function') {
+      const obj = payload === undefined ? { event_id: id } : { event_id: id, payload: String(payload) };
+      window.ipc.postMessage('glimpse:emit:' + JSON.stringify(obj));
+    }
+  } catch (_) {}
+}
+
+function ensureStyle() {
+  if (document.getElementById('__glimpse_find_style')) return;
+  const st = document.createElement('style');
+  st.id = '__glimpse_find_style';
+  st.textContent = '::highlight(glimpse-find){background:rgba(250,204,21,0.42);color:inherit;}' +
+    '::highlight(glimpse-find-active){background:rgba(249,115,22,0.78);color:#fff;}';
+  (document.head || document.documentElement).appendChild(st);
+}
+
+function isHidden(el) {
+  if (!el || el.nodeType !== 1) return false;
+  const tag = el.tagName;
+  if (SKIP_TAGS.has(tag)) return true;
+  if (el.hidden) return true;
+  try {
+    const cs = window.getComputedStyle(el);
+    if (cs && (cs.display === 'none' || cs.visibility === 'hidden')) return true;
+  } catch (_) {}
+  return false;
+}
+
+function collectTextNodes(root, out) {
+  if (!root) return;
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT);
+  let node = walker.nextNode();
+  while (node) {
+    if (node.nodeType === 1) {
+      if (isHidden(node)) {
+        // Skip subtree
+        let next = node.nextSibling;
+        let cur = node;
+        while (!next && cur && cur !== root) {
+          cur = cur.parentNode;
+          next = cur ? cur.nextSibling : null;
+        }
+        if (!next) break;
+        walker.currentNode = next;
+        node = next;
+        continue;
+      }
+      if (node.shadowRoot) collectTextNodes(node.shadowRoot, out);
+    } else if (node.nodeType === 3) {
+      const parent = node.parentElement;
+      if (node.nodeValue && node.nodeValue.trim().length > 0 && (!parent || !isHidden(parent))) {
+        out.push(node);
+      }
+    }
+    node = walker.nextNode();
+  }
+}
+
+function escapeRe(s) {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function applyHighlights() {
+  if (typeof CSS !== 'undefined' && CSS.highlights && typeof Highlight !== 'undefined') {
+    ensureStyle();
+    if (ranges.length === 0) {
+      CSS.highlights.delete('glimpse-find');
+      CSS.highlights.delete('glimpse-find-active');
+      return;
+    }
+    CSS.highlights.set('glimpse-find', new Highlight(...ranges));
+    const act = ranges[activeIdx];
+    if (act) {
+      CSS.highlights.set('glimpse-find-active', new Highlight(act));
+    }
+  } else {
+    try {
+      const sel = window.getSelection && window.getSelection();
+      if (sel) {
+        sel.removeAllRanges();
+        if (ranges[activeIdx]) sel.addRange(ranges[activeIdx]);
+      }
+    } catch (_) {}
+  }
+}
+
+function scrollToActive() {
+  const r = ranges[activeIdx];
+  if (!r) return;
+  try {
+    const rect = r.getBoundingClientRect();
+    if (rect && (rect.width > 0 || rect.height > 0)) {
+      const targetY = window.scrollY + rect.top - window.innerHeight * 0.4;
+      window.scrollTo(0, Math.max(0, targetY));
+      return;
+    }
+  } catch (_) {}
+  try {
+    const el = r.startContainer && r.startContainer.parentElement;
+    if (el && typeof el.scrollIntoView === 'function') {
+      el.scrollIntoView({ block: 'center', inline: 'nearest' });
+    }
+  } catch (_) {}
+}
+
+function report(err) {
+  postEmit('__web_find_state__', JSON.stringify({
+    total: ranges.length,
+    active: ranges.length > 0 ? activeIdx : 0,
+    error: err || null
+  }));
+}
+
+window.__glimpseFindClear = function() {
+  ranges = [];
+  activeIdx = 0;
+  lastQuery = '';
+  if (typeof CSS !== 'undefined' && CSS.highlights) {
+    CSS.highlights.delete('glimpse-find');
+    CSS.highlights.delete('glimpse-find-active');
+  } else {
+    try {
+      const sel = window.getSelection && window.getSelection();
+      if (sel) sel.removeAllRanges();
+    } catch (_) {}
+  }
+  report(null);
+};
+
+window.__glimpseFind = function(query, opts) {
+  opts = opts || {};
+  lastQuery = query || '';
+  ranges = [];
+  activeIdx = 0;
+  if (!lastQuery) {
+    window.__glimpseFindClear();
+    return;
+  }
+  let pat = opts.useRegex ? lastQuery : escapeRe(lastQuery);
+  if (opts.wholeWord) pat = '\\b(?:' + pat + ')\\b';
+  let re;
+  try {
+    re = new RegExp(pat, opts.caseSensitive ? 'g' : 'gi');
+  } catch (e) {
+    applyHighlights();
+    report(String(e && e.message ? e.message : e));
+    return;
+  }
+  const nodes = [];
+  collectTextNodes(document.body || document.documentElement, nodes);
+  for (let i = 0; i < nodes.length && ranges.length < MAX_MATCHES; i++) {
+    const tn = nodes[i];
+    const txt = tn.nodeValue || '';
+    re.lastIndex = 0;
+    let m;
+    while ((m = re.exec(txt)) !== null && ranges.length < MAX_MATCHES) {
+      if (m[0].length === 0) {
+        re.lastIndex++;
+        continue;
+      }
+      const r = document.createRange();
+      r.setStart(tn, m.index);
+      r.setEnd(tn, m.index + m[0].length);
+      ranges.push(r);
+    }
+  }
+  applyHighlights();
+  scrollToActive();
+  report(null);
+};
+
+window.__glimpseFindStep = function(delta) {
+  if (ranges.length === 0) {
+    return;
+  }
+  activeIdx = ((activeIdx + (delta || 1)) % ranges.length + ranges.length) % ranges.length;
+  applyHighlights();
+  scrollToActive();
+  report(null);
+};
+
+window.addEventListener('keydown', function(e) {
+  if ((e.ctrlKey || e.metaKey) && !e.altKey && (e.key === 'f' || e.key === 'F')) {
+    e.preventDefault();
+    e.stopPropagation();
+    postEmit('__open_search__');
+  } else if (e.key === 'Escape' && lastQuery) {
+    postEmit('__close_search__');
+  }
+}, true);
+})();"#;
+
+/// Safely builds a JS invocation for `window.__glimpseFind(query, opts)` using JSON serialization.
+pub fn build_webview_find_script(
+    query: &str,
+    case_sensitive: bool,
+    whole_word: bool,
+    use_regex: bool,
+) -> String {
+    let q_json = serde_json::to_string(query).unwrap_or_else(|_| "\"\"".to_string());
+    format!(
+        "window.__glimpseFind && window.__glimpseFind({q_json}, {{caseSensitive:{case_sensitive},wholeWord:{whole_word},useRegex:{use_regex}}});"
+    )
+}
+
+/// Safely builds a JS invocation to step WebView search matches forward or backward.
+pub fn build_webview_find_step_script(delta: isize) -> String {
+    format!("window.__glimpseFindStep && window.__glimpseFindStep({delta});")
+}
+
+/// Safely builds a JS invocation to clear all WebView search highlights.
+pub const WEBVIEW_FIND_CLEAR_SCRIPT: &str =
+    "window.__glimpseFindClear && window.__glimpseFindClear();";
 
 /// Zero-dependency RFC 4648 Base64 decoder used for `__save_base64__` WebView screenshot exports.
 pub fn decode_base64(input: &str) -> Option<Vec<u8>> {
@@ -927,6 +1174,7 @@ mod tests {
     use gpui_kit::{Hsla, rgb};
 
     use super::{
+        WEBVIEW_FIND_CLEAR_SCRIPT, build_webview_find_script, build_webview_find_step_script,
         decode_base64, encode_path_to_file_url, hsla_to_bg_rgba_and_hex,
         local_protocol::{
             MAX_RANGE_CHUNK_BYTES, handle_local_request, inject_local_bridge_script,
@@ -1051,5 +1299,18 @@ mod tests {
             Some(b"Hello".as_slice())
         );
         assert_eq!(decode_base64("not!valid!b64"), None);
+    }
+
+    #[test]
+    fn builds_safe_webview_find_and_step_scripts() {
+        let find_js = build_webview_find_script("hello \"world\"", true, false, true);
+        assert!(find_js.contains("__glimpseFind"));
+        assert!(find_js.contains(r#""hello \"world\"""#));
+        assert!(find_js.contains("caseSensitive:true,wholeWord:false,useRegex:true"));
+
+        let step_js = build_webview_find_step_script(-1);
+        assert!(step_js.contains("__glimpseFindStep"));
+        assert!(step_js.contains("-1"));
+        assert!(WEBVIEW_FIND_CLEAR_SCRIPT.contains("__glimpseFindClear"));
     }
 }

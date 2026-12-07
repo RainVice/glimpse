@@ -4,8 +4,10 @@ pub mod capabilities;
 pub mod config;
 pub mod decoder;
 pub mod error_report;
+pub mod hotkeys;
 pub mod i18n;
 pub mod plugin;
+pub mod plugin_prefs;
 pub mod probe;
 pub mod ui;
 pub mod updates;
@@ -25,9 +27,17 @@ pub use error_report::{
     CORE_REPO_URL, ErrorSource, IssueTarget, PreviewErrorInfo, SystemBlockReason,
     normalize_http_url, percent_encode,
 };
+pub use hotkeys::{
+    HotkeyConfig, HotkeyModifiers, HotkeySlot, HotkeySpec, HotkeyValidationError, MOD_BIT_ALT,
+    MOD_BIT_CTRL, MOD_BIT_META, MOD_BIT_SHIFT, normalize_key_name, validate_for_slot,
+};
 pub use i18n::{Locale, Strings};
 pub use plugin::{
     CapabilityDecl, ManifestError, PluginManifest, PluginPermission, PluginRuntime, TargetMatchKind,
+};
+pub use plugin_prefs::{
+    MAX_KEYS_PER_PLUGIN, MAX_PREF_KEY_BYTES, MAX_PREF_PLUGINS, MAX_PREF_VALUE_BYTES,
+    PluginPrefsStore,
 };
 pub use probe::{FileProbe, PROBE_HEADER_LEN, ProbeError};
 pub use ui::{

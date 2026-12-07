@@ -164,6 +164,7 @@ fn open_plugin_manager_window(tab: PluginManagerTab, query: Option<&str>) {
         PluginManagerTab::Installed => "--tab=installed",
         PluginManagerTab::Updates => "--tab=updates",
         PluginManagerTab::Marketplace => "--tab=marketplace",
+        PluginManagerTab::Settings => "--tab=settings",
     };
     let viewer_bin = resolve_sibling_binary("glimpse-viewer");
     info!(viewer = %viewer_bin.display(), tab = tab_arg, query = ?clean_query, "launching standalone Plugin Manager window");
@@ -237,6 +238,25 @@ fn spawn_ipc_server(
                     DaemonCommand::RefreshUpdates => {
                         updater.refresh_local_plugins();
                     }
+                    DaemonCommand::ReloadConfig => {
+                        let cfg = AppConfig::load();
+                        native_platform().set_global_preview_hotkey(
+                            cfg.hotkeys.parsed_global_preview().as_ref(),
+                        );
+                        let _ = supervisor.send_if_running(&DaemonCommand::ReloadConfig);
+                    }
+                    DaemonCommand::Notify {
+                        title,
+                        body,
+                        open_plugin_manager,
+                    } => {
+                        let action = if open_plugin_manager {
+                            glimpse_platform::TrayNotificationAction::OpenPluginManager
+                        } else {
+                            glimpse_platform::TrayNotificationAction::None
+                        };
+                        native_platform().show_tray_notification(&title, &body, action);
+                    }
                     other => {
                         if let Err(err) = supervisor.dispatch(&other) {
                             warn!(error = %err, "failed to dispatch command to viewer");
@@ -281,7 +301,7 @@ fn spawn_keyboard_worker(
                 needs_trim = true;
 
                 match key {
-                    HookKey::Space => {
+                    HookKey::TriggerPreview => {
                         let now = Instant::now();
                         if last_space.is_some_and(|prev| now.duration_since(prev) < SPACE_DEBOUNCE)
                         {
@@ -296,12 +316,12 @@ fn spawn_keyboard_worker(
                                     paths: snapshot.selected,
                                 };
                                 if let Err(err) = supervisor.dispatch(&cmd) {
-                                    warn!(error = %err, "failed to toggle preview on Space");
+                                    warn!(error = %err, "failed to toggle preview on trigger hotkey");
                                 }
                             }
                             Ok(_) => {}
                             Err(err) => {
-                                debug!(error = %err, "selection query failed on Space");
+                                debug!(error = %err, "selection query failed on trigger hotkey");
                             }
                         }
                     }
@@ -355,7 +375,7 @@ fn follow_explorer_selection(
     let mut saw_cancel = false;
     while let Ok(next_key) = rx.try_recv() {
         match next_key {
-            HookKey::Space if preserve_space => saw_space = true,
+            HookKey::TriggerPreview if preserve_space => saw_space = true,
             HookKey::Escape | HookKey::Enter => saw_cancel = true,
             _ => {}
         }
@@ -541,6 +561,8 @@ fn main() -> Result<()> {
         shutdown.clone(),
     )?;
 
+    platform.set_global_preview_hotkey(config.hotkeys.parsed_global_preview().as_ref());
+
     if let Some(rx) = platform.start_keyboard_hook()? {
         spawn_keyboard_worker(rx, supervisor.clone(), shutdown.clone())?;
         info!("native global keyboard hook active");
@@ -585,6 +607,10 @@ fn main() -> Result<()> {
                     PluginManagerTab::Installed
                 };
                 open_plugin_manager_window(tab, None);
+                p.trim_working_set();
+            }
+            TrayCommand::OpenSettings => {
+                open_plugin_manager_window(PluginManagerTab::Settings, None);
                 p.trim_working_set();
             }
             TrayCommand::CheckForUpdates => {

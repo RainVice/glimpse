@@ -1,10 +1,11 @@
 use std::sync::{
     OnceLock,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU32, Ordering},
     mpsc::{self, Receiver, SyncSender},
 };
 
 use anyhow::Result;
+use glimpse_core::{HotkeySpec, MOD_BIT_ALT, MOD_BIT_CTRL, MOD_BIT_META, MOD_BIT_SHIFT};
 use tracing::warn;
 use windows::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, WPARAM},
@@ -12,13 +13,13 @@ use windows::Win32::{
         Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent},
         Input::KeyboardAndMouse::{
             GetAsyncKeyState, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_LWIN, VK_MENU, VK_RETURN,
-            VK_RIGHT, VK_RWIN, VK_SPACE, VK_UP,
+            VK_RIGHT, VK_RWIN, VK_SHIFT, VK_SPACE, VK_UP,
         },
         WindowsAndMessaging::{
             CallNextHookEx, DispatchMessageW, EVENT_SYSTEM_FOREGROUND, GetForegroundWindow,
             GetMessageW, HHOOK, KBDLLHOOKSTRUCT, MSG, SetWindowsHookExW, TranslateMessage,
             UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WINEVENT_OUTOFCONTEXT,
-            WINEVENT_SKIPOWNPROCESS, WM_KEYDOWN, WM_LBUTTONUP,
+            WINEVENT_SKIPOWNPROCESS, WM_KEYDOWN, WM_LBUTTONUP, WM_SYSKEYDOWN,
         },
     },
 };
@@ -29,6 +30,13 @@ use crate::HookKey;
 static HOOK_SENDER: OnceLock<SyncSender<HookKey>> = OnceLock::new();
 static FG_SENDER: OnceLock<SyncSender<bool>> = OnceLock::new();
 static FG_LAST_IN_FILE_MANAGER: AtomicBool = AtomicBool::new(false);
+/// Lock-free packed `(mod_bits << 16) | vk` for the global preview trigger (`0` = disabled).
+static GLOBAL_TRIGGER_PACKED: AtomicU32 = AtomicU32::new(VK_SPACE.0 as u32);
+
+pub(super) fn set_global_preview_hotkey(spec: Option<&HotkeySpec>) {
+    let packed = spec.and_then(HotkeySpec::to_win32_packed).unwrap_or(0);
+    GLOBAL_TRIGGER_PACKED.store(packed, Ordering::Release);
+}
 
 pub(super) fn start_foreground_watcher() -> Result<Option<Receiver<bool>>> {
     let (tx, rx) = mpsc::sync_channel::<bool>(16);
@@ -145,21 +153,36 @@ unsafe extern "system" fn fg_event_proc(
     }
 }
 
-/// Ultra-fast low-level keyboard hook callback (< 50µs, ZERO COM/UIA/IO).
+/// Ultra-fast low-level keyboard hook callback (< 30µs, ZERO locks/alloc/COM/IO).
 unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    if code >= 0 && (wparam.0 as u32) == WM_KEYDOWN {
+    let msg = wparam.0 as u32;
+    if code >= 0 && (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) {
         // SAFETY: `lparam` points to `KBDLLHOOKSTRUCT` for WH_KEYBOARD_LL.
         let kb = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
-        let has_modifier = unsafe {
-            GetAsyncKeyState(VK_CONTROL.0 as i32) < 0
-                || GetAsyncKeyState(VK_MENU.0 as i32) < 0
-                || GetAsyncKeyState(VK_LWIN.0 as i32) < 0
-                || GetAsyncKeyState(VK_RWIN.0 as i32) < 0
-        };
+        let mut mod_bits = 0u32;
+        unsafe {
+            if GetAsyncKeyState(VK_CONTROL.0 as i32) < 0 {
+                mod_bits |= MOD_BIT_CTRL;
+            }
+            if GetAsyncKeyState(VK_MENU.0 as i32) < 0 {
+                mod_bits |= MOD_BIT_ALT;
+            }
+            if GetAsyncKeyState(VK_SHIFT.0 as i32) < 0 {
+                mod_bits |= MOD_BIT_SHIFT;
+            }
+            if GetAsyncKeyState(VK_LWIN.0 as i32) < 0 || GetAsyncKeyState(VK_RWIN.0 as i32) < 0 {
+                mod_bits |= MOD_BIT_META;
+            }
+        }
 
-        if !has_modifier {
-            let mapped = match kb.vkCode as u16 {
-                v if v == VK_SPACE.0 => Some(HookKey::Space),
+        let vk = kb.vkCode & 0xFFFF;
+        let packed = (mod_bits << 16) | vk;
+        let target = GLOBAL_TRIGGER_PACKED.load(Ordering::Acquire);
+
+        let mapped = if target != 0 && packed == target {
+            Some(HookKey::TriggerPreview)
+        } else if mod_bits == 0 {
+            match vk as u16 {
                 v if v == VK_ESCAPE.0 => Some(HookKey::Escape),
                 v if v == VK_RETURN.0 => Some(HookKey::Enter),
                 v if v == VK_LEFT.0 => Some(HookKey::Left),
@@ -167,10 +190,13 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
                 v if v == VK_UP.0 => Some(HookKey::Up),
                 v if v == VK_DOWN.0 => Some(HookKey::Down),
                 _ => None,
-            };
-            if let (Some(key), Some(tx)) = (mapped, HOOK_SENDER.get()) {
-                let _ = tx.try_send(key);
             }
+        } else {
+            None
+        };
+
+        if let (Some(key), Some(tx)) = (mapped, HOOK_SENDER.get()) {
+            let _ = tx.try_send(key);
         }
     }
 

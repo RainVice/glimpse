@@ -3,6 +3,7 @@ pub mod data_grid;
 pub mod error_panel;
 pub mod media_stage;
 pub mod page_flow;
+pub mod rich_table;
 pub mod rich_text;
 pub mod virtual_list;
 pub mod virtual_text;
@@ -41,6 +42,7 @@ use crate::{
             render_interactive_media_stage,
         },
         page_flow::{PageFlowCallbacks, PageFlowState, render_page_flow},
+        rich_table::{OpenTableModalFn, render_rich_table_inline},
         rich_text::{
             OpenUrlFn, RichTextStyleOpts, apply_text_size, render_rich_text, render_vector_canvas,
         },
@@ -336,6 +338,7 @@ pub struct UiRenderCallbacks {
     pub on_page_flow_up: PageFlowMouseUpCb,
     pub on_slider_drag_start: SliderDragStartFn,
     pub on_select_open: SelectOpenFn,
+    pub on_open_table_modal: OpenTableModalFn,
 }
 
 pub struct UiRenderEnv<'a> {
@@ -353,7 +356,7 @@ pub struct UiRenderEnv<'a> {
     pub webview_visible: bool,
     pub failed_surfaces: &'a std::collections::HashSet<String>,
     pub callbacks: &'a UiRenderCallbacks,
-    /// Borrow-safe embedded slot renderer (`None` inside an already embedded slot).
+    /// Borrow-safe embedded slot renderer (`None` inside leaf pane without further nested preview).
     pub render_embedded: Option<RenderEmbeddedFn<'a>>,
     /// Active embedded preview `slot_id` (if any); allows `UiNode::Split` to collapse cleanly back
     /// to full-width `left` the instant the user clicks the host Back button without blank flicker.
@@ -457,6 +460,9 @@ pub fn render_ui_node(node: &UiNode, env: &UiRenderEnv<'_>, cx: &App) -> AnyElem
             }
             if *rounded {
                 el = el.rounded_lg();
+            }
+            if *has_border || *rounded {
+                el = el.overflow_hidden();
             }
             if *fill {
                 el = el.flex_1().w_full().min_h(px(0.0)).overflow_hidden();
@@ -861,6 +867,34 @@ pub fn render_ui_node(node: &UiNode, env: &UiRenderEnv<'_>, cx: &App) -> AnyElem
                 |child| render_ui_node(child, env, cx),
                 move |target, window, cx| dispatch(target, window, cx),
                 move |gid, r, c, window, cx| select_cell(gid, r, c, window, cx),
+                cx,
+            )
+        }
+
+        UiNode::RichTable {
+            id,
+            headers,
+            rows,
+            alignments,
+            expandable,
+        } => {
+            let handle = env
+                .surface
+                .scroll_handles
+                .get(id)
+                .cloned()
+                .unwrap_or_else(ScrollHandle::new);
+            render_rich_table_inline(
+                id,
+                headers,
+                rows,
+                alignments,
+                *expandable,
+                &handle,
+                env.search,
+                env.strings,
+                &env.callbacks.on_open_url,
+                &env.callbacks.on_open_table_modal,
                 cx,
             )
         }

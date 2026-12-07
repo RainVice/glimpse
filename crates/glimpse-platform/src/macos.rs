@@ -31,10 +31,47 @@ impl PlatformBridge for MacOsPlatform {
     }
 
     fn is_autostart_enabled(&self) -> bool {
-        false
+        macos_launch_agent_path().is_some_and(|p| p.is_file())
     }
 
-    fn set_autostart(&self, _enabled: bool) -> Result<()> {
+    fn set_autostart(&self, enabled: bool) -> Result<()> {
+        let Some(plist_path) = macos_launch_agent_path() else {
+            anyhow::bail!("HOME directory is not available for LaunchAgents");
+        };
+        if !enabled {
+            match std::fs::remove_file(&plist_path) {
+                Ok(()) => return Ok(()),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                Err(err) => return Err(err.into()),
+            }
+        }
+        let exe = std::env::current_exe()?;
+        let exe_str = exe.to_string_lossy();
+        let escaped = exe_str
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;");
+        if let Some(parent) = plist_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let plist = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>dev.glimpse.app</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>{escaped}</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+</dict>
+</plist>
+"#
+        );
+        std::fs::write(&plist_path, plist)?;
         Ok(())
     }
 
@@ -93,6 +130,10 @@ impl PlatformBridge for MacOsPlatform {
         macos_appkit::focus_standard_window(raw_handle);
     }
 
+    fn hide_standard_window(&self, raw_handle: isize) {
+        macos_appkit::hide_standard_window(raw_handle);
+    }
+
     fn show_popup_menu(
         &self,
         owner_handle: isize,
@@ -100,6 +141,15 @@ impl PlatformBridge for MacOsPlatform {
     ) -> Option<usize> {
         macos_appkit::show_popup_menu(owner_handle, items)
     }
+}
+
+fn macos_launch_agent_path() -> Option<std::path::PathBuf> {
+    std::env::var_os("HOME").map(|h| {
+        std::path::PathBuf::from(h)
+            .join("Library")
+            .join("LaunchAgents")
+            .join("dev.glimpse.app.plist")
+    })
 }
 
 mod macos_appkit {
@@ -259,6 +309,19 @@ mod macos_appkit {
                     let _ = msg1_ptr(win, sel("deminiaturize:"), ptr::null_mut());
                     let _ = msg1_ptr(win, sel("makeKeyAndOrderFront:"), ptr::null_mut());
                 }
+            }
+        }
+    }
+
+    pub(super) fn hide_standard_window(raw_handle: isize) {
+        if raw_handle == 0 {
+            return;
+        }
+        unsafe {
+            let ns_view = raw_handle as *mut c_void;
+            let win = msg0(ns_view, sel("window"));
+            if !win.is_null() {
+                let _ = msg1_ptr(win, sel("orderOut:"), ptr::null_mut());
             }
         }
     }

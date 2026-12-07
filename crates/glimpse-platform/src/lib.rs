@@ -13,7 +13,8 @@ use anyhow::Result;
 /// Global keystrokes and mouse-click selection triggers intercepted by the resident daemon.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HookKey {
-    Space,
+    /// Configurable global preview toggle shortcut (default `Space` on Windows).
+    TriggerPreview,
     Escape,
     Enter,
     Left,
@@ -33,6 +34,8 @@ pub enum TrayCommand {
     OpenPluginManager {
         updates_only: bool,
     },
+    /// Open the Settings & Custom Shortcuts tab in the standalone manager window.
+    OpenSettings,
     /// Manually trigger a check for both Glimpse core and plugin updates.
     CheckForUpdates,
     ToggleAutoStart,
@@ -66,6 +69,7 @@ pub enum TrayNotificationAction {
     None,
     UpdateApp,
     OpenPluginUpdates,
+    OpenPluginManager,
 }
 
 /// Item entry for OS-native popup menus rendered above hardware child surfaces (`NativeSurface`/`WebFrame`).
@@ -133,6 +137,9 @@ pub trait PlatformBridge: Send + Sync {
     fn is_autostart_enabled(&self) -> bool;
     fn set_autostart(&self, enabled: bool) -> Result<()>;
     fn start_keyboard_hook(&self) -> Result<Option<Receiver<HookKey>>>;
+    /// Atomically updates the global preview trigger shortcut matched by the OS keyboard hook
+    /// (`None` disables global trigger interception while keeping arrow/Esc/Enter follow intact).
+    fn set_global_preview_hotkey(&self, _spec: Option<&glimpse_core::HotkeySpec>) {}
     fn run_tray_loop(&self, on_command: Box<dyn Fn(TrayCommand) + Send + 'static>) -> Result<bool>;
     /// Updates the system tray icon badge (red dot), tooltip, and dynamic menu state.
     fn update_tray_state(&self, _state: TrayBadgeState) {}
@@ -158,6 +165,10 @@ pub trait PlatformBridge: Send + Sync {
     /// Restores (if minimized) and reliably brings a standard desktop window to the foreground
     /// without leaving always-on-top active afterwards.
     fn focus_standard_window(&self, _raw_handle: isize) {}
+
+    /// Hides a standard desktop window cleanly without terminating its process (used when the
+    /// Plugin Manager continues running background installs after the user closes the window).
+    fn hide_standard_window(&self, _raw_handle: isize) {}
 
     /// Configures a preview window as a hidden floating overlay (toolwindow + rounded corners +
     /// alpha=0, WITHOUT showing or activating it) and optionally positions it to `initial_rect`

@@ -116,6 +116,10 @@ impl PlatformBridge for WindowsPlatform {
         hooks::start_keyboard_hook()
     }
 
+    fn set_global_preview_hotkey(&self, spec: Option<&glimpse_core::HotkeySpec>) {
+        hooks::set_global_preview_hotkey(spec);
+    }
+
     fn run_tray_loop(&self, on_command: Box<dyn Fn(TrayCommand) + Send + 'static>) -> Result<bool> {
         tray::run_tray_loop(on_command)
     }
@@ -147,6 +151,10 @@ impl PlatformBridge for WindowsPlatform {
 
     fn focus_standard_window(&self, raw_handle: isize) {
         overlay::focus_standard_window(raw_handle);
+    }
+
+    fn hide_standard_window(&self, raw_handle: isize) {
+        overlay::hide_overlay(raw_handle);
     }
 
     fn configure_floating_overlay_hidden(

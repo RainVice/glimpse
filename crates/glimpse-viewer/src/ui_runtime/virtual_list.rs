@@ -229,12 +229,18 @@ where
             format!("vlist-{list_id}-item-{idx}").into(),
         ))
         .flex()
-        .flex_row()
-        .items_center()
         .w_full()
         .min_w(px(0.0))
         .flex_shrink_0()
         .rounded_lg();
+
+    if flush_doc && item.on_click.is_none() {
+        // Editorial document blocks (Markdown / HTML / Office) stretch to 100% width and strictly
+        // clip outer overflow so wide tables/code blocks scroll strictly INSIDE their own cards.
+        row = row.flex_col().items_stretch().overflow_hidden();
+    } else {
+        row = row.flex_row().items_center();
+    }
 
     if synced_active_idx.is_some() {
         // Reserve a constant 1px border on synced thumbnail cards so active highlight causes 0px shift.

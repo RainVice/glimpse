@@ -87,10 +87,21 @@ pub enum DispatchOutcome {
     },
 }
 
+/// Mtime-cached host-owned [`glimpse_core::PluginPrefsStore`] so worker processes reflect live
+/// preference edits from `glimpse-viewer` with a single `stat()` check and zero extra IPC.
+#[cfg(feature = "runtime")]
+#[derive(Debug, Default)]
+struct CachedPluginPrefs {
+    mtime: Option<std::time::SystemTime>,
+    store: glimpse_core::PluginPrefsStore,
+}
+
 /// Discovers and routes installed Glimpse v2 plugins purely by declarative `[[capabilities]]`.
 #[derive(Debug, Default)]
 pub struct PluginRegistry {
     plugins: Vec<InstalledPlugin>,
+    #[cfg(feature = "runtime")]
+    prefs_cache: std::sync::Mutex<CachedPluginPrefs>,
 }
 
 impl PluginRegistry {
@@ -103,6 +114,25 @@ impl PluginRegistry {
         let mut registry = Self::new();
         let _ = registry.scan_dir(default_plugins_dir());
         registry
+    }
+
+    /// Returns the isolated host-managed preferences belonging strictly to `plugin_id`.
+    #[cfg(feature = "runtime")]
+    fn prefs_for_plugin(&self, plugin_id: &str) -> std::collections::BTreeMap<String, String> {
+        let path = glimpse_core::PluginPrefsStore::prefs_path();
+        let disk_mtime = fs::metadata(&path).and_then(|m| m.modified()).ok();
+        let Ok(mut guard) = self.prefs_cache.lock() else {
+            return glimpse_core::PluginPrefsStore::load_from(&path).for_plugin(plugin_id);
+        };
+        if guard.mtime != disk_mtime {
+            guard.store = if disk_mtime.is_some() {
+                glimpse_core::PluginPrefsStore::load_from(&path)
+            } else {
+                glimpse_core::PluginPrefsStore::default()
+            };
+            guard.mtime = disk_mtime;
+        }
+        guard.store.for_plugin(plugin_id)
     }
 
     /// Scans `dir` for `<plugin_id>/manifest.toml` subdirectories lazily without loading code.
@@ -364,7 +394,8 @@ impl PluginRegistry {
                 is_dir: probe.is_dir,
                 context: ctx
                     .clone()
-                    .with_plugin_dir(plugin.root_dir.to_string_lossy()),
+                    .with_plugin_dir(plugin.root_dir.to_string_lossy())
+                    .with_plugin_prefs(self.prefs_for_plugin(&plugin.manifest.id)),
             };
             match self.invoke_plugin_with_bus(host, plugin, &req, ctx, cancel) {
                 Ok(glimpse_plugin_sdk::PluginResponse::View { mut view }) => {
@@ -445,7 +476,8 @@ impl PluginRegistry {
             payload,
             context: ctx
                 .clone()
-                .with_plugin_dir(plugin.root_dir.to_string_lossy()),
+                .with_plugin_dir(plugin.root_dir.to_string_lossy())
+                .with_plugin_prefs(self.prefs_for_plugin(&plugin.manifest.id)),
         };
         match self.invoke_plugin_with_bus(host, plugin, &req, ctx, cancel) {
             Ok(glimpse_plugin_sdk::PluginResponse::View { mut view }) => {

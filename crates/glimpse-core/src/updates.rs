@@ -238,6 +238,7 @@ pub enum PluginManagerTab {
     Installed,
     Updates,
     Marketplace,
+    Settings,
 }
 
 #[cfg(test)]

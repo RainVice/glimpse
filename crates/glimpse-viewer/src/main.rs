@@ -8,6 +8,7 @@ mod native_surface;
 mod navigation;
 mod plugin_manager;
 mod selectable_text;
+mod settings_view;
 mod state;
 mod ui_runtime;
 mod viewer_lifecycle;
@@ -18,7 +19,7 @@ mod worker_client;
 
 use std::{borrow::Cow, io::ErrorKind, path::PathBuf};
 
-use glimpse_core::{PluginManagerTab, RequestId};
+use glimpse_core::{AppConfig, HotkeyConfig, HotkeySlot, PluginManagerTab, RequestId};
 use glimpse_ipc::{
     DaemonCommand, IpcError, IpcServer, manager_endpoint, send_message, viewer_endpoint,
 };
@@ -33,7 +34,7 @@ use crate::{
     ipc_queue::spawn_viewer_ipc_listener, plugin_manager::PluginManagerWindow, state::GlimpseViewer,
 };
 
-// Bundle all Lucide SVG icons used by `IconToken`, standardized host chrome, and Plugin Manager.
+// Bundle all Lucide SVG icons used by `IconToken`, standardized host chrome, Settings, and Plugin Manager.
 icon_assets!(
     ExtraIcons,
     [
@@ -70,6 +71,7 @@ icon_assets!(
         Grid2x2,
         Image,
         Info,
+        Keyboard,
         Languages,
         LayoutGrid,
         Link,
@@ -81,6 +83,8 @@ icon_assets!(
         Minimize,
         Minimize2,
         Minus,
+        Monitor,
+        Moon,
         Music,
         Package,
         PanelLeft,
@@ -94,10 +98,12 @@ icon_assets!(
         RotateCw,
         Save,
         Search,
+        Settings,
         SkipBack,
         SkipForward,
         SlidersHorizontal,
         Sparkles,
+        Sun,
         Table,
         TableOfContents,
         TextWrap,
@@ -143,6 +149,8 @@ actions!(
         SelectAllText,
         ToggleSpotter,
         TogglePin,
+        ToggleTopmost,
+        ToggleFullscreen,
         ToggleWordWrap,
         ZoomIn,
         ZoomOut,
@@ -150,54 +158,136 @@ actions!(
     ]
 );
 
-fn bind_shortcuts(cx: &mut App) {
-    const VIEWER_NO_INPUT: Option<&str> = Some("GlimpseViewer && !Input");
-    const VIEWER_ANY: Option<&str> = Some("GlimpseViewer");
-    const VIEWER_IN_INPUT: Option<&str> = Some("GlimpseViewer && Input");
+/// Snapshot of `gpui-component` built-in bindings captured right after `init(cx)` so hot-reloading
+/// user shortcuts via `cx.clear_key_bindings()` never strips `Input` / `List` / `Menu` keymaps.
+struct BaseKeyBindings(Vec<KeyBinding>);
 
-    cx.bind_keys([
+impl Global for BaseKeyBindings {}
+
+/// Rebuilds all GPUI viewer keybindings live from `hotkeys` while preserving component defaults.
+pub fn apply_viewer_hotkeys(cx: &mut App, hotkeys: &HotkeyConfig) {
+    const VIEWER_NO_INPUT: Option<&str> = Some("GlimpseViewer && !Input");
+
+    let base = cx
+        .try_global::<BaseKeyBindings>()
+        .map(|g| g.0.clone())
+        .unwrap_or_default();
+
+    cx.clear_key_bindings();
+    if !base.is_empty() {
+        cx.bind_keys(base);
+    }
+
+    let mut bindings = vec![
         KeyBinding::new("escape", Dismiss, VIEWER_NO_INPUT),
-        KeyBinding::new("space", SpaceDismiss, VIEWER_NO_INPUT),
-        KeyBinding::new("enter", OpenCurrent, VIEWER_NO_INPUT),
         KeyBinding::new("left", PrevFile, VIEWER_NO_INPUT),
         KeyBinding::new("right", NextFile, VIEWER_NO_INPUT),
-        KeyBinding::new("alt-z", ToggleWordWrap, VIEWER_NO_INPUT),
-    ]);
+    ];
 
     #[cfg(target_os = "macos")]
-    cx.bind_keys([
-        KeyBinding::new("cmd-f", ToggleSearch, VIEWER_ANY),
-        KeyBinding::new("cmd-f", ToggleSearch, VIEWER_IN_INPUT),
-        KeyBinding::new("cmd-g", GoToLine, VIEWER_ANY),
-        KeyBinding::new("cmd-g", GoToLine, VIEWER_IN_INPUT),
-        KeyBinding::new("cmd-c", CopyCurrent, VIEWER_NO_INPUT),
-        KeyBinding::new("cmd-a", SelectAllText, VIEWER_NO_INPUT),
-        KeyBinding::new("cmd-i", ToggleSpotter, VIEWER_ANY),
-        KeyBinding::new("cmd-p", TogglePin, VIEWER_ANY),
-        KeyBinding::new("cmd-=", ZoomIn, VIEWER_ANY),
-        KeyBinding::new("cmd--", ZoomOut, VIEWER_ANY),
-        KeyBinding::new("cmd-0", ZoomReset, VIEWER_ANY),
-    ]);
-
+    {
+        bindings.push(KeyBinding::new("cmd-c", CopyCurrent, VIEWER_NO_INPUT));
+        bindings.push(KeyBinding::new("cmd-a", SelectAllText, VIEWER_NO_INPUT));
+    }
     #[cfg(not(target_os = "macos"))]
-    cx.bind_keys([
-        KeyBinding::new("ctrl-f", ToggleSearch, VIEWER_ANY),
-        KeyBinding::new("ctrl-f", ToggleSearch, VIEWER_IN_INPUT),
-        KeyBinding::new("ctrl-g", GoToLine, VIEWER_ANY),
-        KeyBinding::new("ctrl-g", GoToLine, VIEWER_IN_INPUT),
-        KeyBinding::new("ctrl-c", CopyCurrent, VIEWER_NO_INPUT),
-        KeyBinding::new("ctrl-a", SelectAllText, VIEWER_NO_INPUT),
-        KeyBinding::new("ctrl-i", ToggleSpotter, VIEWER_ANY),
-        KeyBinding::new("ctrl-p", TogglePin, VIEWER_ANY),
-        KeyBinding::new("ctrl-=", ZoomIn, VIEWER_ANY),
-        KeyBinding::new("ctrl--", ZoomOut, VIEWER_ANY),
-        KeyBinding::new("ctrl-0", ZoomReset, VIEWER_ANY),
-    ]);
+    {
+        bindings.push(KeyBinding::new("ctrl-c", CopyCurrent, VIEWER_NO_INPUT));
+        bindings.push(KeyBinding::new("ctrl-a", SelectAllText, VIEWER_NO_INPUT));
+    }
+
+    let pred_no_input = KeyBindingContextPredicate::parse("GlimpseViewer && !Input")
+        .ok()
+        .map(std::rc::Rc::new);
+    let pred_any = KeyBindingContextPredicate::parse("GlimpseViewer")
+        .ok()
+        .map(std::rc::Rc::new);
+    let pred_in_input = KeyBindingContextPredicate::parse("GlimpseViewer && Input")
+        .ok()
+        .map(std::rc::Rc::new);
+
+    let mut push_dynamic =
+        |keystroke: &str,
+         action: Box<dyn Action>,
+         pred: &Option<std::rc::Rc<KeyBindingContextPredicate>>| {
+            if let Ok(kb) = KeyBinding::load(keystroke, action, pred.clone(), false, None, cx) {
+                bindings.push(kb);
+            }
+        };
+
+    if let Some(spec) = hotkeys.parsed_global_preview() {
+        push_dynamic(
+            &spec.to_gpui_keystroke(),
+            Box::new(SpaceDismiss),
+            &pred_no_input,
+        );
+    }
+    if let Some(spec) = hotkeys.parsed(HotkeySlot::OpenDefault) {
+        push_dynamic(
+            &spec.to_gpui_keystroke(),
+            Box::new(OpenCurrent),
+            &pred_no_input,
+        );
+    }
+    if let Some(spec) = hotkeys.parsed(HotkeySlot::ToggleWordWrap) {
+        push_dynamic(
+            &spec.to_gpui_keystroke(),
+            Box::new(ToggleWordWrap),
+            &pred_no_input,
+        );
+    }
+    if let Some(spec) = hotkeys.parsed(HotkeySlot::ToggleSearch) {
+        let ks = spec.to_gpui_keystroke();
+        push_dynamic(&ks, Box::new(ToggleSearch), &pred_any);
+        push_dynamic(&ks, Box::new(ToggleSearch), &pred_in_input);
+    }
+    if let Some(spec) = hotkeys.parsed(HotkeySlot::GoToLine) {
+        let ks = spec.to_gpui_keystroke();
+        push_dynamic(&ks, Box::new(GoToLine), &pred_any);
+        push_dynamic(&ks, Box::new(GoToLine), &pred_in_input);
+    }
+    if let Some(spec) = hotkeys.parsed(HotkeySlot::ToggleInspector) {
+        push_dynamic(
+            &spec.to_gpui_keystroke(),
+            Box::new(ToggleSpotter),
+            &pred_any,
+        );
+    }
+    if let Some(spec) = hotkeys.parsed(HotkeySlot::TogglePin) {
+        push_dynamic(&spec.to_gpui_keystroke(), Box::new(TogglePin), &pred_any);
+    }
+    if let Some(spec) = hotkeys.parsed(HotkeySlot::ToggleTopmost) {
+        push_dynamic(
+            &spec.to_gpui_keystroke(),
+            Box::new(ToggleTopmost),
+            &pred_any,
+        );
+    }
+    if let Some(spec) = hotkeys.parsed(HotkeySlot::ToggleFullscreen) {
+        push_dynamic(
+            &spec.to_gpui_keystroke(),
+            Box::new(ToggleFullscreen),
+            &pred_any,
+        );
+    }
+    if let Some(spec) = hotkeys.parsed(HotkeySlot::ZoomIn) {
+        push_dynamic(&spec.to_gpui_keystroke(), Box::new(ZoomIn), &pred_any);
+    }
+    if let Some(spec) = hotkeys.parsed(HotkeySlot::ZoomOut) {
+        push_dynamic(&spec.to_gpui_keystroke(), Box::new(ZoomOut), &pred_any);
+    }
+    if let Some(spec) = hotkeys.parsed(HotkeySlot::ZoomReset) {
+        push_dynamic(&spec.to_gpui_keystroke(), Box::new(ZoomReset), &pred_any);
+    }
+
+    cx.bind_keys(bindings);
 }
 
 fn init_gpui_theme(cx: &mut App) {
     init(cx);
-    let startup_cfg = glimpse_core::AppConfig::load();
+    let base: Vec<KeyBinding> = cx.key_bindings().borrow().bindings().cloned().collect();
+    cx.set_global(BaseKeyBindings(base));
+
+    let startup_cfg = AppConfig::load();
     let initial_mode = match startup_cfg.theme {
         glimpse_core::ThemePreference::System => {
             gpui_kit::component::theme::ThemeMode::from(cx.window_appearance())
@@ -306,6 +396,7 @@ fn main() {
             manager_tab = match tab_val {
                 "updates" => PluginManagerTab::Updates,
                 "marketplace" => PluginManagerTab::Marketplace,
+                "settings" => PluginManagerTab::Settings,
                 _ => PluginManagerTab::Installed,
             };
         } else if let Some(q_val) = s.strip_prefix("--query=") {
@@ -361,7 +452,7 @@ fn main() {
 
     application().with_assets(GlimpseAssets).run(move |cx| {
         init_gpui_theme(cx);
-        bind_shortcuts(cx);
+        apply_viewer_hotkeys(cx, &AppConfig::load().hotkeys);
 
         let bounds = Bounds::centered(None, size(px(1040.0), px(700.0)), cx);
         let paths = initial_paths.clone();
