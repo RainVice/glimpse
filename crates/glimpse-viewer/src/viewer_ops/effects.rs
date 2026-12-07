@@ -639,33 +639,6 @@ impl GlimpseViewer {
                         );
                     }
                 }
-                "__web_find_state__" => {
-                    if let Some(raw) = payload
-                        && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
-                    {
-                        self.search.web_total =
-                            val.get("total").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-                        self.search.web_active =
-                            val.get("active").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-                        self.search.web_error = val
-                            .get("error")
-                            .and_then(|v| v.as_str())
-                            .map(str::to_string);
-                        cx.notify();
-                    }
-                }
-                "__open_search__" => {
-                    self.search.show = true;
-                    self.search
-                        .input
-                        .update(cx, |input, cx| input.focus(window, cx));
-                    cx.notify();
-                }
-                "__close_search__" => {
-                    if self.search.show {
-                        self.close_search_bar(window, cx);
-                    }
-                }
                 _ => {
                     self.dispatch_plugin_event(target, event_id, payload, window, cx);
                 }

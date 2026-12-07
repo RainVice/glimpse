@@ -208,6 +208,7 @@ impl GlimpseViewer {
             webview_error: self.webview.last_error(),
             webview_visible: self.webview.is_visible(),
             failed_surfaces: self.native_surface.failed_ids(),
+            maintenance_wake: &self.maintenance_wake,
             callbacks,
             render_embedded,
             active_embedded_slot,

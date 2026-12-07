@@ -229,7 +229,7 @@ impl GlimpseViewer {
         if let Some(target) = on_close {
             self.dispatch_event(target, parent_target, window, cx);
         }
-        self.refresh_search_matches();
+        self.sync_search_for_active_view(window, cx);
         cx.notify();
     }
 

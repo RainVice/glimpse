@@ -14,20 +14,7 @@ impl GlimpseViewer {
     fn render_search_bar(&self, cx: &mut Context<Self>) -> AnyElement {
         let s = self.locale.strings();
         let muted = cx.theme().muted_foreground;
-        let is_web = self.is_active_view_webview();
-        let counter = if is_web {
-            if self.search.web_error.is_some() {
-                s.search_invalid_regex.to_string()
-            } else if !self.search.query.is_empty() {
-                if self.search.web_total == 0 {
-                    s.search_no_matches.to_string()
-                } else {
-                    format!("{}/{}", self.search.web_active + 1, self.search.web_total)
-                }
-            } else {
-                String::new()
-            }
-        } else if self.search.matcher.error().is_some() {
+        let counter = if self.search.matcher.error().is_some() {
             s.search_invalid_regex.to_string()
         } else if !self.search.query.is_empty() {
             let total = self.search.match_positions.len();
@@ -44,11 +31,16 @@ impl GlimpseViewer {
             .flex()
             .flex_row()
             .items_center()
+            .justify_end()
+            .flex_1()
+            .min_w(px(0.0))
             .gap_1()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(
                 div()
-                    .w(px(220.0))
+                    .flex_1()
+                    .min_w(px(180.0))
+                    .max_w(px(360.0))
                     .child(Input::new(&self.search.input).small()),
             )
             .child(
@@ -88,7 +80,14 @@ impl GlimpseViewer {
                     })),
             )
             .when(!counter.is_empty(), |d| {
-                d.child(div().px_1().text_xs().text_color(muted).child(counter))
+                d.child(
+                    div()
+                        .px_1()
+                        .text_xs()
+                        .text_color(muted)
+                        .flex_shrink_0()
+                        .child(counter),
+                )
             })
             .child(
                 Button::new("search-prev")
@@ -126,6 +125,7 @@ impl GlimpseViewer {
             .flex_row()
             .items_center()
             .gap_2()
+            .flex_shrink_0()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(
                 div()
@@ -153,7 +153,11 @@ impl GlimpseViewer {
 
     /// Docked tool strip placed in normal flex flow between the header and workspace so OS child
     /// surfaces (`WebFrame` / `NativeSurface`) automatically shrink beneath it with zero occlusion.
-    pub(super) fn render_docked_tool_strip(&self, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn render_docked_tool_strip(
+        &self,
+        show_search: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let mut bar = island_card(cx)
             .flex_row()
             .items_center()
@@ -165,11 +169,9 @@ impl GlimpseViewer {
 
         if self.goto_line.show {
             bar = bar.child(self.render_goto_line_bar(cx));
-        } else {
-            bar = bar.child(div().flex_1());
         }
 
-        if self.search.show {
+        if show_search {
             bar = bar.child(self.render_search_bar(cx));
         }
 

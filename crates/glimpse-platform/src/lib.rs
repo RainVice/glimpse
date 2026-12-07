@@ -36,14 +36,6 @@ pub enum TrayCommand {
     },
     /// Open the Settings & Custom Shortcuts tab in the standalone manager window.
     OpenSettings,
-    /// Manually trigger a check for both Glimpse core and plugin updates.
-    CheckForUpdates,
-    ToggleAutoStart,
-    OpenPluginsFolder,
-    /// Updates UI color scheme preference (Follow System / Light / Dark).
-    SetTheme(glimpse_core::ThemePreference),
-    /// `None` = follow OS display language; `Some("zh-CN" | "zh-TW" | "ja" | "en")` = explicit override.
-    SetLanguage(Option<&'static str>),
     Quit,
 }
 
@@ -52,7 +44,6 @@ pub enum TrayCommand {
 pub struct TrayBadgeState {
     pub app_update_version: Option<String>,
     pub plugin_update_count: usize,
-    pub checking: bool,
     pub downloading_app: bool,
 }
 

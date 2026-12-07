@@ -292,7 +292,7 @@ impl GlimpseViewer {
             self.truncate_embedded_stack(0, Some(window), cx);
         }
 
-        self.refresh_search_matches();
+        self.sync_search_for_active_view(window, cx);
         self.maintenance_wake.notify();
         self.ensure_cloaked_reveal_started(window, cx);
         cx.notify();
@@ -384,7 +384,7 @@ impl GlimpseViewer {
             }
         }
 
-        self.refresh_search_matches();
+        self.sync_search_for_active_view(window, cx);
         self.maintenance_wake.notify();
         cx.notify();
     }

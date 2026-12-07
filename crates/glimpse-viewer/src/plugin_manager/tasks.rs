@@ -2,15 +2,61 @@ use std::{fs, sync::Arc, time::Duration};
 
 use glimpse_core::{AppConfig, PluginRegistryIndex, ReleaseAsset, default_plugins_dir};
 use glimpse_ipc::{DaemonCommand, daemon_endpoint, send_message, viewer_endpoint};
-use glimpse_updater::{RegistryFetchResult, download_verified_to_file, fetch_plugin_registry};
+use glimpse_platform::{PlatformBridge, native_platform};
+use glimpse_updater::{
+    AppUpdateCheck, AppUpdateLaunch, RegistryFetchResult, check_current_app_update,
+    download_verified_to_file, fetch_plugin_registry, launch_app_update_installer,
+};
 use gpui_kit::Context;
 use tracing::{info, warn};
+
+use crate::settings_view::AppUpdateUiState;
 
 use super::{
     BatchProgress, ManagerAsyncResult, MutationKind, PluginManagerWindow, load_installed_sorted,
 };
 
 impl PluginManagerWindow {
+    pub(super) fn check_app_update_manual(&mut self, cx: &mut Context<Self>) {
+        if matches!(
+            self.settings.app_update,
+            AppUpdateUiState::Checking | AppUpdateUiState::Downloading(_)
+        ) {
+            return;
+        }
+        self.settings.app_update = AppUpdateUiState::Checking;
+        let tx = self.async_tx.clone();
+        let wake = Arc::clone(&self.async_wake);
+        std::thread::Builder::new()
+            .name("glimpse-app-update-check".to_string())
+            .spawn(move || {
+                let res = check_current_app_update(None).map_err(|e| e.to_string());
+                let _ = tx.send(ManagerAsyncResult::AppUpdateChecked(res));
+                wake.notify();
+            })
+            .ok();
+        cx.notify();
+    }
+
+    pub(super) fn install_app_update(&mut self, cx: &mut Context<Self>) {
+        let AppUpdateUiState::Available(manifest) = &self.settings.app_update else {
+            return;
+        };
+        let manifest = *manifest.clone();
+        self.settings.app_update = AppUpdateUiState::Downloading(manifest.version.clone());
+        let tx = self.async_tx.clone();
+        let wake = Arc::clone(&self.async_wake);
+        std::thread::Builder::new()
+            .name("glimpse-app-update-install".to_string())
+            .spawn(move || {
+                let res = launch_app_update_installer(&manifest).map_err(|e| e.to_string());
+                let _ = tx.send(ManagerAsyncResult::AppUpdateLaunched(res));
+                wake.notify();
+            })
+            .ok();
+        cx.notify();
+    }
+
     pub(super) fn refresh_catalog(&mut self, manual: bool, cx: &mut Context<Self>) {
         if self.loading_catalog {
             return;
@@ -64,6 +110,40 @@ impl PluginManagerWindow {
                         }
                     }
                 }
+                ManagerAsyncResult::AppUpdateChecked(result) => match result {
+                    Ok(AppUpdateCheck::Available { manifest, .. }) => {
+                        self.settings.app_update = AppUpdateUiState::Available(manifest);
+                    }
+                    Ok(AppUpdateCheck::UpToDate | AppUpdateCheck::NotModified) => {
+                        self.settings.app_update = AppUpdateUiState::UpToDate;
+                        self.status_notice = Some(s.settings_update_up_to_date.to_string());
+                    }
+                    Err(err) => {
+                        self.settings.app_update = AppUpdateUiState::Error(err.clone());
+                        self.status_notice =
+                            Some(format!("{} {err}", s.settings_update_check_failed));
+                    }
+                },
+                ManagerAsyncResult::AppUpdateLaunched(result) => match result {
+                    Ok(AppUpdateLaunch::InstallerStarted) => {
+                        self.settings.app_update = AppUpdateUiState::Launching;
+                        self.status_notice = Some(s.settings_update_launching.to_string());
+                    }
+                    Ok(AppUpdateLaunch::OpenReleasePage(url)) => {
+                        if let Err(err) = native_platform().open_url(&url) {
+                            self.settings.app_update = AppUpdateUiState::Error(err.to_string());
+                            self.status_notice =
+                                Some(format!("{} {err}", s.notify_download_failed_title));
+                        } else {
+                            self.settings.app_update = AppUpdateUiState::Idle;
+                        }
+                    }
+                    Err(err) => {
+                        self.settings.app_update = AppUpdateUiState::Error(err.clone());
+                        self.status_notice =
+                            Some(format!("{} {err}", s.notify_download_failed_title));
+                    }
+                },
                 ManagerAsyncResult::PluginMutated {
                     plugin_id,
                     plugin_name,

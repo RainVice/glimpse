@@ -13,7 +13,6 @@ use gpui_kit::{
 };
 
 use crate::{
-    ToggleSearch,
     header_layout::{
         HeaderLayoutPlan, HostHeaderAction, OverflowAction, OverflowMenuEntry,
         compute_header_layout, push_clean_separator,
@@ -301,19 +300,6 @@ impl GlimpseViewer {
                 );
         }
 
-        if plan.show_search {
-            right_group = right_group.child(
-                Button::new("hdr-search")
-                    .with_variant(active_toggle_variant(self.search.show, cx))
-                    .compact()
-                    .icon(IconName::Search)
-                    .tooltip(self.tip_with_hotkey(s.tip_search, HotkeySlot::ToggleSearch))
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.on_toggle_search(&ToggleSearch, window, cx);
-                    })),
-            );
-        }
-
         if plan.show_copy {
             right_group = right_group.child(
                 Button::new("hdr-copy")
@@ -560,7 +546,6 @@ impl GlimpseViewer {
                 let (label, checked) = match act {
                     HostHeaderAction::PrevFile => (s.tip_prev_file, false),
                     HostHeaderAction::NextFile => (s.tip_next_file, false),
-                    HostHeaderAction::Search => (s.tip_search, self.search.show),
                     HostHeaderAction::Copy => (s.tip_copy, false),
                     HostHeaderAction::Inspector => (s.tip_inspector, self.prefs.show_spotter),
                     HostHeaderAction::OpenDefault => (s.tip_open_default, false),
@@ -605,7 +590,6 @@ impl GlimpseViewer {
             OverflowAction::Host(act) => match act {
                 HostHeaderAction::PrevFile => self.navigate_delta(-1, window, cx),
                 HostHeaderAction::NextFile => self.navigate_delta(1, window, cx),
-                HostHeaderAction::Search => self.on_toggle_search(&ToggleSearch, window, cx),
                 HostHeaderAction::Copy => self.copy_current(Some(window), cx),
                 HostHeaderAction::Inspector => {
                     self.prefs.show_spotter = !self.prefs.show_spotter;

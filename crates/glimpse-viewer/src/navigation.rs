@@ -17,9 +17,6 @@ use crate::{
             TEXT_LIST_PAD_Y, text_layout_metrics,
         },
     },
-    webview::{
-        WEBVIEW_FIND_CLEAR_SCRIPT, build_webview_find_script, build_webview_find_step_script,
-    },
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -341,38 +338,26 @@ impl GlimpseViewer {
         })
     }
 
-    /// Returns `true` when the currently active preview surface displays a live `UiNode::WebFrame`.
-    pub fn is_active_view_webview(&self) -> bool {
-        self.active_surface().active_webframe.is_some()
-            && (self.webview.is_visible() || self.webview.is_pending_reveal())
+    /// Returns `true` when the active view is a native GPUI surface with searchable text content
+    /// (excludes error panels, WebViews which have native browser Ctrl+F, pure images, and media).
+    pub fn can_search_active_view(&self) -> bool {
+        if self.error_info.is_some() || self.active_surface().active_webframe.is_some() {
+            return false;
+        }
+        self.active_view()
+            .is_some_and(|view| node_is_searchable(&view.body))
+    }
+
+    /// Auto-closes an open search bar if the active view became non-searchable; otherwise refreshes matches.
+    pub fn sync_search_for_active_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.search.show && !self.can_search_active_view() {
+            self.close_search_bar(window, cx);
+        } else {
+            self.refresh_search_matches();
+        }
     }
 
     pub fn rebuild_search(&mut self, cx: &mut Context<Self>) {
-        if self.is_active_view_webview() {
-            self.search.matcher = SearchMatcher::default();
-            self.search.match_positions.clear();
-            self.search.active_match = 0;
-            if self.search.query.trim().is_empty() {
-                self.search.web_total = 0;
-                self.search.web_active = 0;
-                self.search.web_error = None;
-                self.webview.eval_script(WEBVIEW_FIND_CLEAR_SCRIPT);
-            } else {
-                let js = build_webview_find_script(
-                    &self.search.query,
-                    self.search.options.case_sensitive,
-                    self.search.options.whole_word,
-                    self.search.options.use_regex,
-                );
-                self.webview.eval_script(&js);
-            }
-            cx.notify();
-            return;
-        }
-
-        self.search.web_total = 0;
-        self.search.web_active = 0;
-        self.search.web_error = None;
         self.search.matcher = SearchMatcher::compile(&self.search.query, self.search.options);
         self.search.active_match = 0;
         self.refresh_search_matches();
@@ -382,21 +367,7 @@ impl GlimpseViewer {
     }
 
     pub fn refresh_search_matches(&mut self) {
-        if self.is_active_view_webview() {
-            self.search.match_positions.clear();
-            self.search.active_match = 0;
-            if !self.search.query.trim().is_empty() {
-                let js = build_webview_find_script(
-                    &self.search.query,
-                    self.search.options.case_sensitive,
-                    self.search.options.whole_word,
-                    self.search.options.use_regex,
-                );
-                self.webview.eval_script(&js);
-            }
-            return;
-        }
-        if !self.search.matcher.is_active() {
+        if !self.search.matcher.is_active() || !self.can_search_active_view() {
             self.search.match_positions.clear();
             self.search.active_match = 0;
             return;
@@ -452,13 +423,6 @@ impl GlimpseViewer {
     }
 
     pub fn step_search_match(&mut self, delta: isize, cx: &mut Context<Self>) {
-        if self.is_active_view_webview() {
-            if self.search.web_total > 0 {
-                self.webview
-                    .eval_script(&build_webview_find_step_script(delta));
-            }
-            return;
-        }
         let total = self.search.match_positions.len();
         if total == 0 {
             return;
@@ -520,17 +484,11 @@ impl GlimpseViewer {
     }
 
     pub fn close_search_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.webview.has_instance() {
-            self.webview.eval_script(WEBVIEW_FIND_CLEAR_SCRIPT);
-        }
         self.search.show = false;
         self.search.query.clear();
         self.search.matcher = SearchMatcher::default();
         self.search.match_positions.clear();
         self.search.active_match = 0;
-        self.search.web_total = 0;
-        self.search.web_active = 0;
-        self.search.web_error = None;
         self.rebuild_prepared_text_caches();
         self.search
             .input
@@ -729,7 +687,7 @@ impl GlimpseViewer {
     ) {
         if self.search.show {
             self.close_search_bar(window, cx);
-        } else {
+        } else if self.can_search_active_view() {
             self.search.show = true;
             self.search
                 .input
@@ -942,6 +900,26 @@ fn grid_cell_plain_text(cell: &GridCell) -> String {
     }
 }
 
+fn node_is_searchable(node: &UiNode) -> bool {
+    match node {
+        UiNode::VirtualText { .. }
+        | UiNode::DataGrid { .. }
+        | UiNode::VirtualList { .. }
+        | UiNode::RichText { .. }
+        | UiNode::RichTable { .. }
+        | UiNode::Text { .. } => true,
+        UiNode::Stack { children, .. } => children.iter().any(node_is_searchable),
+        UiNode::Scroll { child, .. } => node_is_searchable(child),
+        UiNode::Split { left, right, .. } => node_is_searchable(right) || node_is_searchable(left),
+        UiNode::Tabs { active, tabs, .. } => tabs
+            .iter()
+            .find(|t| &t.id == active)
+            .or_else(|| tabs.first())
+            .is_some_and(|t| node_is_searchable(&t.body)),
+        _ => false,
+    }
+}
+
 fn node_plain_text(node: &UiNode) -> String {
     match node {
         UiNode::Text { text, .. } => text.clone(),
@@ -954,5 +932,41 @@ fn node_plain_text(node: &UiNode) -> String {
             .collect::<Vec<_>>()
             .join(" "),
         _ => String::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use glimpse_core::{MediaSource, UiNode, WebFrameSource};
+
+    use super::node_is_searchable;
+
+    #[test]
+    fn identifies_searchable_native_gpui_views_and_excludes_media_and_webframes() {
+        assert!(node_is_searchable(&UiNode::text("hello")));
+
+        let web_node = UiNode::WebFrame {
+            id: "html".into(),
+            source: WebFrameSource::LocalFile {
+                path: "demo.html".into(),
+            },
+            checkerboard_bg: false,
+            wait_ipc_ready: false,
+        };
+        assert!(!node_is_searchable(&web_node));
+
+        let media_node = UiNode::MediaStage {
+            id: "img".into(),
+            source: MediaSource::FilePath {
+                path: "photo.png".into(),
+            },
+            width: Some(800),
+            height: Some(600),
+            interactive: true,
+            max_height: None,
+            caption: None,
+            on_click: None,
+        };
+        assert!(!node_is_searchable(&media_node));
     }
 }

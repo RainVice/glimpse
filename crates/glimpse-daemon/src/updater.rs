@@ -1,5 +1,3 @@
-#[cfg(target_os = "windows")]
-use std::process::Command;
 use std::{
     sync::{
         Arc, Mutex,
@@ -9,16 +7,12 @@ use std::{
     time::Duration,
 };
 
-use glimpse_core::{
-    AppConfig, AppUpdateManifest, CORE_REPO_URL, Locale, PluginRegistryIndex, PluginUpdateInfo,
-    portable_root_dir,
-};
+use glimpse_core::{AppConfig, AppUpdateManifest, Locale, PluginRegistryIndex, PluginUpdateInfo};
 use glimpse_platform::{PlatformBridge, TrayBadgeState, TrayNotificationAction, native_platform};
-#[cfg(target_os = "windows")]
-use glimpse_updater::download_verified_to_file;
 use glimpse_updater::{
-    AppUpdateCheck, RegistryFetchResult, check_current_app_update, compute_plugin_updates,
-    fetch_plugin_registry, scan_default_installed_manifests,
+    AppUpdateCheck, AppUpdateLaunch, RegistryFetchResult, check_current_app_update,
+    compute_plugin_updates, fetch_plugin_registry, launch_app_update_installer,
+    scan_default_installed_manifests,
 };
 use tracing::{info, warn};
 
@@ -27,7 +21,6 @@ const PERIODIC_CHECK_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
 
 #[derive(Debug, Clone, Copy)]
 enum UpdateSignal {
-    ManualCheck,
     RefreshLocalPlugins,
     StartAppUpdate,
     Shutdown,
@@ -51,7 +44,6 @@ impl UpdateState {
         TrayBadgeState {
             app_update_version: self.app_manifest.as_ref().map(|m| m.version.clone()),
             plugin_update_count: self.plugin_updates.len(),
-            checking: self.checking,
             downloading_app: self.downloading_app,
         }
     }
@@ -70,7 +62,7 @@ impl UpdateState {
     }
 }
 
-/// Lightweight background coordinator managing automatic & manual Glimpse + plugin update checks,
+/// Lightweight background coordinator managing automatic Glimpse + plugin update checks,
 /// tray badge synchronization, native OS notifications, and verified one-click self-updates.
 #[derive(Clone)]
 pub struct UpdateCoordinator {
@@ -91,10 +83,6 @@ impl UpdateCoordinator {
                 while !worker_shutdown.load(Ordering::Relaxed) {
                     match rx.recv_timeout(next_timeout) {
                         Ok(UpdateSignal::Shutdown) | Err(RecvTimeoutError::Disconnected) => break,
-                        Ok(UpdateSignal::ManualCheck) => {
-                            run_check(&worker_state, true);
-                            next_timeout = PERIODIC_CHECK_INTERVAL;
-                        }
                         Ok(UpdateSignal::RefreshLocalPlugins) => {
                             refresh_local_plugins(&worker_state);
                         }
@@ -106,7 +94,7 @@ impl UpdateCoordinator {
                         }
                         Err(RecvTimeoutError::Timeout) => {
                             if AppConfig::load().auto_check_updates {
-                                run_check(&worker_state, false);
+                                run_background_check(&worker_state);
                             }
                             next_timeout = PERIODIC_CHECK_INTERVAL;
                         }
@@ -115,10 +103,6 @@ impl UpdateCoordinator {
             });
 
         Self { tx }
-    }
-
-    pub fn trigger_manual_check(&self) {
-        let _ = self.tx.send(UpdateSignal::ManualCheck);
     }
 
     pub fn refresh_local_plugins(&self) {
@@ -158,7 +142,7 @@ fn refresh_local_plugins(state: &Mutex<UpdateState>) {
     }
 }
 
-fn run_check(state: &Mutex<UpdateState>, manual: bool) {
+fn run_background_check(state: &Mutex<UpdateState>) {
     let (app_etag, plugin_etag) = {
         let Ok(mut guard) = state.lock() else {
             return;
@@ -167,13 +151,7 @@ fn run_check(state: &Mutex<UpdateState>, manual: bool) {
             return;
         }
         guard.checking = true;
-        native_platform().update_tray_state(guard.to_badge());
-        // Manual checks bypass ETag so the user always gets fresh authoritative results.
-        if manual {
-            (None, None)
-        } else {
-            (guard.app_etag.clone(), guard.plugin_etag.clone())
-        }
+        (guard.app_etag.clone(), guard.plugin_etag.clone())
     };
 
     let cfg = AppConfig::load();
@@ -183,9 +161,6 @@ fn run_check(state: &Mutex<UpdateState>, manual: bool) {
     let app_res = check_current_app_update(app_etag.as_deref());
     let reg_res = fetch_plugin_registry(cfg.plugin_registry_url.as_deref(), plugin_etag.as_deref());
     let installed = scan_default_installed_manifests();
-
-    let mut app_err: Option<String> = None;
-    let mut reg_err: Option<String> = None;
 
     let notification: Option<(String, String, TrayNotificationAction)> = {
         let Ok(mut guard) = state.lock() else {
@@ -208,7 +183,6 @@ fn run_check(state: &Mutex<UpdateState>, manual: bool) {
             Ok(AppUpdateCheck::NotModified) => {}
             Err(err) => {
                 warn!(error = %err, "failed to check Glimpse core updates");
-                app_err = Some(err.to_string());
             }
         }
 
@@ -227,7 +201,6 @@ fn run_check(state: &Mutex<UpdateState>, manual: bool) {
             }
             Err(err) => {
                 warn!(error = %err, "failed to fetch plugin marketplace index");
-                reg_err = Some(err.to_string());
             }
         }
 
@@ -239,10 +212,10 @@ fn run_check(state: &Mutex<UpdateState>, manual: bool) {
 
         let has_new_app = app_ver
             .as_ref()
-            .is_some_and(|v| manual || guard.notified_app_ver.as_deref() != Some(v.as_str()));
-        let has_new_plugins = plugin_sig.as_ref().is_some_and(|sig| {
-            manual || guard.notified_plugin_sig.as_deref() != Some(sig.as_str())
-        });
+            .is_some_and(|v| guard.notified_app_ver.as_deref() != Some(v.as_str()));
+        let has_new_plugins = plugin_sig
+            .as_ref()
+            .is_some_and(|sig| guard.notified_plugin_sig.as_deref() != Some(sig.as_str()));
 
         let notif = if app_ver.is_some() && plugin_count > 0 && (has_new_app || has_new_plugins) {
             let v = app_ver.as_deref().unwrap_or("");
@@ -277,28 +250,14 @@ fn run_check(state: &Mutex<UpdateState>, manual: bool) {
                 body,
                 TrayNotificationAction::OpenPluginUpdates,
             ))
-        } else if manual {
-            if let (Some(ae), Some(_)) = (app_err, reg_err) {
-                Some((
-                    s.notify_update_check_failed_title.to_string(),
-                    ae,
-                    TrayNotificationAction::None,
-                ))
-            } else {
-                Some((
-                    s.notify_up_to_date_title.to_string(),
-                    s.notify_up_to_date_body.to_string(),
-                    TrayNotificationAction::None,
-                ))
-            }
         } else {
             None
         };
 
-        if app_ver.is_some() && (has_new_app || manual) {
+        if app_ver.is_some() && has_new_app {
             guard.notified_app_ver = app_ver;
         }
-        if plugin_sig.is_some() && (has_new_plugins || manual) {
+        if plugin_sig.is_some() && has_new_plugins {
             guard.notified_plugin_sig = plugin_sig;
         }
 
@@ -329,12 +288,23 @@ fn perform_app_update(state: &Mutex<UpdateState>) {
         m
     };
 
-    let release_page = manifest
-        .notes_url
-        .clone()
-        .unwrap_or_else(|| format!("{CORE_REPO_URL}/releases"));
+    #[cfg(target_os = "windows")]
+    if glimpse_core::portable_root_dir().is_none() && manifest.windows_x64_installer.is_some() {
+        native_platform().show_tray_notification(
+            s.notify_downloading_title,
+            s.notify_downloading_body,
+            TrayNotificationAction::None,
+        );
+    }
 
-    let outcome = launch_app_update(&manifest, &release_page, s);
+    let outcome = match launch_app_update_installer(&manifest) {
+        Ok(AppUpdateLaunch::InstallerStarted) => {
+            info!(version = %manifest.version, "launched detached Glimpse updater");
+            Ok(())
+        }
+        Ok(AppUpdateLaunch::OpenReleasePage(url)) => native_platform().open_url(&url),
+        Err(err) => Err(err),
+    };
 
     if let Ok(mut guard) = state.lock() {
         guard.downloading_app = false;
@@ -349,37 +319,4 @@ fn perform_app_update(state: &Mutex<UpdateState>) {
             TrayNotificationAction::None,
         );
     }
-}
-
-fn launch_app_update(
-    manifest: &AppUpdateManifest,
-    release_page: &str,
-    s: &glimpse_core::Strings,
-) -> anyhow::Result<()> {
-    #[cfg(target_os = "windows")]
-    {
-        // Installed Windows build: download verified Inno Setup installer & run silent overwrite update.
-        if portable_root_dir().is_none()
-            && let Some(installer) = &manifest.windows_x64_installer
-        {
-            native_platform().show_tray_notification(
-                s.notify_downloading_title,
-                s.notify_downloading_body,
-                TrayNotificationAction::None,
-            );
-            let dest = std::env::temp_dir()
-                .join("GlimpseUpdate")
-                .join(format!("Glimpse-Setup-v{}-x64.exe", manifest.version));
-            download_verified_to_file(&installer.url, &dest, installer.sha256.as_deref())?;
-            info!(installer = %dest.display(), "launching verified Glimpse updater");
-            Command::new(&dest)
-                .args(["/SILENT", "/NORESTART", "/GLIMPSE_UPDATE=1"])
-                .spawn()?;
-            return Ok(());
-        }
-    }
-
-    // Portable Windows build or macOS: open official release page for clean user download.
-    let _ = (manifest, s, portable_root_dir());
-    native_platform().open_url(release_page)
 }

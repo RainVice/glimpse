@@ -848,6 +848,9 @@ impl PluginManagerWindow {
         );
 
         let e_auto = cx.entity().clone();
+        let e_auto_chk = cx.entity().clone();
+        let e_chk_upd = cx.entity().clone();
+        let e_inst_upd = cx.entity().clone();
         let e_theme = cx.entity().clone();
         let e_lang = cx.entity().clone();
         let e_rec = cx.entity().clone();
@@ -875,6 +878,23 @@ impl PluginManagerWindow {
                             }
                         }
                         cx.notify();
+                    });
+                }),
+                on_toggle_auto_check: Box::new(move |_, cx| {
+                    e_auto_chk.update(cx, |this, cx| {
+                        let s = this.locale.strings();
+                        this.status_notice = this.settings.toggle_auto_check_updates(s);
+                        cx.notify();
+                    });
+                }),
+                on_check_app_update: Box::new(move |_, cx| {
+                    e_chk_upd.update(cx, |this, cx| {
+                        this.check_app_update_manual(cx);
+                    });
+                }),
+                on_install_app_update: Box::new(move |_, cx| {
+                    e_inst_upd.update(cx, |this, cx| {
+                        this.install_app_update(cx);
                     });
                 }),
                 on_set_theme: Box::new(move |mode, window, cx| {

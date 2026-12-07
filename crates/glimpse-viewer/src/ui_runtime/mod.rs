@@ -341,6 +341,7 @@ pub struct UiRenderEnv<'a> {
     pub webview_error: Option<&'a str>,
     pub webview_visible: bool,
     pub failed_surfaces: &'a std::collections::HashSet<String>,
+    pub maintenance_wake: &'a std::sync::Arc<crate::ipc_queue::AsyncWakeSignal>,
     pub callbacks: &'a UiRenderCallbacks,
     /// Borrow-safe embedded slot renderer (`None` inside leaf pane without further nested preview).
     pub render_embedded: Option<RenderEmbeddedFn<'a>>,

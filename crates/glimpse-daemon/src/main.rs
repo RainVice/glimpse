@@ -203,6 +203,8 @@ fn send_graceful_quit_and_wait() {
     let deadline = Instant::now() + Duration::from_millis(1800);
     while Instant::now() < deadline {
         if !is_endpoint_alive(&daemon_ep) && !is_endpoint_alive(&viewer_endpoint()) {
+            // Give the exiting daemon process a brief moment to release its executable handle.
+            std::thread::sleep(Duration::from_millis(200));
             break;
         }
         std::thread::sleep(Duration::from_millis(50));
@@ -261,6 +263,7 @@ fn spawn_ipc_server(
                         native_platform().set_global_preview_hotkey(
                             cfg.hotkeys.parsed_global_preview().as_ref(),
                         );
+                        updater.refresh_local_plugins();
                         let _ = supervisor.send_if_running(&DaemonCommand::ReloadConfig);
                     }
                     DaemonCommand::Notify {
@@ -598,54 +601,6 @@ fn main() -> Result<()> {
             }
             TrayCommand::OpenSettings => {
                 open_plugin_manager_window(PluginManagerTab::Settings, None);
-                p.trim_working_set();
-            }
-            TrayCommand::CheckForUpdates => {
-                tray_updater.trigger_manual_check();
-            }
-            TrayCommand::ToggleAutoStart => {
-                let next = !p.is_autostart_enabled();
-                if let Err(err) = p.set_autostart(next) {
-                    warn!(error = %err, enabled = next, "failed to toggle autostart");
-                } else {
-                    info!(enabled = next, "updated autostart setting");
-                }
-                p.trim_working_set();
-            }
-            TrayCommand::OpenPluginsFolder => {
-                let dir = default_plugins_dir();
-                if let Err(err) = fs::create_dir_all(&dir) {
-                    warn!(error = %err, path = %dir.display(), "failed to create plugins dir");
-                }
-                if let Err(err) = p.open_with_default(&dir) {
-                    warn!(error = %err, path = %dir.display(), "failed to open plugins dir");
-                }
-                p.trim_working_set();
-            }
-            TrayCommand::SetTheme(mode) => {
-                let mut cfg = AppConfig::load();
-                cfg.theme = mode;
-                if let Err(err) = cfg.save() {
-                    warn!(error = %err, "failed to persist theme config");
-                } else {
-                    info!(theme = ?cfg.theme, "updated Glimpse appearance preference");
-                }
-                let cmd = DaemonCommand::SetTheme { mode };
-                let _ = tray_supervisor.send_if_running(&cmd);
-                let _ = send_message(&manager_endpoint(), &cmd);
-                p.trim_working_set();
-            }
-            TrayCommand::SetLanguage(lang_tag) => {
-                let mut cfg = AppConfig::load();
-                cfg.language = lang_tag.map(str::to_string);
-                if let Err(err) = cfg.save() {
-                    warn!(error = %err, "failed to persist language config");
-                } else {
-                    info!(language = ?cfg.language, "updated Glimpse UI language preference");
-                }
-                let cmd = DaemonCommand::SetLocale { tag: cfg.language };
-                let _ = tray_supervisor.send_if_running(&cmd);
-                let _ = send_message(&manager_endpoint(), &cmd);
                 p.trim_working_set();
             }
             TrayCommand::Quit => {

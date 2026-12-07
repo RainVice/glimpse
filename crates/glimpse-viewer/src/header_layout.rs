@@ -17,7 +17,6 @@ const SUBTITLE_MIN_EXTRA_W: f32 = 120.0;
 pub enum HostHeaderAction {
     PrevFile,
     NextFile,
-    Search,
     Copy,
     Inspector,
     OpenDefault,
@@ -44,7 +43,6 @@ pub struct OverflowMenuEntry {
 pub struct HeaderLayoutPlan {
     pub show_subtitle: bool,
     pub show_pager: bool,
-    pub show_search: bool,
     pub show_copy: bool,
     pub show_inspector: bool,
     pub show_open_default: bool,
@@ -155,7 +153,7 @@ pub fn compute_header_layout(
     let available = (inner_w - core_w).max(0.0);
 
     let pager_w = estimate_pager_width(pager_text);
-    let host_optional_w = pager_w + ICON_BTN_W * 5.0; // pager + 5 right-side host icons
+    let host_optional_w = pager_w + ICON_BTN_W * 4.0; // pager + 4 right-side host icons
     let plugin_widths: Vec<f32> = plugin_items
         .iter()
         .map(estimate_header_item_width)
@@ -172,7 +170,6 @@ pub fn compute_header_layout(
         return HeaderLayoutPlan {
             show_subtitle: leftover >= SUBTITLE_MIN_EXTRA_W,
             show_pager: pager_text.is_some(),
-            show_search: true,
             show_copy: true,
             show_inspector: true,
             show_open_default: true,
@@ -184,7 +181,7 @@ pub fn compute_header_layout(
     }
 
     // Overflow path: reserve `⋯` button width up front, then allocate right-side slots by priority:
-    // 1. Plugin toolbar items -> 2. File pager -> 3. Right host actions (OpenDefault, Fullscreen, Search, Copy, Inspector).
+    // 1. Plugin toolbar items -> 2. File pager -> 3. Right host actions (OpenDefault, Fullscreen, Copy, Inspector).
     let mut budget = (available - ICON_BTN_W).max(0.0);
 
     let mut visible_plugin_indices = Vec::new();
@@ -230,14 +227,10 @@ pub fn compute_header_layout(
 
     let show_open_default = alloc_host(&mut budget);
     let show_fullscreen = alloc_host(&mut budget);
-    let show_search = alloc_host(&mut budget);
     let show_copy = alloc_host(&mut budget);
     let show_inspector = alloc_host(&mut budget);
 
     // Order overflowed right-side host actions consistently inside the popup menu.
-    if !show_search {
-        overflow_host_actions.push(HostHeaderAction::Search);
-    }
     if !show_copy {
         overflow_host_actions.push(HostHeaderAction::Copy);
     }
@@ -254,7 +247,6 @@ pub fn compute_header_layout(
     HeaderLayoutPlan {
         show_subtitle: false,
         show_pager,
-        show_search,
         show_copy,
         show_inspector,
         show_open_default,
@@ -334,8 +326,7 @@ mod tests {
                 .sum::<f32>()
                 + DIVIDER_W
         };
-        let host_right_count = usize::from(plan.show_search)
-            + usize::from(plan.show_copy)
+        let host_right_count = usize::from(plan.show_copy)
             + usize::from(plan.show_inspector)
             + usize::from(plan.show_open_default)
             + usize::from(plan.show_fullscreen)
@@ -364,7 +355,6 @@ mod tests {
             plan.show_pager
                 && plan.show_open_default
                 && plan.show_fullscreen
-                && plan.show_search
                 && plan.show_copy
                 && plan.show_inspector
         );

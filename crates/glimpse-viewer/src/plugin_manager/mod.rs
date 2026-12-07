@@ -95,6 +95,8 @@ enum ManagerAsyncResult {
         manual: bool,
         result: Result<PluginRegistryIndex, String>,
     },
+    AppUpdateChecked(Result<glimpse_updater::AppUpdateCheck, String>),
+    AppUpdateLaunched(Result<glimpse_updater::AppUpdateLaunch, String>),
     PluginMutated {
         plugin_id: String,
         plugin_name: String,
@@ -301,7 +303,12 @@ impl PluginManagerWindow {
     }
 
     fn has_active_tasks(&self) -> bool {
-        !self.busy_plugins.is_empty() || self.batch_progress.is_some()
+        !self.busy_plugins.is_empty()
+            || self.batch_progress.is_some()
+            || matches!(
+                self.settings.app_update,
+                crate::settings_view::AppUpdateUiState::Downloading(_)
+            )
     }
 
     /// Handles close requests from both the custom `×` button and OS window close.

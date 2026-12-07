@@ -418,9 +418,12 @@ pub(super) fn render_web_frame_node(
     let fg = cx.theme().foreground;
     let muted = cx.theme().muted_foreground;
     let bounds_cell = Rc::clone(&env.surface.webview_bounds);
+    let wake = std::sync::Arc::clone(env.maintenance_wake);
     let probe = canvas(
         move |bounds, _, _| {
-            bounds_cell.set(Some(bounds));
+            if bounds_cell.replace(Some(bounds)) != Some(bounds) {
+                wake.notify();
+            }
         },
         |_, _, _, _| {},
     )
@@ -519,9 +522,12 @@ pub(super) fn render_native_surface_node(
     }
 
     let bounds_cell = Rc::clone(&env.surface.surface_bounds);
+    let wake = std::sync::Arc::clone(env.maintenance_wake);
     let probe = canvas(
         move |bounds, _, _| {
-            bounds_cell.set(Some(bounds));
+            if bounds_cell.replace(Some(bounds)) != Some(bounds) {
+                wake.notify();
+            }
         },
         |_, _, _, _| {},
     )

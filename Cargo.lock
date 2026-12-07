@@ -2216,7 +2216,7 @@ dependencies = [
 
 [[package]]
 name = "glimpse-cli"
-version = "1.0.0-alpha.12"
+version = "1.0.0-alpha.13"
 dependencies = [
  "anyhow",
  "clap",
@@ -2228,7 +2228,7 @@ dependencies = [
 
 [[package]]
 name = "glimpse-core"
-version = "1.0.0-alpha.12"
+version = "1.0.0-alpha.13"
 dependencies = [
  "anyhow",
  "infer",
@@ -2240,7 +2240,7 @@ dependencies = [
 
 [[package]]
 name = "glimpse-daemon"
-version = "1.0.0-alpha.12"
+version = "1.0.0-alpha.13"
 dependencies = [
  "anyhow",
  "embed-resource",
@@ -2254,7 +2254,7 @@ dependencies = [
 
 [[package]]
 name = "glimpse-ipc"
-version = "1.0.0-alpha.12"
+version = "1.0.0-alpha.13"
 dependencies = [
  "glimpse-core",
  "serde",
@@ -2266,7 +2266,7 @@ dependencies = [
 
 [[package]]
 name = "glimpse-platform"
-version = "1.0.0-alpha.12"
+version = "1.0.0-alpha.13"
 dependencies = [
  "anyhow",
  "glimpse-core",
@@ -2277,7 +2277,7 @@ dependencies = [
 
 [[package]]
 name = "glimpse-plugin"
-version = "1.0.0-alpha.12"
+version = "1.0.0-alpha.13"
 dependencies = [
  "anyhow",
  "glimpse-core",
@@ -2290,7 +2290,7 @@ dependencies = [
 
 [[package]]
 name = "glimpse-plugin-sdk"
-version = "1.0.0-alpha.12"
+version = "1.0.0-alpha.13"
 dependencies = [
  "glimpse-core",
  "serde",
@@ -2299,7 +2299,7 @@ dependencies = [
 
 [[package]]
 name = "glimpse-updater"
-version = "1.0.0-alpha.12"
+version = "1.0.0-alpha.13"
 dependencies = [
  "anyhow",
  "glimpse-core",
@@ -2311,7 +2311,7 @@ dependencies = [
 
 [[package]]
 name = "glimpse-viewer"
-version = "1.0.0-alpha.12"
+version = "1.0.0-alpha.13"
 dependencies = [
  "anyhow",
  "embed-resource",
@@ -2334,7 +2334,7 @@ dependencies = [
 
 [[package]]
 name = "glimpse-worker"
-version = "1.0.0-alpha.12"
+version = "1.0.0-alpha.13"
 dependencies = [
  "anyhow",
  "glimpse-core",

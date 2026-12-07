@@ -45,8 +45,9 @@ impl Render for GlimpseViewer {
         }
 
         let header = self.render_header(window, cx);
-        let docked_tools =
-            (self.search.show || self.goto_line.show).then(|| self.render_docked_tool_strip(cx));
+        let show_search = self.search.show && self.can_search_active_view();
+        let docked_tools = (show_search || self.goto_line.show)
+            .then(|| self.render_docked_tool_strip(show_search, cx));
         let workspace = match crate::crash_guard::run_error_boundary(
             "glimpse-viewer::render",
             self.active_display_path().as_deref(),

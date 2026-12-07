@@ -4,7 +4,7 @@
 ; the built-in Plugin Marketplace on first launch.
 
 #ifndef AppVersion
-  #define AppVersion "1.0.0-alpha.12"
+  #define AppVersion "1.0.0-alpha.13"
 #endif
 
 [Setup]
@@ -129,13 +129,16 @@ begin
     if FileExists(InstalledExe) then
     begin
       Exec(InstalledExe, '--quit', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+      // Allow daemon/viewer to finish tearing down handles after IPC closes.
+      Sleep(250);
     end;
   end;
 
-  // 2. Hard fallback sweep to guarantee zero lingering handles on Glimpse binaries or plugin DLLs.
+  // 2. Hard fallback sweep targeting ONLY Glimpse executables (never /T, which would kill the
+  //    installer itself if launched from an older Glimpse process).
   Exec(
     ExpandConstant('{sys}\taskkill.exe'),
-    '/F /T /IM Glimpse.exe /IM glimpse-viewer.exe /IM glimpse-worker.exe',
+    '/F /IM Glimpse.exe /IM glimpse-viewer.exe /IM glimpse-worker.exe',
     '',
     SW_HIDE,
     ewWaitUntilTerminated,

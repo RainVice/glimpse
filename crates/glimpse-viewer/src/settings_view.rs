@@ -1,6 +1,7 @@
 use glimpse_core::{
-    AppConfig, HotkeyConfig, HotkeyModifiers, HotkeySlot, HotkeySpec, HotkeyValidationError,
-    Locale, Strings, ThemePreference, normalize_key_name, validate_for_slot,
+    AppConfig, AppUpdateManifest, CURRENT_APP_VERSION, HotkeyConfig, HotkeyModifiers, HotkeySlot,
+    HotkeySpec, HotkeyValidationError, Locale, Strings, ThemePreference, normalize_key_name,
+    validate_for_slot,
 };
 use glimpse_ipc::{DaemonCommand, daemon_endpoint, send_message, viewer_endpoint};
 use glimpse_platform::{PlatformBridge, native_platform};
@@ -15,11 +16,26 @@ use gpui_kit::{
     *,
 };
 
-use crate::ui_runtime::active_accent_colors;
+use crate::ui_runtime::{active_accent_colors, islands_primary_variant};
+
+/// Live state of manual Glimpse core update checks & installs inside the Settings tab.
+#[derive(Debug, Clone, Default)]
+pub enum AppUpdateUiState {
+    #[default]
+    Idle,
+    Checking,
+    UpToDate,
+    Available(Box<AppUpdateManifest>),
+    Downloading(String),
+    Launching,
+    Error(String),
+}
 
 /// State owned by [`crate::plugin_manager::PluginManagerWindow`] for the Settings tab.
 pub struct SettingsState {
     pub autostart: bool,
+    pub auto_check_updates: bool,
+    pub app_update: AppUpdateUiState,
     pub hotkeys: HotkeyConfig,
     pub language_override: Option<String>,
     pub recording_slot: Option<HotkeySlot>,
@@ -37,6 +53,8 @@ impl SettingsState {
         let cfg = AppConfig::load();
         Self {
             autostart: native_platform().is_autostart_enabled(),
+            auto_check_updates: cfg.auto_check_updates,
+            app_update: AppUpdateUiState::Idle,
             hotkeys: cfg.hotkeys,
             language_override: cfg.language,
             recording_slot: None,
@@ -48,10 +66,25 @@ impl SettingsState {
     pub fn refresh_from_disk(&mut self) {
         let cfg = AppConfig::load();
         self.autostart = native_platform().is_autostart_enabled();
+        self.auto_check_updates = cfg.auto_check_updates;
         self.hotkeys = cfg.hotkeys;
         self.language_override = cfg.language;
         self.recording_slot = None;
         self.validation_error = None;
+    }
+
+    pub fn toggle_auto_check_updates(&mut self, s: &Strings) -> Option<String> {
+        let next = !self.auto_check_updates;
+        let mut cfg = AppConfig::load();
+        cfg.auto_check_updates = next;
+        match cfg.save() {
+            Ok(()) => {
+                self.auto_check_updates = next;
+                broadcast_reload_config();
+                Some(s.toast_saved.to_string())
+            }
+            Err(err) => Some(format!("{} {err}", s.toast_save_failed)),
+        }
     }
 
     /// Processes a root-level `KeyDownEvent` while a shortcut pill is actively recording.
@@ -186,6 +219,9 @@ pub type HotkeySlotCb = Box<dyn Fn(HotkeySlot, &mut Window, &mut App) + 'static>
 
 pub struct SettingsCallbacks {
     pub on_toggle_autostart: WindowActionCb,
+    pub on_toggle_auto_check: WindowActionCb,
+    pub on_check_app_update: WindowActionCb,
+    pub on_install_app_update: WindowActionCb,
     pub on_set_theme: ThemeChangeCb,
     pub on_set_language: LanguageChangeCb,
     pub on_start_record: HotkeySlotCb,
@@ -194,7 +230,7 @@ pub struct SettingsCallbacks {
     pub on_reset_all: WindowActionCb,
 }
 
-/// Renders the Settings tab (General + Custom Shortcuts) inside the manager center Island pane.
+/// Renders the Settings tab (General + Software Updates + Custom Shortcuts) inside the manager pane.
 pub fn render_settings_panel(
     state: &SettingsState,
     locale: Locale,
@@ -213,10 +249,14 @@ pub fn render_settings_panel(
         .opacity(if dark_mode { 0.24 } else { 0.30 });
     let hover_bg = cx.theme().secondary.opacity(0.55);
     let (accent_base, accent_fg, accent_bg) = active_accent_colors(cx);
+    let ok_fg = Hsla::from(rgb(if dark_mode { 0x4ADE80 } else { 0x15803D }));
     let warn_bg = Hsla::from(rgb(0xEF4444)).opacity(if dark_mode { 0.20 } else { 0.12 });
     let warn_fg = Hsla::from(rgb(if dark_mode { 0xFCA5A5 } else { 0xDC2626 }));
 
     let on_toggle_autostart = std::rc::Rc::new(cbs.on_toggle_autostart);
+    let on_toggle_auto_check = std::rc::Rc::new(cbs.on_toggle_auto_check);
+    let on_check_app_update = std::rc::Rc::new(cbs.on_check_app_update);
+    let on_install_app_update = std::rc::Rc::new(cbs.on_install_app_update);
     let on_set_theme = std::rc::Rc::new(cbs.on_set_theme);
     let on_set_language = std::rc::Rc::new(cbs.on_set_language);
     let on_start_record = std::rc::Rc::new(cbs.on_start_record);
@@ -224,37 +264,41 @@ pub fn render_settings_panel(
     let on_reset_slot = std::rc::Rc::new(cbs.on_reset_slot);
     let on_reset_all = std::rc::Rc::new(cbs.on_reset_all);
 
-    // ── Card 1: General Settings ────────────────────────────────────────────────────────────────
-    let toggle_bg = if state.autostart {
-        accent_base
-    } else {
-        cx.theme()
-            .secondary
-            .opacity(if dark_mode { 0.9 } else { 0.85 })
+    let toggle_off_bg = cx
+        .theme()
+        .secondary
+        .opacity(if dark_mode { 0.9 } else { 0.85 });
+    let render_toggle = |id: &'static str, enabled: bool, cb: std::rc::Rc<WindowActionCb>| {
+        div()
+            .id(id)
+            .flex()
+            .flex_row()
+            .items_center()
+            .w(px(40.0))
+            .h(px(22.0))
+            .p(px(2.0))
+            .rounded_full()
+            .bg(if enabled { accent_base } else { toggle_off_bg })
+            .cursor_pointer()
+            .when(enabled, |d| d.justify_end())
+            .when(!enabled, |d| d.justify_start())
+            .on_click(move |_, window, cx| cb(window, cx))
+            .child(
+                div()
+                    .w(px(18.0))
+                    .h(px(18.0))
+                    .rounded_full()
+                    .bg(Hsla::from(rgb(0xFFFFFF)))
+                    .shadow_sm(),
+            )
     };
-    let on_auto = on_toggle_autostart.clone();
-    let autostart_switch = div()
-        .id("settings-autostart-switch")
-        .flex()
-        .flex_row()
-        .items_center()
-        .w(px(40.0))
-        .h(px(22.0))
-        .p(px(2.0))
-        .rounded_full()
-        .bg(toggle_bg)
-        .cursor_pointer()
-        .when(state.autostart, |d| d.justify_end())
-        .when(!state.autostart, |d| d.justify_start())
-        .on_click(move |_, window, cx| on_auto(window, cx))
-        .child(
-            div()
-                .w(px(18.0))
-                .h(px(18.0))
-                .rounded_full()
-                .bg(Hsla::from(rgb(0xFFFFFF)))
-                .shadow_sm(),
-        );
+
+    // ── Card 1: General Settings ────────────────────────────────────────────────────────────────
+    let autostart_switch = render_toggle(
+        "settings-autostart-switch",
+        state.autostart,
+        on_toggle_autostart,
+    );
 
     let theme_options = [
         (
@@ -450,7 +494,155 @@ pub fn render_settings_panel(
                 .child(lang_pills),
         );
 
-    // ── Card 2: Keyboard Shortcuts ──────────────────────────────────────────────────────────────
+    // ── Card 2: Software Updates ────────────────────────────────────────────────────────────────
+    let auto_check_switch = render_toggle(
+        "settings-autocheck-switch",
+        state.auto_check_updates,
+        on_toggle_auto_check,
+    );
+    let (status_text, status_color) = match &state.app_update {
+        AppUpdateUiState::Idle => (format!("v{CURRENT_APP_VERSION}"), muted),
+        AppUpdateUiState::Checking => (s.settings_btn_checking_update.to_string(), muted),
+        AppUpdateUiState::UpToDate => (
+            format!("v{CURRENT_APP_VERSION} · {}", s.settings_update_up_to_date),
+            ok_fg,
+        ),
+        AppUpdateUiState::Available(manifest) => (
+            format!(
+                "v{CURRENT_APP_VERSION} · {} v{}",
+                s.settings_update_available_prefix, manifest.version
+            ),
+            accent_fg,
+        ),
+        AppUpdateUiState::Downloading(ver) => {
+            (format!("{} (v{ver})", s.settings_btn_updating), accent_fg)
+        }
+        AppUpdateUiState::Launching => (s.settings_update_launching.to_string(), ok_fg),
+        AppUpdateUiState::Error(err) => {
+            (format!("{} {err}", s.settings_update_check_failed), warn_fg)
+        }
+    };
+    let is_checking = matches!(state.app_update, AppUpdateUiState::Checking);
+    let is_downloading = matches!(
+        state.app_update,
+        AppUpdateUiState::Downloading(_) | AppUpdateUiState::Launching
+    );
+
+    let mut update_actions = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_2()
+        .flex_shrink_0();
+    match &state.app_update {
+        AppUpdateUiState::Available(manifest) => {
+            let inst_cb = on_install_app_update.clone();
+            update_actions = update_actions.child(
+                Button::new("settings-update-now")
+                    .with_variant(islands_primary_variant(cx))
+                    .compact()
+                    .icon(LucideIcon::Download)
+                    .label(format!(
+                        "{} (v{})",
+                        s.settings_btn_update_now, manifest.version
+                    ))
+                    .on_click(move |_, window, cx| inst_cb(window, cx)),
+            );
+        }
+        AppUpdateUiState::Downloading(_) | AppUpdateUiState::Launching => {
+            update_actions = update_actions.child(
+                Button::new("settings-update-now")
+                    .with_variant(islands_primary_variant(cx))
+                    .compact()
+                    .icon(LucideIcon::Download)
+                    .label(s.settings_btn_updating)
+                    .disabled(true),
+            );
+        }
+        _ => {}
+    }
+    let chk_cb = on_check_app_update.clone();
+    update_actions = update_actions.child(
+        Button::new("settings-check-update")
+            .with_variant(ButtonVariant::Ghost)
+            .compact()
+            .icon(LucideIcon::RefreshCw)
+            .label(if is_checking {
+                s.settings_btn_checking_update
+            } else {
+                s.settings_btn_check_update
+            })
+            .disabled(is_checking || is_downloading)
+            .on_click(move |_, window, cx| chk_cb(window, cx)),
+    );
+
+    let updates_card = div()
+        .flex()
+        .flex_col()
+        .w_full()
+        .px_4()
+        .py_3()
+        .rounded(px(10.0))
+        .bg(card_bg)
+        .border_1()
+        .border_color(border)
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .pb_2()
+                .border_b_1()
+                .border_color(border)
+                .child(
+                    Icon::new(LucideIcon::RefreshCw)
+                        .size(px(14.0))
+                        .text_color(accent_fg),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(fg)
+                        .child(s.settings_section_updates),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_4()
+                .w_full()
+                .py(px(10.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(fg)
+                                .child(s.settings_current_version),
+                        )
+                        .child(div().text_xs().text_color(status_color).child(status_text)),
+                )
+                .child(update_actions),
+        )
+        .child(div().w_full().h(px(1.0)).bg(border))
+        .child(setting_row(
+            s.settings_auto_check_title,
+            s.settings_auto_check_desc,
+            auto_check_switch.into_any_element(),
+        ));
+
+    // ── Card 3: Keyboard Shortcuts ──────────────────────────────────────────────────────────────
     let any_modified = HotkeySlot::ALL_SLOTS
         .iter()
         .any(|&slot| state.hotkeys.is_modified(slot));
@@ -661,6 +853,7 @@ pub fn render_settings_panel(
         .w_full()
         .p_3()
         .child(general_card)
+        .child(updates_card)
         .child(shortcuts_card);
 
     let viewport = div()

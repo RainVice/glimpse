@@ -229,9 +229,6 @@ impl GlimpseViewer {
                 matcher: SearchMatcher::default(),
                 match_positions: Vec::new(),
                 active_match: 0,
-                web_total: 0,
-                web_active: 0,
-                web_error: None,
             },
             goto_line: GoToLineState {
                 show: false,
@@ -959,9 +956,6 @@ impl GlimpseViewer {
         self.search.matcher = SearchMatcher::default();
         self.search.match_positions.clear();
         self.search.active_match = 0;
-        self.search.web_total = 0;
-        self.search.web_active = 0;
-        self.search.web_error = None;
         self.search
             .input
             .update(cx, |input, cx| input.set_value("", window, cx));
@@ -1058,9 +1052,6 @@ impl GlimpseViewer {
         self.search.query = String::new();
         self.search.match_positions = Vec::new();
         self.search.active_match = 0;
-        self.search.web_total = 0;
-        self.search.web_active = 0;
-        self.search.web_error = None;
         self.goto_line.show = false;
         self.goto_line
             .input

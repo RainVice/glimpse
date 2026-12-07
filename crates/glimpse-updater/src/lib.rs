@@ -8,10 +8,10 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use glimpse_core::{
-    AppUpdateManifest, CURRENT_APP_VERSION, DEFAULT_APP_RELEASES_API_URL,
+    AppUpdateManifest, CORE_REPO_URL, CURRENT_APP_VERSION, DEFAULT_APP_RELEASES_API_URL,
     DEFAULT_APP_UPDATE_MANIFEST_URL, DEFAULT_PLUGIN_INDEX_URL, Locale, PluginManifest,
     PluginRegistryIndex, PluginUpdateInfo, ReleaseAsset, compare_semver, default_plugins_dir,
-    is_prerelease,
+    is_prerelease, portable_root_dir,
 };
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -21,6 +21,15 @@ const METADATA_TIMEOUT: Duration = Duration::from_secs(15);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(180);
 const MAX_METADATA_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_PACKAGE_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Outcome of launching a verified Glimpse core update.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AppUpdateLaunch {
+    /// Downloaded, SHA-256 verified, and spawned the detached native installer.
+    InstallerStarted,
+    /// Portable build or platform without an auto-installer: caller should open this release URL.
+    OpenReleasePage(String),
+}
 
 /// Result of checking for a newer Glimpse core release.
 #[derive(Debug, Clone)]
@@ -175,6 +184,40 @@ pub fn check_app_update(current_version: &str, etag: Option<&str>) -> Result<App
 /// Convenience wrapper checking against the compile-time [`CURRENT_APP_VERSION`].
 pub fn check_current_app_update(etag: Option<&str>) -> Result<AppUpdateCheck> {
     check_app_update(CURRENT_APP_VERSION, etag)
+}
+
+/// Downloads, SHA-256 verifies, and launches a detached native installer for `manifest` on
+/// installed Windows builds, or returns the release page URL for portable / macOS builds.
+pub fn launch_app_update_installer(manifest: &AppUpdateManifest) -> Result<AppUpdateLaunch> {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+
+        if portable_root_dir().is_none()
+            && let Some(installer) = &manifest.windows_x64_installer
+        {
+            let dest = std::env::temp_dir()
+                .join("GlimpseUpdate")
+                .join(format!("Glimpse-Setup-v{}-x64.exe", manifest.version));
+            download_verified_to_file(&installer.url, &dest, installer.sha256.as_deref())?;
+            std::process::Command::new(&dest)
+                .args(["/SILENT", "/NORESTART", "/GLIMPSE_UPDATE=1"])
+                .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP)
+                .spawn()
+                .with_context(|| format!("failed to launch installer {}", dest.display()))?;
+            return Ok(AppUpdateLaunch::InstallerStarted);
+        }
+    }
+
+    let _ = portable_root_dir();
+    let release_page = manifest
+        .notes_url
+        .clone()
+        .unwrap_or_else(|| format!("{CORE_REPO_URL}/releases"));
+    Ok(AppUpdateLaunch::OpenReleasePage(release_page))
 }
 
 fn fetch_manifest_direct(

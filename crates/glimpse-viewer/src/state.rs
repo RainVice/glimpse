@@ -263,8 +263,7 @@ impl EmbeddedSlotState {
     }
 }
 
-/// Interactive in-document search bar & match navigation state (covers both native GPUI surfaces
-/// and live `UiNode::WebFrame` DOM search via injected bridge).
+/// Interactive in-document search bar & match navigation state for native GPUI surfaces.
 pub struct SearchState {
     pub show: bool,
     pub input: Entity<InputState>,
@@ -273,9 +272,6 @@ pub struct SearchState {
     pub matcher: SearchMatcher,
     pub match_positions: Vec<usize>,
     pub active_match: usize,
-    pub web_total: usize,
-    pub web_active: usize,
-    pub web_error: Option<String>,
 }
 
 /// Compact inline Go-to-Line (`Ctrl+G` / `Cmd+G`) jump bar state.
