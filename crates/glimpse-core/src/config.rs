@@ -31,8 +31,8 @@ pub struct AppConfig {
     #[serde(default)]
     pub theme: ThemePreference,
     /// Seconds to keep the hidden viewer process alive after the user leaves the
-    /// OS file manager (Explorer/Desktop) before exiting (`0` = keep resident in
-    /// low-power 0%-CPU standby for instant Spacebar previews).
+    /// OS file manager (Explorer/Desktop) before exiting (`120` by default for low
+    /// idle memory with automatic Explorer prewarming; `0` = permanent resident standby).
     #[serde(default = "default_idle_exit_secs")]
     pub idle_exit_secs: u64,
     /// Number of adjacent sibling files cached by the background preloader.
@@ -49,8 +49,11 @@ pub struct AppConfig {
     pub hotkeys: HotkeyConfig,
 }
 
+/// Default idle timeout (in seconds) before a hidden viewer outside the OS file manager exits.
+pub const DEFAULT_IDLE_EXIT_SECS: u64 = 120;
+
 const fn default_idle_exit_secs() -> u64 {
-    0
+    DEFAULT_IDLE_EXIT_SECS
 }
 
 const fn default_preloader_capacity() -> usize {
@@ -167,9 +170,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn deserializes_partial_config_with_default_hotkeys() {
+    fn deserializes_partial_config_with_default_hotkeys_and_idle_exit() {
         let cfg: AppConfig = toml::from_str("theme = \"dark\"\n").unwrap();
         assert_eq!(cfg.theme, ThemePreference::Dark);
+        assert_eq!(cfg.idle_exit_secs, DEFAULT_IDLE_EXIT_SECS);
         assert_eq!(cfg.hotkeys, HotkeyConfig::default());
+
+        let resident: AppConfig = toml::from_str("idle_exit_secs = 0\n").unwrap();
+        assert_eq!(resident.idle_exit_secs, 0);
     }
 }

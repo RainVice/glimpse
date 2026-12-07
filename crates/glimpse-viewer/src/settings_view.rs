@@ -1,7 +1,7 @@
 use glimpse_core::{
-    AppConfig, AppUpdateManifest, CURRENT_APP_VERSION, HotkeyConfig, HotkeyModifiers, HotkeySlot,
-    HotkeySpec, HotkeyValidationError, Locale, Strings, ThemePreference, normalize_key_name,
-    validate_for_slot,
+    AppConfig, AppUpdateManifest, CURRENT_APP_VERSION, DEFAULT_IDLE_EXIT_SECS, HotkeyConfig,
+    HotkeyModifiers, HotkeySlot, HotkeySpec, HotkeyValidationError, Locale, Strings,
+    ThemePreference, normalize_key_name, validate_for_slot,
 };
 use glimpse_ipc::{DaemonCommand, daemon_endpoint, send_message, viewer_endpoint};
 use glimpse_platform::{PlatformBridge, native_platform};
@@ -34,6 +34,7 @@ pub enum AppUpdateUiState {
 /// State owned by [`crate::plugin_manager::PluginManagerWindow`] for the Settings tab.
 pub struct SettingsState {
     pub autostart: bool,
+    pub idle_exit_secs: u64,
     pub auto_check_updates: bool,
     pub app_update: AppUpdateUiState,
     pub hotkeys: HotkeyConfig,
@@ -48,11 +49,35 @@ pub enum KeyRecordOutcome {
     Updated { notice: Option<String> },
 }
 
+pub(crate) fn next_idle_exit_secs(current: u64) -> u64 {
+    if current > 0 {
+        0
+    } else {
+        DEFAULT_IDLE_EXIT_SECS
+    }
+}
+
+fn persist_config_and_broadcast(
+    mutate: impl FnOnce(&mut AppConfig),
+    s: &Strings,
+) -> Result<String, String> {
+    let mut cfg = AppConfig::load();
+    mutate(&mut cfg);
+    match cfg.save() {
+        Ok(()) => {
+            broadcast_reload_config();
+            Ok(s.toast_saved.to_string())
+        }
+        Err(err) => Err(format!("{} {err}", s.toast_save_failed)),
+    }
+}
+
 impl SettingsState {
     pub fn load() -> Self {
         let cfg = AppConfig::load();
         Self {
             autostart: native_platform().is_autostart_enabled(),
+            idle_exit_secs: cfg.idle_exit_secs,
             auto_check_updates: cfg.auto_check_updates,
             app_update: AppUpdateUiState::Idle,
             hotkeys: cfg.hotkeys,
@@ -66,6 +91,7 @@ impl SettingsState {
     pub fn refresh_from_disk(&mut self) {
         let cfg = AppConfig::load();
         self.autostart = native_platform().is_autostart_enabled();
+        self.idle_exit_secs = cfg.idle_exit_secs;
         self.auto_check_updates = cfg.auto_check_updates;
         self.hotkeys = cfg.hotkeys;
         self.language_override = cfg.language;
@@ -73,17 +99,29 @@ impl SettingsState {
         self.validation_error = None;
     }
 
+    pub fn idle_exit_enabled(&self) -> bool {
+        self.idle_exit_secs > 0
+    }
+
+    pub fn toggle_idle_exit(&mut self, s: &Strings) -> Option<String> {
+        let next = next_idle_exit_secs(self.idle_exit_secs);
+        match persist_config_and_broadcast(|cfg| cfg.idle_exit_secs = next, s) {
+            Ok(msg) => {
+                self.idle_exit_secs = next;
+                Some(msg)
+            }
+            Err(msg) => Some(msg),
+        }
+    }
+
     pub fn toggle_auto_check_updates(&mut self, s: &Strings) -> Option<String> {
         let next = !self.auto_check_updates;
-        let mut cfg = AppConfig::load();
-        cfg.auto_check_updates = next;
-        match cfg.save() {
-            Ok(()) => {
+        match persist_config_and_broadcast(|cfg| cfg.auto_check_updates = next, s) {
+            Ok(msg) => {
                 self.auto_check_updates = next;
-                broadcast_reload_config();
-                Some(s.toast_saved.to_string())
+                Some(msg)
             }
-            Err(err) => Some(format!("{} {err}", s.toast_save_failed)),
+            Err(msg) => Some(msg),
         }
     }
 
@@ -178,15 +216,11 @@ impl SettingsState {
     }
 
     fn persist_hotkeys_and_broadcast(&self, s: &Strings) -> Option<String> {
-        let mut cfg = AppConfig::load();
-        cfg.hotkeys = self.hotkeys.clone();
-        match cfg.save() {
-            Ok(()) => {
-                broadcast_reload_config();
-                Some(s.toast_saved.to_string())
-            }
-            Err(err) => Some(format!("{} {err}", s.toast_save_failed)),
-        }
+        let hotkeys = self.hotkeys.clone();
+        Some(
+            persist_config_and_broadcast(|cfg| cfg.hotkeys = hotkeys, s)
+                .unwrap_or_else(std::convert::identity),
+        )
     }
 }
 
@@ -219,6 +253,7 @@ pub type HotkeySlotCb = Box<dyn Fn(HotkeySlot, &mut Window, &mut App) + 'static>
 
 pub struct SettingsCallbacks {
     pub on_toggle_autostart: WindowActionCb,
+    pub on_toggle_idle_exit: WindowActionCb,
     pub on_toggle_auto_check: WindowActionCb,
     pub on_check_app_update: WindowActionCb,
     pub on_install_app_update: WindowActionCb,
@@ -254,6 +289,7 @@ pub fn render_settings_panel(
     let warn_fg = Hsla::from(rgb(if dark_mode { 0xFCA5A5 } else { 0xDC2626 }));
 
     let on_toggle_autostart = std::rc::Rc::new(cbs.on_toggle_autostart);
+    let on_toggle_idle_exit = std::rc::Rc::new(cbs.on_toggle_idle_exit);
     let on_toggle_auto_check = std::rc::Rc::new(cbs.on_toggle_auto_check);
     let on_check_app_update = std::rc::Rc::new(cbs.on_check_app_update);
     let on_install_app_update = std::rc::Rc::new(cbs.on_install_app_update);
@@ -298,6 +334,11 @@ pub fn render_settings_panel(
         "settings-autostart-switch",
         state.autostart,
         on_toggle_autostart,
+    );
+    let idle_exit_switch = render_toggle(
+        "settings-idle-exit-switch",
+        state.idle_exit_enabled(),
+        on_toggle_idle_exit,
     );
 
     let theme_options = [
@@ -456,6 +497,12 @@ pub fn render_settings_panel(
             s.settings_autostart_title,
             s.settings_autostart_desc,
             autostart_switch.into_any_element(),
+        ))
+        .child(div().w_full().h(px(1.0)).bg(border))
+        .child(setting_row(
+            s.settings_idle_exit_title,
+            s.settings_idle_exit_desc,
+            idle_exit_switch.into_any_element(),
         ))
         .child(div().w_full().h(px(1.0)).bg(border))
         .child(setting_row(
@@ -880,4 +927,18 @@ pub fn render_settings_panel(
         .child(viewport)
         .child(Scrollbar::vertical(&state.scroll_handle))
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use glimpse_core::DEFAULT_IDLE_EXIT_SECS;
+
+    use super::next_idle_exit_secs;
+
+    #[test]
+    fn idle_exit_toggle_switches_between_resident_and_default_timeout() {
+        assert_eq!(next_idle_exit_secs(0), DEFAULT_IDLE_EXIT_SECS);
+        assert_eq!(next_idle_exit_secs(DEFAULT_IDLE_EXIT_SECS), 0);
+        assert_eq!(next_idle_exit_secs(45), 0);
+    }
 }

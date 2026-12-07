@@ -206,6 +206,8 @@ pub(super) const ZH_TW: Strings = Strings {
     settings_section_general: "一般設定",
     settings_autostart_title: "開機自動啟動",
     settings_autostart_desc: "登入系統時靜默駐留系統列，隨時按下觸發鍵即刻預覽。",
+    settings_idle_exit_title: "背景閒置自動釋放記憶體",
+    settings_idle_exit_desc: "離開檔案管理員 2 分鐘後自動退出預覽程序以降低記憶體佔用，返回時自動預熱；關閉則永久常駐。",
     settings_theme_title: "外觀主題",
     settings_theme_desc: "自動跟隨系統淺色/深色模式，或手動固定主題。",
     settings_language_title: "介面語言",

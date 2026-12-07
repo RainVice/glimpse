@@ -43,6 +43,8 @@ use crate::{
 };
 
 const WEBVIEW_IDLE_REAP_SECS: u64 = 60;
+const WORKER_IDLE_REAP_SECS: u64 = 30;
+const DELAYED_TRIM_SECS: u64 = 3;
 
 pub(crate) fn resolve_theme_mode(pref: ThemePreference, appearance: WindowAppearance) -> ThemeMode {
     match pref {
@@ -213,6 +215,8 @@ impl GlimpseViewer {
                 None
             },
             idle_exit_secs: config.idle_exit_secs,
+            pending_delayed_trim_at: hidden_mode
+                .then(|| Instant::now() + Duration::from_secs(DELAYED_TRIM_SECS)),
             last_scroll_activity: None,
             maintenance_wake: maintenance_wake.clone(),
             paths,
@@ -253,15 +257,10 @@ impl GlimpseViewer {
             _subscriptions: vec![search_sub, goto_line_sub, appearance_sub, bounds_sub],
         };
 
-        // Prewarm the single resident `glimpse-worker` in the background so plugin manifests are
-        // already parsed in memory before the very first Spacebar trigger.
+        // Prewarm the `glimpse-worker` in the background so plugin manifests are already parsed in
+        // memory before the first Spacebar trigger, then wake maintenance to arm idle reaping.
         if serve_mode || hidden_mode {
-            let prewarm_worker = Arc::clone(&viewer.worker);
-            cx.background_executor()
-                .spawn(async move {
-                    prewarm_worker.prewarm();
-                })
-                .detach();
+            viewer.prewarm_worker_async(cx);
         }
 
         if !hidden_mode {
@@ -271,19 +270,6 @@ impl GlimpseViewer {
             }
             viewer.begin_cloaked_reveal(window, cx);
             notify_daemon_viewer_visibility(true);
-        } else {
-            // One-shot working-set trim once hidden prewarm settles (0% CPU; keeps GPU hot).
-            cx.spawn_in(window, async move |weak_self, cx| {
-                cx.background_executor()
-                    .timer(Duration::from_millis(1500))
-                    .await;
-                let _ = weak_self.update(cx, |this, _| {
-                    if !this.visible {
-                        native_platform().trim_working_set();
-                    }
-                });
-            })
-            .detach();
         }
 
         // 1. Zero-latency IPC receiver: wakes GPUI in <0.1ms on trigger hotkey with 0% idle CPU.
@@ -307,15 +293,15 @@ impl GlimpseViewer {
         //    - Wakes immediately via `maintenance_wake` on IPC, async image/highlight completion,
         //      WebView ready/emit events, scroll/wheel input, or window resize.
         //    - Uses exact timers ONLY while animations, active scrolling (<450ms), pending
-        //      WebView/NativeSurface mount, NativeSurface playback polling, or deferred WebView
-        //      reap / idle-exit are scheduled.
+        //      WebView/NativeSurface mount, NativeSurface playback polling, delayed hidden trim,
+        //      or deferred worker/WebView reap & idle-exit are scheduled.
         //    - PARKS COMPLETELY (0 timers, 0.0% CPU) when hidden in standby OR on static visible views!
         cx.spawn_in(window, async move |weak_self, cx| {
-            let mut next_interval = if hidden_mode && config.idle_exit_secs == 0 {
-                None
+            let mut next_interval = Some(if hidden_mode {
+                Duration::from_secs(DELAYED_TRIM_SECS)
             } else {
-                Some(Duration::from_millis(if hidden_mode { 500 } else { 16 }))
-            };
+                Duration::from_millis(16)
+            });
             loop {
                 if let Some(delay) = next_interval {
                     maintenance_wake
@@ -333,6 +319,24 @@ impl GlimpseViewer {
                         this.sync_native_surface(window, cx);
                         this.sync_native_webview(window, cx);
                         this.poll_webview_events(window, cx);
+                        if !this.visible {
+                            if this
+                                .pending_delayed_trim_at
+                                .is_some_and(|at| Instant::now() >= at)
+                            {
+                                this.pending_delayed_trim_at = None;
+                                if !this.in_file_manager {
+                                    this.cache.clear();
+                                }
+                                native_platform().trim_working_set();
+                            }
+                            if this
+                                .worker
+                                .reap_if_idle(Duration::from_secs(WORKER_IDLE_REAP_SECS))
+                            {
+                                native_platform().trim_working_set();
+                            }
+                        }
                         if this
                             .webview
                             .reap_if_idle(Duration::from_secs(WEBVIEW_IDLE_REAP_SECS))
@@ -457,6 +461,23 @@ impl GlimpseViewer {
         min_wait
     }
 
+    fn prewarm_worker_async(&self, cx: &Context<Self>) {
+        let worker = Arc::clone(&self.worker);
+        let wake = Arc::clone(&self.maintenance_wake);
+        cx.background_executor()
+            .spawn(async move {
+                worker.prewarm();
+                wake.notify();
+            })
+            .detach();
+    }
+
+    fn schedule_delayed_trim(&mut self) {
+        self.pending_delayed_trim_at =
+            Some(Instant::now() + Duration::from_secs(DELAYED_TRIM_SECS));
+        self.maintenance_wake.notify();
+    }
+
     fn maintenance_interval(&self) -> Option<Duration> {
         let reap_wait = self
             .webview
@@ -464,7 +485,21 @@ impl GlimpseViewer {
             .map(|d| d.max(Duration::from_millis(50)));
 
         if !self.visible {
-            let idle_wait = if self.serve_mode
+            let mut min_wait = reap_wait;
+            let mut request = |d: Duration| {
+                min_wait = Some(min_wait.map_or(d, |cur| cur.min(d)));
+            };
+            if let Some(at) = self.pending_delayed_trim_at {
+                let rem = at.saturating_duration_since(Instant::now());
+                request(rem.max(Duration::from_millis(50)));
+            }
+            if let Some(worker_wait) = self
+                .worker
+                .reap_remaining(Duration::from_secs(WORKER_IDLE_REAP_SECS))
+            {
+                request(worker_wait.max(Duration::from_millis(50)));
+            }
+            if self.serve_mode
                 && self.idle_exit_secs > 0
                 && !self.prefs.pinned
                 && !self.in_file_manager
@@ -473,14 +508,9 @@ impl GlimpseViewer {
                 let rem = self
                     .idle_since
                     .map_or(limit, |since| limit.saturating_sub(since.elapsed()));
-                Some(rem.max(Duration::from_millis(250)))
-            } else {
-                None
-            };
-            return match (reap_wait, idle_wait) {
-                (Some(a), Some(b)) => Some(a.min(b)),
-                (a, b) => a.or(b),
-            };
+                request(rem.max(Duration::from_millis(250)));
+            }
+            return min_wait;
         }
 
         let mut min_wait = self.next_animation_wait();
@@ -776,6 +806,7 @@ impl GlimpseViewer {
                 let cfg = AppConfig::load();
                 self.hotkeys = cfg.hotkeys.clone();
                 self.plugin_prefs = PluginPrefsStore::load();
+                self.idle_exit_secs = cfg.idle_exit_secs;
                 crate::apply_viewer_hotkeys(cx, &self.hotkeys);
 
                 let next_locale = Locale::from_config_or_system(&cfg);
@@ -805,6 +836,13 @@ impl GlimpseViewer {
                 }
                 if self.visible {
                     cx.notify();
+                } else if !self.prefs.pinned {
+                    if self.idle_exit_secs == 0 {
+                        self.idle_since = None;
+                    } else if !self.in_file_manager && self.idle_since.is_none() {
+                        self.idle_since = Some(Instant::now());
+                    }
+                    self.maintenance_wake.notify();
                 }
                 true
             }
@@ -813,17 +851,19 @@ impl GlimpseViewer {
                 if !self.visible && !self.prefs.pinned {
                     if in_file_manager {
                         self.idle_since = None;
+                        self.pending_delayed_trim_at = None;
+                        // Re-prewarm the worker if it was reaped during prolonged idle so
+                        // Spacebar previews stay instant once the user returns to File Explorer.
+                        self.prewarm_worker_async(cx);
                     } else {
-                        // Release decoded file buffers from previous folders while keeping the
-                        // warm GPU window + resident worker hot for instant (<30ms) reopen.
+                        // Release decoded file buffers from previous folders, trim immediately,
+                        // and schedule a follow-up trim after DWM/GPU surfaces settle.
                         self.cache.clear();
                         native_platform().trim_working_set();
                         if self.idle_since.is_none() {
                             self.idle_since = Some(Instant::now());
-                            if self.idle_exit_secs > 0 {
-                                self.maintenance_wake.notify();
-                            }
                         }
+                        self.schedule_delayed_trim();
                     }
                 }
                 true
@@ -842,8 +882,7 @@ impl GlimpseViewer {
                 if self.visible {
                     self.reload_active_views_for_context(window, cx);
                 } else {
-                    let w = Arc::clone(&self.worker);
-                    std::thread::spawn(move || w.prewarm());
+                    self.prewarm_worker_async(cx);
                 }
                 true
             }
@@ -951,6 +990,7 @@ impl GlimpseViewer {
             notify_daemon_viewer_visibility(true);
         }
         self.idle_since = None;
+        self.pending_delayed_trim_at = None;
         self.search.show = false;
         self.search.query.clear();
         self.search.matcher = SearchMatcher::default();
@@ -1077,22 +1117,19 @@ impl GlimpseViewer {
             native_platform().trim_working_set();
 
             let worker = Arc::clone(&self.worker);
+            let in_file_manager = self.in_file_manager;
+            let wake = Arc::clone(&self.maintenance_wake);
             std::thread::spawn(move || {
                 let _ = send_message(
                     &daemon_endpoint(),
                     &DaemonCommand::ViewerVisibilityChanged { visible: false },
                 );
-                worker.recycle_if_bloated(WORKER_RECYCLE_THRESHOLD_BYTES);
+                if in_file_manager && worker.recycle_if_bloated(WORKER_RECYCLE_THRESHOLD_BYTES) {
+                    wake.notify();
+                }
             });
 
-            if self
-                .webview
-                .reap_remaining(Duration::from_secs(WEBVIEW_IDLE_REAP_SECS))
-                .is_some()
-                || self.idle_exit_secs > 0
-            {
-                self.maintenance_wake.notify();
-            }
+            self.schedule_delayed_trim();
         } else {
             self.worker.shutdown();
             self.webview.destroy();

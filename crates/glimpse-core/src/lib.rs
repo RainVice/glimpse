@@ -20,7 +20,7 @@ pub use capabilities::{
     HighlightResponse, InspectorExtractRequest, InspectorExtractResponse, RenderContext,
     VirtualTextContext, VirtualTextSnapshot, cap,
 };
-pub use config::{AppConfig, ThemePreference};
+pub use config::{AppConfig, DEFAULT_IDLE_EXIT_SECS, ThemePreference};
 pub use error_report::{
     CORE_REPO_URL, ErrorSource, IssueTarget, PreviewErrorInfo, SystemBlockReason,
     normalize_http_url, percent_encode,

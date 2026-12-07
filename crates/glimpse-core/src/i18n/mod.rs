@@ -381,6 +381,8 @@ pub struct Strings {
     pub settings_section_general: &'static str,
     pub settings_autostart_title: &'static str,
     pub settings_autostart_desc: &'static str,
+    pub settings_idle_exit_title: &'static str,
+    pub settings_idle_exit_desc: &'static str,
     pub settings_theme_title: &'static str,
     pub settings_theme_desc: &'static str,
     pub settings_language_title: &'static str,

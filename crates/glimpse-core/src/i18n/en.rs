@@ -206,6 +206,8 @@ pub(super) const EN: Strings = Strings {
     settings_section_general: "General",
     settings_autostart_title: "Launch at Startup",
     settings_autostart_desc: "Start silently in the system tray at login for instant previews.",
+    settings_idle_exit_title: "Auto-Free Memory When Idle",
+    settings_idle_exit_desc: "Exit the preview process 2 min after leaving File Explorer and prewarm on return. Turn off to stay resident.",
     settings_theme_title: "Appearance",
     settings_theme_desc: "Follow the OS light/dark appearance or pick a fixed theme.",
     settings_language_title: "Language",

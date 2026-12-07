@@ -456,6 +456,7 @@ fn spawn_foreground_worker(
                     let _ = supervisor.send_if_running(&DaemonCommand::SetForegroundContext {
                         in_file_manager: false,
                     });
+                    native_platform().trim_working_set();
                 }
             }
         })?;

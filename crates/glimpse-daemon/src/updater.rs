@@ -267,6 +267,7 @@ fn run_background_check(state: &Mutex<UpdateState>) {
     if let Some((title, body, action)) = notification {
         native_platform().show_tray_notification(&title, &body, action);
     }
+    native_platform().trim_working_set();
 }
 
 fn perform_app_update(state: &Mutex<UpdateState>) {
@@ -319,4 +320,5 @@ fn perform_app_update(state: &Mutex<UpdateState>) {
             TrayNotificationAction::None,
         );
     }
+    native_platform().trim_working_set();
 }

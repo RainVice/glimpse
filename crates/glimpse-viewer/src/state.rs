@@ -352,6 +352,7 @@ pub struct GlimpseViewer {
     pub reveal_window_shown: bool,
     pub idle_since: Option<Instant>,
     pub idle_exit_secs: u64,
+    pub pending_delayed_trim_at: Option<Instant>,
     pub last_scroll_activity: Option<Instant>,
     pub maintenance_wake: Arc<AsyncWakeSignal>,
 

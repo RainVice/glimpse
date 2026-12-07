@@ -114,6 +114,7 @@ struct WorkerProcess {
     stderr_state: Arc<Mutex<WorkerStderrState>>,
     stderr_thread: Mutex<Option<JoinHandle<()>>>,
     busy: Mutex<bool>,
+    last_active: Mutex<Instant>,
     idle_cv: Condvar,
 }
 
@@ -131,6 +132,17 @@ impl WorkerProcess {
 
     fn is_busy(&self) -> bool {
         *self.busy.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn touch_active(&self) {
+        *self.last_active.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+    }
+
+    fn idle_elapsed(&self) -> Duration {
+        self.last_active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .elapsed()
     }
 
     /// Sends a fire-and-forget cooperative cancel frame (<5µs) without blocking on stdout.
@@ -179,10 +191,12 @@ impl WorkerProcess {
         }
         struct BusyGuard<'a> {
             busy: &'a Mutex<bool>,
+            last_active: &'a Mutex<Instant>,
             cv: &'a Condvar,
         }
         impl Drop for BusyGuard<'_> {
             fn drop(&mut self) {
+                *self.last_active.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
                 let mut b = self.busy.lock().unwrap_or_else(|e| e.into_inner());
                 *b = false;
                 self.cv.notify_all();
@@ -190,6 +204,7 @@ impl WorkerProcess {
         }
         let _guard = BusyGuard {
             busy: &self.busy,
+            last_active: &self.last_active,
             cv: &self.idle_cv,
         };
 
@@ -240,12 +255,11 @@ impl Drop for WorkerProcess {
     }
 }
 
-/// Thread-safe v2 client for the resident out-of-process `glimpse-worker` subprocess.
+/// Thread-safe v2 client for the out-of-process `glimpse-worker` subprocess.
 ///
-/// The worker stays warm (zero idle-timeout teardown) with all plugin manifests preloaded so
-/// previews stay instant, while cooperative cancellation + bounded hard-kill preemption ensure
-/// rapid navigation never queues behind slow decodes, and post-hide memory-threshold recycling
-/// reclaims allocator arenas after heavy documents.
+/// The worker is prewarmed when entering the OS file manager so plugin manifests stay ready for
+/// instant previews, cooperatively cancelled / preempted on rapid navigation, recycled if bloated
+/// after heavy documents, and gracefully reaped after prolonged idle so background RAM drops to 0.
 pub struct WorkerClient {
     state: Mutex<Option<Arc<WorkerProcess>>>,
 }
@@ -271,11 +285,14 @@ impl WorkerClient {
             .is_some_and(|p| p.is_busy())
     }
 
-    /// Ensures a live resident `glimpse-worker` subprocess is running so plugin manifests are
-    /// already parsed in memory before the user triggers a preview.
+    /// Ensures a live `glimpse-worker` subprocess is running so plugin manifests are already parsed
+    /// in memory before the user triggers a preview.
     pub fn prewarm(&self) {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.as_ref().is_some_and(|p| !p.is_exited()) {
+        if let Some(proc) = guard.as_ref()
+            && !proc.is_exited()
+        {
+            proc.touch_active();
             return;
         }
         match spawn_worker_process() {
@@ -286,6 +303,51 @@ impl WorkerClient {
                 warn!(error = %err, "failed to prewarm resident glimpse-worker");
             }
         }
+    }
+
+    /// Returns how long until the currently running worker should be reaped for inactivity, or
+    /// `None` if no worker process is alive.
+    pub fn reap_remaining(&self, max_idle: Duration) -> Option<Duration> {
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let proc = guard.as_ref()?;
+        if proc.is_exited() {
+            return None;
+        }
+        if proc.is_busy() {
+            return Some(max_idle);
+        }
+        Some(max_idle.saturating_sub(proc.idle_elapsed()))
+    }
+
+    /// Detaches and gracefully shuts down an idle worker subprocess once it has been inactive for
+    /// at least `max_idle`, freeing 100% of its memory without blocking the caller.
+    pub fn reap_if_idle(&self, max_idle: Duration) -> bool {
+        let detached = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            match guard.as_ref() {
+                Some(proc) if proc.is_exited() => {
+                    *guard = None;
+                    None
+                }
+                Some(proc) if !proc.is_busy() && proc.idle_elapsed() >= max_idle => guard.take(),
+                _ => None,
+            }
+        };
+        let Some(old_proc) = detached else {
+            return false;
+        };
+
+        info!(
+            idle_secs = max_idle.as_secs(),
+            "reaping idle glimpse-worker subprocess to release memory"
+        );
+        let _ = std::thread::Builder::new()
+            .name("glimpse-worker-reap".to_string())
+            .spawn(move || {
+                let _ = old_proc.send_and_recv(&WorkerRequest::Shutdown);
+                old_proc.force_kill();
+            });
+        true
     }
 
     /// Checks the resident worker's OS private memory commit and, if idle and above
@@ -728,6 +790,19 @@ fn spawn_worker_process() -> Result<WorkerProcess> {
         stderr_state,
         stderr_thread: Mutex::new(stderr_thread),
         busy: Mutex::new(false),
+        last_active: Mutex::new(Instant::now()),
         idle_cv: Condvar::new(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_worker_client_has_nothing_to_reap() {
+        let client = WorkerClient::new();
+        assert!(client.reap_remaining(Duration::from_secs(30)).is_none());
+        assert!(!client.reap_if_idle(Duration::from_secs(30)));
+    }
 }

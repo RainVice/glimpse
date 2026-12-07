@@ -206,6 +206,8 @@ pub(super) const JA: Strings = Strings {
     settings_section_general: "一般設定",
     settings_autostart_title: "ログイン時に自動起動",
     settings_autostart_desc: "ログイン時にトレイへ常駐し、いつでも瞬時にプレビューできます。",
+    settings_idle_exit_title: "待機時にメモリを自動解放",
+    settings_idle_exit_desc: "ファイラーを離れて 2 分後にプレビュープロセスを終了してメモリを節約し、戻ると自動プリウォームします。オフで常駐します。",
     settings_theme_title: "外観テーマ",
     settings_theme_desc: "システムのライト／ダーク設定に追従するか手動で固定します。",
     settings_language_title: "表示言語",

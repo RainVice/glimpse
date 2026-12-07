@@ -848,6 +848,7 @@ impl PluginManagerWindow {
         );
 
         let e_auto = cx.entity().clone();
+        let e_idle_exit = cx.entity().clone();
         let e_auto_chk = cx.entity().clone();
         let e_chk_upd = cx.entity().clone();
         let e_inst_upd = cx.entity().clone();
@@ -877,6 +878,13 @@ impl PluginManagerWindow {
                                 this.status_notice = Some(format!("{} {err}", s.toast_save_failed));
                             }
                         }
+                        cx.notify();
+                    });
+                }),
+                on_toggle_idle_exit: Box::new(move |_, cx| {
+                    e_idle_exit.update(cx, |this, cx| {
+                        let s = this.locale.strings();
+                        this.status_notice = this.settings.toggle_idle_exit(s);
                         cx.notify();
                     });
                 }),
