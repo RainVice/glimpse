@@ -6,7 +6,6 @@ mod workspace;
 
 use std::{rc::Rc, sync::Arc};
 
-use glimpse_platform::{PlatformBridge, native_platform};
 use gpui_kit::{component::ActiveTheme, *};
 
 use crate::{
@@ -37,14 +36,11 @@ impl Render for GlimpseViewer {
 
         // Zero-flash post-present reveal on Windows (DWMWA_CLOAK=1 -> Frame 1 presented -> uncloak).
         if let Some(reveal_gen) = self.pending_reveal_gen.take() {
-            let raw_hwnd = self.raw_hwnd;
             let entity = cx.entity().clone();
             window.on_next_frame(move |_, cx| {
-                let still_same =
-                    entity.read(cx).reveal_generation == reveal_gen && entity.read(cx).visible;
-                if still_same {
-                    native_platform().reveal_overlay(raw_hwnd);
-                }
+                entity.update(cx, |this, _| {
+                    this.finish_pending_uncloak(reveal_gen);
+                });
             });
         }
 

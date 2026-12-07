@@ -205,6 +205,7 @@ impl GlimpseViewer {
             preload_generation: Arc::new(AtomicU64::new(0)),
             remote_image_gen: Arc::new(AtomicU64::new(0)),
             pending_reveal_gen: None,
+            uncloak_pending_gen: None,
             reveal_window_shown: !hidden_mode && !cfg!(target_os = "windows"),
             idle_since: if hidden_mode && !in_file_manager {
                 Some(Instant::now())
@@ -273,6 +274,19 @@ impl GlimpseViewer {
             }
             viewer.begin_cloaked_reveal(window, cx);
             notify_daemon_viewer_visibility(true);
+        } else {
+            // One-shot working-set trim once hidden prewarm settles (0% CPU; keeps GPU hot).
+            cx.spawn_in(window, async move |weak_self, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(1500))
+                    .await;
+                let _ = weak_self.update(cx, |this, _| {
+                    if !this.visible {
+                        native_platform().trim_working_set();
+                    }
+                });
+            })
+            .detach();
         }
 
         // 1. Zero-latency IPC receiver: wakes GPUI in <0.1ms on trigger hotkey with 0% idle CPU.
@@ -322,8 +336,12 @@ impl GlimpseViewer {
                         this.sync_native_surface(window, cx);
                         this.sync_native_webview(window, cx);
                         this.poll_webview_events(window, cx);
-                        this.webview
-                            .reap_if_idle(Duration::from_secs(WEBVIEW_IDLE_REAP_SECS));
+                        if this
+                            .webview
+                            .reap_if_idle(Duration::from_secs(WEBVIEW_IDLE_REAP_SECS))
+                        {
+                            native_platform().trim_working_set();
+                        }
                         let keep = this.check_idle_exit(cx);
                         (keep, this.maintenance_interval())
                     })
@@ -359,13 +377,41 @@ impl GlimpseViewer {
         if self.reveal_window_shown {
             return;
         }
+        let reveal_gen = self.reveal_generation;
         self.reveal_window_shown = true;
-        self.pending_reveal_gen = Some(self.reveal_generation);
+        self.pending_reveal_gen = Some(reveal_gen);
+        self.uncloak_pending_gen = Some(reveal_gen);
         native_platform().show_overlay_prepare_cloaked(self.raw_hwnd, self.prefs.topmost);
-        window.bounds_changed(cx);
+        // Defer `bounds_changed` until after this `GlimpseViewer` update unwinds so our
+        // `observe_window_bounds` subscription never borrows `GlimpseViewer` re-entrantly.
+        window.defer(cx, |window, cx| {
+            window.bounds_changed(cx);
+        });
         #[cfg(target_os = "macos")]
         cx.activate(true);
+        #[cfg(target_os = "windows")]
+        cx.spawn_in(window, async move |weak_self, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(crate::state::UNCLOAK_FAILSAFE_MS))
+                .await;
+            let _ = weak_self.update(cx, |this, _| {
+                this.finish_pending_uncloak(reveal_gen);
+            });
+        })
+        .detach();
         cx.notify();
+    }
+
+    /// Idempotently uncloaks the OS overlay once Frame 1 has presented (or when the 120ms safety
+    /// failsafe fires), ensuring the preview window can never remain stuck cloaked.
+    pub fn finish_pending_uncloak(&mut self, reveal_gen: u64) {
+        if self.visible
+            && self.reveal_generation == reveal_gen
+            && self.uncloak_pending_gen == Some(reveal_gen)
+        {
+            self.uncloak_pending_gen = None;
+            native_platform().reveal_overlay(self.raw_hwnd);
+        }
     }
 
     /// Immediately reveals the overlay if we were waiting inside the 80ms pre-reveal grace window.
@@ -770,10 +816,16 @@ impl GlimpseViewer {
                 if !self.visible && !self.prefs.pinned {
                     if in_file_manager {
                         self.idle_since = None;
-                    } else if self.idle_since.is_none() {
-                        self.idle_since = Some(Instant::now());
-                        if self.idle_exit_secs > 0 {
-                            self.maintenance_wake.notify();
+                    } else {
+                        // Release decoded file buffers from previous folders while keeping the
+                        // warm GPU window + resident worker hot for instant (<30ms) reopen.
+                        self.cache.clear();
+                        native_platform().trim_working_set();
+                        if self.idle_since.is_none() {
+                            self.idle_since = Some(Instant::now());
+                            if self.idle_exit_secs > 0 {
+                                self.maintenance_wake.notify();
+                            }
                         }
                     }
                 }
@@ -945,28 +997,29 @@ impl GlimpseViewer {
         self.load_current(from_navigation, window, cx);
         self.maintenance_wake.notify();
 
-        if was_hidden {
-            if !self.reveal_window_shown {
-                // Fast decodes (<80ms) call `ensure_cloaked_reveal_started` directly upon finish
-                // so the window uncloaks straight onto final content with zero loading-shell flash.
-                // Heavy files (>80ms) reveal the loading shell cleanly once the grace window elapses.
-                cx.spawn_in(window, async move |weak_self, cx| {
-                    cx.background_executor()
-                        .timer(Duration::from_millis(REVEAL_GRACE_MS))
-                        .await;
-                    let _ = weak_self.update_in(cx, |this, window, cx| {
-                        if this.visible
-                            && this.reveal_generation == reveal_gen
-                            && !this.reveal_window_shown
-                        {
-                            this.begin_cloaked_reveal(window, cx);
-                        }
-                    });
-                })
-                .detach();
-            }
+        if !self.reveal_window_shown {
+            // Fast decodes (<80ms) call `ensure_cloaked_reveal_started` directly upon finish
+            // so the window uncloaks straight onto final content with zero loading-shell flash.
+            // Heavy files (>80ms) reveal the loading shell cleanly once the grace window elapses.
+            cx.spawn_in(window, async move |weak_self, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(REVEAL_GRACE_MS))
+                    .await;
+                let _ = weak_self.update_in(cx, |this, window, cx| {
+                    if this.visible
+                        && this.reveal_generation == reveal_gen
+                        && !this.reveal_window_shown
+                    {
+                        this.begin_cloaked_reveal(window, cx);
+                    }
+                });
+            })
+            .detach();
         } else {
             self.pending_reveal_gen = None;
+            if self.uncloak_pending_gen.take().is_some() {
+                native_platform().reveal_overlay(self.raw_hwnd);
+            }
             native_platform().set_overlay_topmost(self.raw_hwnd, self.prefs.topmost);
             cx.notify();
         }
@@ -984,6 +1037,7 @@ impl GlimpseViewer {
         self.preload_generation.fetch_add(1, Ordering::Relaxed);
         self.remote_image_gen.fetch_add(1, Ordering::Relaxed);
         self.pending_reveal_gen = None;
+        self.uncloak_pending_gen = None;
 
         // Move focus back to the viewer root so any focused `InputState` blurs cleanly and stops
         // its 500ms cursor-blink timer while hidden in standby.
@@ -1029,6 +1083,7 @@ impl GlimpseViewer {
             // Hide synchronously (NEVER inside `on_next_frame` / `WM_PAINT`) and do NOT trigger
             // `cx.notify()` on a hidden HWND so Windows leaves zero dirty update region (0.0% CPU).
             native_platform().hide_overlay(self.raw_hwnd);
+            native_platform().trim_working_set();
 
             let worker = Arc::clone(&self.worker);
             std::thread::spawn(move || {

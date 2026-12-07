@@ -567,6 +567,17 @@ fn main() -> Result<()> {
         open_plugin_manager_window(PluginManagerTab::Marketplace, None);
     }
 
+    // Release one-time startup/tray initialization pages back to the OS once settled.
+    let trim_shutdown = shutdown.clone();
+    let _ = std::thread::Builder::new()
+        .name("glimpse-startup-trim".to_string())
+        .spawn(move || {
+            std::thread::sleep(Duration::from_millis(1500));
+            if !trim_shutdown.load(Ordering::Relaxed) {
+                native_platform().trim_working_set();
+            }
+        });
+
     let tray_supervisor = supervisor.clone();
     let tray_updater = updater.clone();
     let tray_shutdown = shutdown.clone();
@@ -583,9 +594,11 @@ fn main() -> Result<()> {
                     PluginManagerTab::Installed
                 };
                 open_plugin_manager_window(tab, None);
+                p.trim_working_set();
             }
             TrayCommand::OpenSettings => {
                 open_plugin_manager_window(PluginManagerTab::Settings, None);
+                p.trim_working_set();
             }
             TrayCommand::CheckForUpdates => {
                 tray_updater.trigger_manual_check();
@@ -597,6 +610,7 @@ fn main() -> Result<()> {
                 } else {
                     info!(enabled = next, "updated autostart setting");
                 }
+                p.trim_working_set();
             }
             TrayCommand::OpenPluginsFolder => {
                 let dir = default_plugins_dir();
@@ -606,6 +620,7 @@ fn main() -> Result<()> {
                 if let Err(err) = p.open_with_default(&dir) {
                     warn!(error = %err, path = %dir.display(), "failed to open plugins dir");
                 }
+                p.trim_working_set();
             }
             TrayCommand::SetTheme(mode) => {
                 let mut cfg = AppConfig::load();
@@ -618,6 +633,7 @@ fn main() -> Result<()> {
                 let cmd = DaemonCommand::SetTheme { mode };
                 let _ = tray_supervisor.send_if_running(&cmd);
                 let _ = send_message(&manager_endpoint(), &cmd);
+                p.trim_working_set();
             }
             TrayCommand::SetLanguage(lang_tag) => {
                 let mut cfg = AppConfig::load();
@@ -630,6 +646,7 @@ fn main() -> Result<()> {
                 let cmd = DaemonCommand::SetLocale { tag: cfg.language };
                 let _ = tray_supervisor.send_if_running(&cmd);
                 let _ = send_message(&manager_endpoint(), &cmd);
+                p.trim_working_set();
             }
             TrayCommand::Quit => {
                 info!("tray requested quit");

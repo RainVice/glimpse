@@ -34,12 +34,16 @@ use crate::{
 };
 
 pub const PANE_INSPECTOR: &str = "inspector";
-/// Private-memory ceiling (64 MiB) above which an idle resident `glimpse-worker` is recycled
+/// Private-memory ceiling (32 MiB) above which an idle resident `glimpse-worker` is recycled
 /// after hiding the viewer and replaced with a fresh low-memory standby.
-pub const WORKER_RECYCLE_THRESHOLD_BYTES: u64 = 64 * 1024 * 1024;
+pub const WORKER_RECYCLE_THRESHOLD_BYTES: u64 = 32 * 1024 * 1024;
 /// Brief grace window before uncloaking a loading shell so fast decodes (<80ms) appear
 /// directly with final content and zero "Loading preview..." flash.
 pub const REVEAL_GRACE_MS: u64 = 80;
+/// Hard safety ceiling before unconditionally uncloaking a Windows overlay if `on_next_frame`
+/// is ever delayed by DWM/driver scheduling.
+#[cfg(target_os = "windows")]
+pub const UNCLOAK_FAILSAFE_MS: u64 = 120;
 pub const MAX_VIEWPORT_HL_CACHE_ENTRIES: usize = 512;
 /// Hard ceiling on recursive `EmbeddedPreview` nesting (e.g. Folder -> Archive -> Archive -> File).
 pub const MAX_EMBEDDED_DEPTH: usize = 4;
@@ -344,6 +348,9 @@ pub struct GlimpseViewer {
     pub preload_generation: Arc<AtomicU64>,
     pub remote_image_gen: Arc<AtomicU64>,
     pub pending_reveal_gen: Option<u64>,
+    /// Tracks whether the OS overlay is still cloaked awaiting `reveal_overlay` for the current
+    /// `reveal_generation` so `on_next_frame` and the 120ms failsafe uncloak at most once.
+    pub uncloak_pending_gen: Option<u64>,
     /// Tracks whether the OS overlay window has already been shown (cloaked or revealed) for the
     /// current visible session so fast decodes (<80ms) can uncloak directly with final content.
     pub reveal_window_shown: bool,

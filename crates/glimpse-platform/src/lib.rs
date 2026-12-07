@@ -126,6 +126,9 @@ pub trait PlatformBridge: Send + Sync {
     fn start_foreground_watcher(&self) -> Result<Option<Receiver<bool>>> {
         Ok(None)
     }
+    /// Advises the OS virtual memory manager to trim standby pages from this process's
+    /// working set (used once after hiding or hidden pre-warming, zero polling overhead).
+    fn trim_working_set(&self) {}
     /// Returns private/resident memory usage in bytes for `pid`, used to deterministically
     /// recycle the background worker subprocess after unusually heavy files (e.g. giant PSD/PDF).
     fn process_private_bytes(&self, _pid: u32) -> Option<u64> {

@@ -9,12 +9,17 @@ use std::{path::Path, process::Command, sync::mpsc::Receiver};
 use anyhow::{Result, bail};
 use glimpse_core::configure_no_window;
 use windows::Win32::{
-    Foundation::CloseHandle,
+    Foundation::{CloseHandle, HANDLE},
     System::{
+        Memory::{GetProcessHeaps, HEAP_FLAGS, HeapCompact},
         ProcessStatus::{
-            K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
+            K32EmptyWorkingSet, K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
+            PROCESS_MEMORY_COUNTERS_EX,
         },
-        Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION},
+        Threading::{
+            GetCurrentProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+            SetProcessWorkingSetSize,
+        },
     },
     UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL},
 };
@@ -39,6 +44,31 @@ impl PlatformBridge for WindowsPlatform {
 
     fn start_foreground_watcher(&self) -> Result<Option<Receiver<bool>>> {
         hooks::start_foreground_watcher()
+    }
+
+    fn trim_working_set(&self) {
+        // SAFETY: Compacts process heaps and trims standby working-set pages once after hiding or
+        // hidden prewarm settles, keeping the warm overlay & GPU device hot for <30ms reopen.
+        unsafe {
+            let mut stack_heaps = [HANDLE::default(); 32];
+            let mut dyn_heaps = Vec::new();
+            let count = GetProcessHeaps(&mut stack_heaps) as usize;
+            let heaps: &[HANDLE] = if count <= stack_heaps.len() {
+                &stack_heaps[..count]
+            } else {
+                dyn_heaps.resize(count, HANDLE::default());
+                let filled = (GetProcessHeaps(&mut dyn_heaps) as usize).min(dyn_heaps.len());
+                &dyn_heaps[..filled]
+            };
+            for &heap in heaps {
+                if !heap.is_invalid() {
+                    let _ = HeapCompact(heap, HEAP_FLAGS(0));
+                }
+            }
+            let proc = GetCurrentProcess();
+            let _ = SetProcessWorkingSetSize(proc, usize::MAX, usize::MAX);
+            let _ = K32EmptyWorkingSet(proc);
+        }
     }
 
     fn process_private_bytes(&self, pid: u32) -> Option<u64> {

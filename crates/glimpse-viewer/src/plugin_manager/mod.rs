@@ -465,10 +465,14 @@ impl PluginManagerWindow {
         let muted = cx.theme().muted_foreground;
         let border = cx.theme().border.opacity(0.45);
         let (_, accent_fg, accent_bg) = active_accent_colors(cx);
+        let is_settings = self.active_tab == PluginManagerTab::Settings;
         let update_count = self.count_updates();
+        let has_update_btn = update_count > 0 && !is_settings;
+        let viewport_w: f32 = window.viewport_size().width.into();
+        let layout = PluginManagerHeaderLayout::compute(viewport_w, is_settings, has_update_btn);
 
-        // Dedicated non-interactive drag strip
-        let drag_strip = div()
+        // Zone 1: Dedicated non-interactive drag strip (shrinks cleanly; hides version badge when narrow)
+        let mut drag_strip = div()
             .id("pm-hdr-drag")
             .flex()
             .flex_row()
@@ -476,7 +480,7 @@ impl PluginManagerWindow {
             .gap_2()
             .flex_1()
             .h_full()
-            .min_w(px(120.0))
+            .min_w(px(72.0))
             .pl_2()
             .overflow_hidden()
             .window_control_area(WindowControlArea::Drag)
@@ -498,13 +502,16 @@ impl PluginManagerWindow {
             )
             .child(
                 div()
+                    .min_w(px(0.0))
                     .text_sm()
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(fg)
                     .truncate()
                     .child(s.pm_window_title),
-            )
-            .child(
+            );
+
+        if layout.show_version_badge {
+            drag_strip = drag_strip.child(
                 div()
                     .px(px(6.0))
                     .py(px(1.0))
@@ -515,6 +522,7 @@ impl PluginManagerWindow {
                     .flex_shrink_0()
                     .child(format!("v{CURRENT_APP_VERSION}")),
             );
+        }
 
         #[cfg(not(target_os = "windows"))]
         let drag_strip = drag_strip.on_mouse_down(
@@ -531,37 +539,36 @@ impl PluginManagerWindow {
             }),
         );
 
-        // Interactive action controls (strictly isolated from window drag)
-        let mut actions = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(6.0))
-            .flex_shrink_0()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+        // Zone 2: Responsive middle toolbar (strictly bounded so it never squeezes window controls)
+        let toolbar = if !is_settings {
+            let mut bar = div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .flex_shrink(1.0)
+                .min_w(px(0.0))
+                .overflow_hidden()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(
+                    div()
+                        .w(px(layout.search_width))
+                        .min_w(px(110.0))
+                        .flex_shrink(1.0)
+                        .child(Input::new(&self.search_input).small()),
+                );
 
-        if self.active_tab != PluginManagerTab::Settings {
-            actions = actions.child(
-                div()
-                    .w(px(220.0))
-                    .child(Input::new(&self.search_input).small()),
-            );
-        }
-
-        if update_count > 0 && self.active_tab != PluginManagerTab::Settings {
-            let label = if let Some(bp) = self.batch_progress.as_ref().filter(|b| !b.is_core_pack) {
-                format!(
-                    "{} ({}/{}) · {}",
-                    s.pm_batch_progress,
-                    bp.done + 1,
-                    bp.total,
-                    bp.current_name
-                )
-            } else {
-                format!("{} ({update_count})", s.pm_btn_update_all)
-            };
-            actions = actions.child(
-                Button::new("pm-btn-update-all")
+            if has_update_btn {
+                let (label, tooltip) = if let Some(bp) =
+                    self.batch_progress.as_ref().filter(|b| !b.is_core_pack)
+                {
+                    let compact = format!("{} ({}/{})", s.pm_batch_progress, bp.done + 1, bp.total);
+                    let full = format!("{compact} · {}", bp.current_name);
+                    (compact, Some(full))
+                } else {
+                    (format!("{} ({update_count})", s.pm_btn_update_all), None)
+                };
+                let mut btn = Button::new("pm-btn-update-all")
                     .with_variant(ButtonVariant::Primary)
                     .compact()
                     .icon(LucideIcon::Download)
@@ -569,28 +576,34 @@ impl PluginManagerWindow {
                     .disabled(self.is_batch_running())
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.update_all_plugins(cx);
-                    })),
-            );
-        }
+                    }));
+                if let Some(tip) = tooltip {
+                    btn = btn.tooltip(tip);
+                }
+                bar = bar.child(div().flex_shrink_0().child(btn));
+            }
 
-        if self.active_tab != PluginManagerTab::Settings {
-            actions = actions
-                .child(
-                    Button::new("pm-btn-check")
-                        .with_variant(ButtonVariant::Ghost)
-                        .compact()
-                        .icon(LucideIcon::RefreshCw)
-                        .label(if self.loading_catalog {
-                            s.pm_btn_checking
-                        } else {
-                            s.pm_btn_check_updates
-                        })
-                        .disabled(self.loading_catalog)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.refresh_catalog(true, cx);
-                        })),
-                )
-                .child(
+            let check_text = if self.loading_catalog {
+                s.pm_btn_checking
+            } else {
+                s.pm_btn_check_updates
+            };
+            let mut check_btn = Button::new("pm-btn-check")
+                .with_variant(ButtonVariant::Ghost)
+                .compact()
+                .icon(LucideIcon::RefreshCw)
+                .disabled(self.loading_catalog)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.refresh_catalog(true, cx);
+                }));
+            if layout.show_check_label {
+                check_btn = check_btn.label(check_text);
+            } else {
+                check_btn = check_btn.tooltip(check_text);
+            }
+
+            bar = bar.child(div().flex_shrink_0().child(check_btn)).child(
+                div().flex_shrink_0().child(
                     Button::new("pm-btn-open-dir")
                         .with_variant(ButtonVariant::Ghost)
                         .compact()
@@ -601,18 +614,34 @@ impl PluginManagerWindow {
                             let _ = fs::create_dir_all(&dir);
                             let _ = native_platform().open_with_default(&dir);
                         })),
-                )
-                .child(
-                    div()
-                        .w(px(1.0))
-                        .h(px(16.0))
-                        .mx(px(2.0))
-                        .bg(border)
-                        .flex_shrink_0(),
-                );
+                ),
+            );
+            Some(bar)
+        } else {
+            None
+        };
+
+        // Zone 3: Pinned window controls (physically isolated with `flex_shrink_0` — never clipped)
+        let mut window_controls = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(4.0))
+            .flex_shrink_0()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+
+        if !is_settings {
+            window_controls = window_controls.child(
+                div()
+                    .w(px(1.0))
+                    .h(px(16.0))
+                    .mx(px(2.0))
+                    .bg(border)
+                    .flex_shrink_0(),
+            );
         }
 
-        actions = actions
+        window_controls = window_controls
             .child(
                 Button::new("pm-win-min")
                     .with_variant(ButtonVariant::Ghost)
@@ -649,16 +678,18 @@ impl PluginManagerWindow {
                     })),
             );
 
-        island_card(cx)
+        let mut header_card = island_card(cx)
             .flex_row()
             .items_center()
             .gap_2()
             .px_2()
             .h(px(48.0))
             .flex_shrink_0()
-            .child(drag_strip)
-            .child(actions)
-            .into_any_element()
+            .child(drag_strip);
+        if let Some(bar) = toolbar {
+            header_card = header_card.child(bar);
+        }
+        header_card.child(window_controls).into_any_element()
     }
 }
 
@@ -800,5 +831,85 @@ fn row_from_registry(
         latest_version,
         download_asset,
         has_update,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct PluginManagerHeaderLayout {
+    show_version_badge: bool,
+    show_check_label: bool,
+    search_width: f32,
+}
+
+impl PluginManagerHeaderLayout {
+    fn compute(viewport_w: f32, is_settings: bool, has_update_btn: bool) -> Self {
+        let w = if viewport_w.is_finite() && viewport_w > 0.0 {
+            viewport_w
+        } else {
+            940.0
+        };
+        if is_settings {
+            return Self {
+                show_version_badge: w >= 720.0,
+                show_check_label: false,
+                search_width: 0.0,
+            };
+        }
+        let show_version_badge = if has_update_btn {
+            w >= 920.0
+        } else {
+            w >= 800.0
+        };
+        let show_check_label = if has_update_btn {
+            w >= 960.0
+        } else {
+            w >= 840.0
+        };
+        let search_width = if w >= 980.0 {
+            200.0
+        } else if w >= 840.0 {
+            156.0
+        } else {
+            124.0
+        };
+        Self {
+            show_version_badge,
+            show_check_label,
+            search_width,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PluginManagerHeaderLayout;
+
+    #[test]
+    fn header_layout_fits_min_window_width_without_clipping_window_controls() {
+        let narrow = PluginManagerHeaderLayout::compute(680.0, false, true);
+        assert!(!narrow.show_version_badge);
+        assert!(!narrow.show_check_label);
+        assert!(narrow.search_width <= 130.0);
+
+        // Conservative worst-case pixel budget at 680px viewport (648px inner card width):
+        // drag_strip(72) + toolbar(search + update_btn(120) + check_icon(28) + folder(28) + gaps(18))
+        // + window_controls(96) + outer gaps(16) must stay comfortably below 648px.
+        let worst_case_px = 72.0 + (narrow.search_width + 120.0 + 28.0 + 28.0 + 18.0) + 96.0 + 16.0;
+        assert!(
+            worst_case_px < 648.0,
+            "narrow header budget exceeded card width: {worst_case_px}px"
+        );
+    }
+
+    #[test]
+    fn header_layout_expands_labels_on_wide_viewports() {
+        let wide = PluginManagerHeaderLayout::compute(1080.0, false, true);
+        assert!(wide.show_version_badge);
+        assert!(wide.show_check_label);
+        assert_eq!(wide.search_width, 200.0);
+
+        let settings = PluginManagerHeaderLayout::compute(740.0, true, false);
+        assert!(settings.show_version_badge);
+        assert!(!settings.show_check_label);
     }
 }
