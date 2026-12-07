@@ -401,7 +401,7 @@ pub fn fetch_plugin_registry(
 }
 
 /// Scans `<plugins_dir>/*/manifest.toml` directly using `glimpse-core` with zero dependency on
-/// `glimpse-plugin` / `zip` / `wasmi` / `libloading` (keeping `glimpse-daemon` ultra-slim).
+/// `glimpse-plugin` / `zip` / `libloading` (keeping `glimpse-daemon` ultra-slim).
 pub fn scan_installed_manifests(plugins_dir: &Path) -> Vec<PluginManifest> {
     let Ok(entries) = fs::read_dir(plugins_dir) else {
         return Vec::new();

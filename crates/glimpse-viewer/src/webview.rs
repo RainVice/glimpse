@@ -377,6 +377,7 @@ mod native {
             handle_local_request, inject_local_bridge_script, parse_webview_ipc_emit,
         },
     };
+    use crate::ipc_queue::AsyncWakeSignal;
 
     /// Safety cap before revealing a hidden WebView even if an IPC/navigation callback never fires.
     const WEBVIEW_REVEAL_FALLBACK: Duration = Duration::from_millis(260);
@@ -414,10 +415,11 @@ mod native {
         shared_html: Arc<Mutex<String>>,
         shared_asset: Arc<Mutex<Option<PathBuf>>>,
         pending_events: WebViewEventQueue,
+        wake: Arc<AsyncWakeSignal>,
     }
 
     impl NativeWebViewHost {
-        pub fn new() -> Self {
+        pub fn new(wake: Arc<AsyncWakeSignal>) -> Self {
             let data_dir = persistent_webview_data_dir();
             if let Some(dir) = &data_dir {
                 let _ = std::fs::create_dir_all(dir);
@@ -440,6 +442,7 @@ mod native {
                 shared_html: Arc::new(Mutex::new(String::new())),
                 shared_asset: Arc::new(Mutex::new(None)),
                 pending_events: Arc::new(Mutex::new(VecDeque::new())),
+                wake,
             }
         }
 
@@ -463,6 +466,17 @@ mod native {
 
         pub fn has_instance(&self) -> bool {
             self.webview.is_some()
+        }
+
+        /// Returns remaining wait time before a hidden WebView instance should be reaped,
+        /// or `None` if no hidden idle WebView is waiting for reap.
+        pub fn reap_remaining(&self, max_idle: Duration) -> Option<Duration> {
+            if !self.visible && self.pending_reveal_since.is_none() && self.webview.is_some() {
+                let since = self.hidden_since?;
+                Some(max_idle.saturating_sub(since.elapsed()))
+            } else {
+                None
+            }
         }
 
         /// Drains pending events emitted from the WebView via `window.glimpse.emit(eventId, payload)`.
@@ -665,11 +679,13 @@ mod native {
             let ready_ipc = Arc::clone(&self.ready_gen);
             let exp_ipc = Arc::clone(&self.expecting_content);
             let events_ipc = Arc::clone(&self.pending_events);
+            let wake_ipc = Arc::clone(&self.wake);
 
             let load_nav = Arc::clone(&self.load_gen);
             let ready_nav = Arc::clone(&self.ready_gen);
             let exp_nav = Arc::clone(&self.expecting_content);
             let ipc_only_nav = Arc::clone(&self.awaiting_ipc_ready);
+            let wake_nav = Arc::clone(&self.wake);
 
             let proto_html = Arc::clone(&self.shared_html);
             let proto_asset = Arc::clone(&self.shared_asset);
@@ -720,6 +736,7 @@ mod native {
                         if exp_ipc.load(Ordering::Acquire) {
                             let cur_gen = load_ipc.load(Ordering::Acquire);
                             ready_ipc.store(cur_gen, Ordering::Release);
+                            wake_ipc.notify();
                         }
                     } else if let Some(ev) = parse_webview_ipc_emit(body)
                         && let Ok(mut queue) = events_ipc.lock()
@@ -728,6 +745,7 @@ mod native {
                             queue.pop_front();
                         }
                         queue.push_back(ev);
+                        wake_ipc.notify();
                     }
                 })
                 .with_on_page_load_handler(move |event, _url| {
@@ -737,6 +755,7 @@ mod native {
                     {
                         let cur_gen = load_nav.load(Ordering::Acquire);
                         ready_nav.store(cur_gen, Ordering::Release);
+                        wake_nav.notify();
                     }
                 });
 
@@ -812,16 +831,17 @@ mod native {
 
 #[cfg(not(any(target_os = "windows", target_os = "macos")))]
 mod native {
-    use std::{path::Path, time::Duration};
+    use std::{path::Path, sync::Arc, time::Duration};
 
     use gpui_kit::{Bounds, Pixels, Window};
 
     use super::WebViewTarget;
+    use crate::ipc_queue::AsyncWakeSignal;
 
     pub struct NativeWebViewHost;
 
     impl NativeWebViewHost {
-        pub fn new() -> Self {
+        pub fn new(_wake: Arc<AsyncWakeSignal>) -> Self {
             Self
         }
 
@@ -843,6 +863,10 @@ mod native {
 
         pub fn has_instance(&self) -> bool {
             false
+        }
+
+        pub fn reap_remaining(&self, _max_idle: Duration) -> Option<Duration> {
+            None
         }
 
         pub fn drain_events(&self) -> Vec<(String, Option<String>)> {

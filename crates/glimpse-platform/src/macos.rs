@@ -126,6 +126,10 @@ impl PlatformBridge for MacOsPlatform {
         }
     }
 
+    fn process_private_bytes(&self, pid: u32) -> Option<u64> {
+        macos_process_phys_footprint(pid)
+    }
+
     fn focus_standard_window(&self, raw_handle: isize) {
         macos_appkit::focus_standard_window(raw_handle);
     }
@@ -140,6 +144,52 @@ impl PlatformBridge for MacOsPlatform {
         items: &[crate::NativeMenuItem],
     ) -> Option<usize> {
         macos_appkit::show_popup_menu(owner_handle, items)
+    }
+}
+
+fn macos_process_phys_footprint(pid: u32) -> Option<u64> {
+    use std::ffi::{c_int, c_void};
+
+    const RUSAGE_INFO_V2: c_int = 2;
+
+    #[repr(C)]
+    struct RusageInfoV2 {
+        ri_uuid: [u8; 16],
+        ri_user_time: u64,
+        ri_system_time: u64,
+        ri_pkg_idle_wkups: u64,
+        ri_interrupt_wkups: u64,
+        ri_pageins: u64,
+        ri_wired_size: u64,
+        ri_resident_size: u64,
+        ri_phys_footprint: u64,
+        ri_proc_start_abstime: u64,
+        ri_proc_exit_abstime: u64,
+        ri_child_user_time: u64,
+        ri_child_system_time: u64,
+        ri_child_pkg_idle_wkups: u64,
+        ri_child_interrupt_wkups: u64,
+        ri_child_pageins: u64,
+        ri_child_elapsed_abstime: u64,
+        ri_diskio_bytesread: u64,
+        ri_diskio_byteswritten: u64,
+    }
+
+    unsafe extern "C" {
+        fn proc_pid_rusage(pid: c_int, flavor: c_int, buffer: *mut c_void) -> c_int;
+    }
+
+    let pid_i32 = c_int::try_from(pid).ok()?;
+    if pid_i32 <= 0 {
+        return None;
+    }
+    let mut info = std::mem::MaybeUninit::<RusageInfoV2>::zeroed();
+    // SAFETY: Valid RUSAGE_INFO_V2 buffer passed to Darwin's libproc `proc_pid_rusage`.
+    let rc = unsafe { proc_pid_rusage(pid_i32, RUSAGE_INFO_V2, info.as_mut_ptr().cast()) };
+    if rc == 0 {
+        Some(unsafe { info.assume_init().ri_phys_footprint })
+    } else {
+        None
     }
 }
 

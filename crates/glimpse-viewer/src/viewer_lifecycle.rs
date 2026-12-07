@@ -12,7 +12,7 @@ use std::{
 use glimpse_core::{
     AppConfig, Locale, PluginPrefsStore, PreviewCache, ThemePreference, WebFrameSource,
 };
-use glimpse_ipc::DaemonCommand;
+use glimpse_ipc::{DaemonCommand, daemon_endpoint, send_message};
 use glimpse_platform::{PlatformBridge, native_platform};
 use gpui_kit::{
     base::TextSelection,
@@ -31,8 +31,8 @@ use crate::{
     },
     native_surface::NativeSurfaceHost,
     state::{
-        GlimpseViewer, GoToLineState, PANE_INSPECTOR, PRELOADER_WORKER_IDLE_SECS,
-        PRIMARY_WORKER_IDLE_SECS, SearchState, ViewSurfaceState, ViewerPreferences,
+        GlimpseViewer, GoToLineState, PANE_INSPECTOR, REVEAL_GRACE_MS, SearchState,
+        ViewSurfaceState, ViewerPreferences, WORKER_RECYCLE_THRESHOLD_BYTES,
     },
     ui_runtime::{SearchMatcher, SearchOptions},
     webview::{
@@ -42,12 +42,23 @@ use crate::{
     worker_client::WorkerClient,
 };
 
+const WEBVIEW_IDLE_REAP_SECS: u64 = 60;
+
 pub(crate) fn resolve_theme_mode(pref: ThemePreference, appearance: WindowAppearance) -> ThemeMode {
     match pref {
         ThemePreference::System => ThemeMode::from(appearance),
         ThemePreference::Light => ThemeMode::Light,
         ThemePreference::Dark => ThemeMode::Dark,
     }
+}
+
+fn notify_daemon_viewer_visibility(visible: bool) {
+    std::thread::spawn(move || {
+        let _ = send_message(
+            &daemon_endpoint(),
+            &DaemonCommand::ViewerVisibilityChanged { visible },
+        );
+    });
 }
 
 impl GlimpseViewer {
@@ -70,8 +81,7 @@ impl GlimpseViewer {
         let dark_mode = resolved_mode.is_dark();
 
         let s = locale.strings();
-        let worker = Arc::new(WorkerClient::new(PRIMARY_WORKER_IDLE_SECS));
-        let preloader_worker = Arc::new(WorkerClient::new(PRELOADER_WORKER_IDLE_SECS));
+        let worker = Arc::new(WorkerClient::new());
         let cache = Arc::new(PreviewCache::new(config.preloader_capacity));
         let focus_handle = cx.focus_handle();
         let raw_hwnd = extract_raw_window_handle(window);
@@ -162,6 +172,12 @@ impl GlimpseViewer {
             }
         });
 
+        let bounds_sub = cx.observe_window_bounds(window, |this, _, _| {
+            if this.visible {
+                this.mark_scroll_activity();
+            }
+        });
+
         let (remote_img_tx, remote_img_rx) = mpsc::channel();
         let (hl_tx, hl_rx) = mpsc::channel();
         let (paths, current_index) = resolve_navigation_list(initial_paths);
@@ -178,7 +194,6 @@ impl GlimpseViewer {
             hotkeys,
             plugin_prefs,
             worker,
-            preloader_worker,
             cache,
             serve_mode,
             visible: !hidden_mode,
@@ -190,7 +205,7 @@ impl GlimpseViewer {
             preload_generation: Arc::new(AtomicU64::new(0)),
             remote_image_gen: Arc::new(AtomicU64::new(0)),
             pending_reveal_gen: None,
-            pending_hide_gen: None,
+            reveal_window_shown: !hidden_mode && !cfg!(target_os = "windows"),
             idle_since: if hidden_mode && !in_file_manager {
                 Some(Instant::now())
             } else {
@@ -222,7 +237,7 @@ impl GlimpseViewer {
                 input: goto_line_input,
             },
             prefs,
-            webview: NativeWebViewHost::new(),
+            webview: NativeWebViewHost::new(maintenance_wake.clone()),
             native_surface: NativeSurfaceHost::new(),
             remote_img_tx,
             remote_img_rx,
@@ -237,36 +252,27 @@ impl GlimpseViewer {
             status_notice: None,
             error_info: None,
             error_scroll_handle: ScrollHandle::new(),
-            _subscriptions: vec![search_sub, goto_line_sub, appearance_sub],
+            _subscriptions: vec![search_sub, goto_line_sub, appearance_sub, bounds_sub],
         };
 
+        // Prewarm the single resident `glimpse-worker` in the background so plugin manifests are
+        // already parsed in memory before the very first Spacebar trigger.
+        if serve_mode || hidden_mode {
+            let prewarm_worker = Arc::clone(&viewer.worker);
+            cx.background_executor()
+                .spawn(async move {
+                    prewarm_worker.prewarm();
+                })
+                .detach();
+        }
+
         if !hidden_mode {
+            viewer.reveal_generation = 1;
             if !viewer.paths.is_empty() {
                 viewer.load_current(false, window, cx);
             }
-            #[cfg(target_os = "windows")]
-            {
-                viewer.reveal_generation = 1;
-                viewer.pending_reveal_gen = Some(1);
-                native_platform()
-                    .show_overlay_prepare_transparent(viewer.raw_hwnd, viewer.prefs.topmost);
-                window.bounds_changed(cx);
-                cx.notify();
-            }
-        }
-
-        if hidden_mode {
-            cx.spawn_in(window, async move |weak_self, cx| {
-                cx.background_executor()
-                    .timer(Duration::from_millis(250))
-                    .await;
-                let _ = weak_self.update(cx, |this, _cx| {
-                    if !this.visible {
-                        native_platform().trim_working_set();
-                    }
-                });
-            })
-            .detach();
+            viewer.begin_cloaked_reveal(window, cx);
+            notify_daemon_viewer_visibility(true);
         }
 
         // 1. Zero-latency IPC receiver: wakes GPUI in <0.1ms on trigger hotkey with 0% idle CPU.
@@ -286,21 +292,24 @@ impl GlimpseViewer {
             .detach();
         }
 
-        // 2. Adaptive UI maintenance loop:
-        //    - 16ms during active scrolling, WebFrame layout sync, or pending remote/highlight tasks
-        //    - 50ms when stationary on virtualized views or active NativeSurface polling
-        //    - 250ms on static visible views
-        //    - 500ms while hidden ONLY when awaiting WebView idle reap or optional idle_exit_secs
-        //    - PARKED INDEFINITELY (0 timers, 0% CPU) while hidden in resident standby!
+        // 2. Event-driven UI maintenance loop:
+        //    - Wakes immediately via `maintenance_wake` on IPC, async image/highlight completion,
+        //      WebView ready/emit events, scroll/wheel input, or window resize.
+        //    - Uses exact timers ONLY while animations, active scrolling (<450ms), pending
+        //      WebView/NativeSurface mount, NativeSurface playback polling, or deferred WebView
+        //      reap / idle-exit are scheduled.
+        //    - PARKS COMPLETELY (0 timers, 0.0% CPU) when hidden in standby OR on static visible views!
         cx.spawn_in(window, async move |weak_self, cx| {
             let mut next_interval = if hidden_mode && config.idle_exit_secs == 0 {
                 None
             } else {
-                Some(Duration::from_millis(if hidden_mode { 500 } else { 50 }))
+                Some(Duration::from_millis(if hidden_mode { 500 } else { 16 }))
             };
             loop {
                 if let Some(delay) = next_interval {
-                    cx.background_executor().timer(delay).await;
+                    maintenance_wake
+                        .wait_or(cx.background_executor().timer(delay))
+                        .await;
                 } else {
                     maintenance_wake.wait().await;
                 }
@@ -313,9 +322,8 @@ impl GlimpseViewer {
                         this.sync_native_surface(window, cx);
                         this.sync_native_webview(window, cx);
                         this.poll_webview_events(window, cx);
-                        if this.webview.reap_if_idle(Duration::from_secs(60)) {
-                            native_platform().trim_working_set();
-                        }
+                        this.webview
+                            .reap_if_idle(Duration::from_secs(WEBVIEW_IDLE_REAP_SECS));
                         let keep = this.check_idle_exit(cx);
                         (keep, this.maintenance_interval())
                     })
@@ -330,6 +338,41 @@ impl GlimpseViewer {
         .detach();
 
         viewer
+    }
+
+    pub fn mark_scroll_activity(&mut self) {
+        self.last_scroll_activity = Some(Instant::now());
+        self.maintenance_wake.notify();
+    }
+
+    pub fn has_virtual_scroll(&self) -> bool {
+        !self.surface.virtual_texts.is_empty()
+            || !self.surface.scroll_handles.is_empty()
+            || self.embedded_stack.iter().any(|e| {
+                !e.surface.virtual_texts.is_empty() || !e.surface.scroll_handles.is_empty()
+            })
+    }
+
+    /// Shows/raises the OS overlay while cloaked (`DWMWA_CLOAK = 1` on Windows) so Frame 1 renders
+    /// invisibly before `reveal_overlay` uncloaks it atomically with zero flash.
+    pub fn begin_cloaked_reveal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.reveal_window_shown {
+            return;
+        }
+        self.reveal_window_shown = true;
+        self.pending_reveal_gen = Some(self.reveal_generation);
+        native_platform().show_overlay_prepare_cloaked(self.raw_hwnd, self.prefs.topmost);
+        window.bounds_changed(cx);
+        #[cfg(target_os = "macos")]
+        cx.activate(true);
+        cx.notify();
+    }
+
+    /// Immediately reveals the overlay if we were waiting inside the 80ms pre-reveal grace window.
+    pub fn ensure_cloaked_reveal_started(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.visible && !self.reveal_window_shown {
+            self.begin_cloaked_reveal(window, cx);
+        }
     }
 
     fn tick_animated_rasters(&mut self, cx: &mut Context<Self>) {
@@ -372,29 +415,42 @@ impl GlimpseViewer {
     }
 
     fn maintenance_interval(&self) -> Option<Duration> {
+        let reap_wait = self
+            .webview
+            .reap_remaining(Duration::from_secs(WEBVIEW_IDLE_REAP_SECS))
+            .map(|d| d.max(Duration::from_millis(50)));
+
         if !self.visible {
-            let needs_hidden_timer = self.webview.has_instance()
-                || (self.serve_mode && self.idle_exit_secs > 0 && !self.prefs.pinned);
-            return needs_hidden_timer.then_some(Duration::from_millis(500));
+            let idle_wait = if self.serve_mode
+                && self.idle_exit_secs > 0
+                && !self.prefs.pinned
+                && !self.in_file_manager
+            {
+                let limit = Duration::from_secs(self.idle_exit_secs);
+                let rem = self
+                    .idle_since
+                    .map_or(limit, |since| limit.saturating_sub(since.elapsed()));
+                Some(rem.max(Duration::from_millis(250)))
+            } else {
+                None
+            };
+            return match (reap_wait, idle_wait) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
         }
 
-        let has_inflight_hl = self
-            .surface
-            .virtual_texts
-            .values()
-            .any(|v| !v.viewport_hl_inflight.is_empty())
-            || self.embedded_stack.iter().any(|e| {
-                e.surface
-                    .virtual_texts
-                    .values()
-                    .any(|v| !v.viewport_hl_inflight.is_empty())
-            });
-        let has_pending_remote = self.surface.pending_remote_images > 0
-            || self
-                .embedded_stack
-                .iter()
-                .any(|e| e.surface.pending_remote_images > 0);
-        let has_webframe = self.active_surface().active_webframe.is_some();
+        let mut min_wait = self.next_animation_wait();
+        let mut request = |d: Duration| {
+            min_wait = Some(min_wait.map_or(d, |cur| cur.min(d)));
+        };
+
+        if let Some(rw) = reap_wait {
+            request(rw);
+        }
+
+        let webframe_needs_mount =
+            self.active_surface().active_webframe.is_some() && !self.webview.is_visible();
         let has_pending_surface = self
             .active_surface()
             .active_native_surface
@@ -403,41 +459,23 @@ impl GlimpseViewer {
                 !self.native_surface.is_failed(&s.id) && !self.native_surface.has_live_surface()
             });
 
-        let anim_wait = self.next_animation_wait();
-        let clamp_anim = |base: Duration| anim_wait.map_or(base, |w| base.min(w));
-
-        if has_inflight_hl
-            || has_pending_remote
-            || has_webframe
-            || has_pending_surface
-            || self.webview.is_visible()
-            || self.webview.is_pending_reveal()
-        {
-            return Some(clamp_anim(Duration::from_millis(16)));
+        if webframe_needs_mount || self.webview.is_pending_reveal() || has_pending_surface {
+            request(Duration::from_millis(16));
         }
 
         if let Some(surface_poll) = self.native_surface.poll_interval() {
-            return Some(clamp_anim(surface_poll.min(Duration::from_millis(100))));
+            request(surface_poll.min(Duration::from_millis(100)));
         }
 
-        let has_virtual_scroll = !self.surface.virtual_texts.is_empty()
-            || !self.surface.scroll_handles.is_empty()
-            || self.embedded_stack.iter().any(|e| {
-                !e.surface.virtual_texts.is_empty() || !e.surface.scroll_handles.is_empty()
-            });
-
-        if has_virtual_scroll {
-            let recently_scrolled = self
+        if self.has_virtual_scroll()
+            && self
                 .last_scroll_activity
-                .is_some_and(|t| t.elapsed() < Duration::from_millis(450));
-            Some(clamp_anim(Duration::from_millis(if recently_scrolled {
-                16
-            } else {
-                50
-            })))
-        } else {
-            Some(clamp_anim(Duration::from_millis(250)))
+                .is_some_and(|t| t.elapsed() < Duration::from_millis(450))
+        {
+            request(Duration::from_millis(16));
         }
+
+        min_wait
     }
 
     pub fn pane_width(&self, id: &str, default_w: f32) -> f32 {
@@ -615,7 +653,8 @@ impl GlimpseViewer {
                 true
             }
             DaemonCommand::Close => {
-                if !self.prefs.pinned
+                if self.visible
+                    && !self.prefs.pinned
                     && !self.search.show
                     && !self.goto_line.show
                     && !self.is_any_text_input_focused(window, cx)
@@ -625,13 +664,17 @@ impl GlimpseViewer {
                 true
             }
             DaemonCommand::ToggleFullscreen => {
-                window.toggle_fullscreen();
-                cx.notify();
+                if self.visible {
+                    window.toggle_fullscreen();
+                    cx.notify();
+                }
                 true
             }
             DaemonCommand::TogglePin => {
                 self.prefs.pinned = !self.prefs.pinned;
-                cx.notify();
+                if self.visible {
+                    cx.notify();
+                }
                 true
             }
             DaemonCommand::OpenDefault => {
@@ -665,8 +708,8 @@ impl GlimpseViewer {
                 ));
                 if self.visible {
                     self.reload_active_views_for_context(window, cx);
+                    cx.notify();
                 }
-                cx.notify();
                 true
             }
             DaemonCommand::SetTheme { mode } => {
@@ -681,7 +724,9 @@ impl GlimpseViewer {
                 };
                 self.apply_theme_mode(resolved, window, cx, mode_changed);
                 self.status_notice = Some(format!("{} {}", s.toast_theme_switched, label));
-                cx.notify();
+                if self.visible {
+                    cx.notify();
+                }
                 true
             }
             DaemonCommand::ReloadConfig => {
@@ -715,7 +760,9 @@ impl GlimpseViewer {
                         self.reload_active_views_for_context(window, cx);
                     }
                 }
-                cx.notify();
+                if self.visible {
+                    cx.notify();
+                }
                 true
             }
             DaemonCommand::SetForegroundContext { in_file_manager } => {
@@ -735,18 +782,19 @@ impl GlimpseViewer {
             DaemonCommand::ReleaseWorkers => {
                 self.native_surface.destroy_all();
                 self.worker.shutdown();
-                self.preloader_worker.shutdown();
                 self.cache.clear();
                 true
             }
             DaemonCommand::ReloadPlugins => {
                 self.native_surface.destroy_all();
                 self.worker.shutdown();
-                self.preloader_worker.shutdown();
                 self.plugin_prefs = PluginPrefsStore::load();
                 self.cache.clear();
                 if self.visible {
                     self.reload_active_views_for_context(window, cx);
+                } else {
+                    let w = Arc::clone(&self.worker);
+                    std::thread::spawn(move || w.prewarm());
                 }
                 true
             }
@@ -756,13 +804,15 @@ impl GlimpseViewer {
                 }
                 true
             }
-            DaemonCommand::RefreshUpdates | DaemonCommand::Notify { .. } => true,
+            DaemonCommand::RefreshUpdates
+            | DaemonCommand::Notify { .. }
+            | DaemonCommand::ViewerVisibilityChanged { .. } => true,
             DaemonCommand::Quit => {
                 self.native_surface.destroy_all();
                 self.worker.shutdown();
-                self.preloader_worker.shutdown();
                 self.webview.destroy();
                 self.truncate_embedded_stack(0, Some(window), cx);
+                notify_daemon_viewer_visibility(false);
                 self.maintenance_wake.notify();
                 cx.quit();
                 false
@@ -790,10 +840,10 @@ impl GlimpseViewer {
             );
             self.native_surface.destroy_all();
             self.worker.shutdown();
-            self.preloader_worker.shutdown();
             self.webview.destroy();
             self.truncate_embedded_stack(0, None, cx);
             self.cache.clear();
+            notify_daemon_viewer_visibility(false);
             cx.quit();
             return false;
         }
@@ -826,20 +876,31 @@ impl GlimpseViewer {
         let was_hidden = !self.visible;
         self.reveal_generation = self.reveal_generation.wrapping_add(1);
         let reveal_gen = self.reveal_generation;
-        self.pending_hide_gen = None;
 
         self.active_slider = None;
         self.native_surface.reset_view_state();
         self.webview.hide_and_clear();
         self.truncate_embedded_stack(0, Some(window), cx);
-        if let Some(pos) = same_dir_index {
+
+        let async_sibling_target = if let Some(pos) = same_dir_index {
             self.current_index = pos;
+            None
+        } else if incoming_paths.len() == 1 {
+            let single = incoming_paths[0].clone();
+            self.paths = incoming_paths;
+            self.current_index = 0;
+            Some(single)
         } else {
-            let (paths, current_index) = resolve_navigation_list(incoming_paths);
-            self.paths = paths;
-            self.current_index = current_index;
-        }
+            self.paths = incoming_paths;
+            self.current_index = 0;
+            None
+        };
+
         self.visible = true;
+        if was_hidden {
+            self.reveal_window_shown = false;
+            notify_daemon_viewer_visibility(true);
+        }
         self.idle_since = None;
         self.search.show = false;
         self.search.query.clear();
@@ -857,16 +918,53 @@ impl GlimpseViewer {
             .input
             .update(cx, |input, cx| input.set_value("", window, cx));
 
+        // Discover directory siblings off the main thread so large folders never delay Frame 1.
+        if let Some(target_path) = async_sibling_target {
+            cx.spawn_in(window, async move |weak_self, cx| {
+                let p = target_path.clone();
+                let (siblings, idx) = cx
+                    .background_executor()
+                    .spawn(async move { resolve_navigation_list(vec![p]) })
+                    .await;
+                let _ = weak_self.update(cx, |this, cx| {
+                    if this.visible
+                        && this.reveal_generation == reveal_gen
+                        && this.current_path() == Some(&target_path)
+                        && siblings.len() > 1
+                    {
+                        this.paths = siblings;
+                        this.current_index = idx;
+                        this.preload_neighbors(cx);
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
+
         self.load_current(from_navigation, window, cx);
         self.maintenance_wake.notify();
 
         if was_hidden {
-            self.pending_reveal_gen = Some(reveal_gen);
-            native_platform().show_overlay_prepare_transparent(self.raw_hwnd, self.prefs.topmost);
-            window.bounds_changed(cx);
-            #[cfg(target_os = "macos")]
-            cx.activate(true);
-            cx.notify();
+            if !self.reveal_window_shown {
+                // Fast decodes (<80ms) call `ensure_cloaked_reveal_started` directly upon finish
+                // so the window uncloaks straight onto final content with zero loading-shell flash.
+                // Heavy files (>80ms) reveal the loading shell cleanly once the grace window elapses.
+                cx.spawn_in(window, async move |weak_self, cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(REVEAL_GRACE_MS))
+                        .await;
+                    let _ = weak_self.update_in(cx, |this, window, cx| {
+                        if this.visible
+                            && this.reveal_generation == reveal_gen
+                            && !this.reveal_window_shown
+                        {
+                            this.begin_cloaked_reveal(window, cx);
+                        }
+                    });
+                })
+                .detach();
+            }
         } else {
             self.pending_reveal_gen = None;
             native_platform().set_overlay_topmost(self.raw_hwnd, self.prefs.topmost);
@@ -875,21 +973,29 @@ impl GlimpseViewer {
     }
 
     pub fn dismiss_or_hide(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.serve_mode && !self.visible {
+            return;
+        }
+
         self.reveal_generation = self.reveal_generation.wrapping_add(1);
         let next_gen = self.decode_gen_atomic.fetch_add(1, Ordering::SeqCst) + 1;
         self.decode_generation = next_gen;
         self.worker.cancel_in_flight();
         self.preload_generation.fetch_add(1, Ordering::Relaxed);
         self.remote_image_gen.fetch_add(1, Ordering::Relaxed);
-        let reveal_gen = self.reveal_generation;
         self.pending_reveal_gen = None;
+
+        // Move focus back to the viewer root so any focused `InputState` blurs cleanly and stops
+        // its 500ms cursor-blink timer while hidden in standby.
+        window.focus(&self.focus_handle, cx);
 
         self.active_slider = None;
         self.native_surface.destroy_all();
         self.webview.hide_and_clear();
         self.loading_target = None;
         self.truncate_embedded_stack(0, Some(window), cx);
-        self.cache.clear();
+        // Keep the bounded `PreviewCache` warm across hides so re-opening recent files is instant,
+        // while still freeing all heavy GPU textures immediately via `release_surface_images`.
         self.release_surface_images(window, cx);
         self.surface = ViewSurfaceState::default();
         self.paths = Vec::new();
@@ -914,21 +1020,37 @@ impl GlimpseViewer {
             self.error_info = None;
             self.status_notice = None;
             self.visible = false;
+            self.reveal_window_shown = false;
             self.idle_since = if self.in_file_manager {
                 None
             } else {
                 Some(Instant::now())
             };
-            self.pending_hide_gen = Some(reveal_gen);
-            native_platform().hide_overlay_prepare(self.raw_hwnd);
-            if self.webview.has_instance() || self.idle_exit_secs > 0 {
+            // Hide synchronously (NEVER inside `on_next_frame` / `WM_PAINT`) and do NOT trigger
+            // `cx.notify()` on a hidden HWND so Windows leaves zero dirty update region (0.0% CPU).
+            native_platform().hide_overlay(self.raw_hwnd);
+
+            let worker = Arc::clone(&self.worker);
+            std::thread::spawn(move || {
+                let _ = send_message(
+                    &daemon_endpoint(),
+                    &DaemonCommand::ViewerVisibilityChanged { visible: false },
+                );
+                worker.recycle_if_bloated(WORKER_RECYCLE_THRESHOLD_BYTES);
+            });
+
+            if self
+                .webview
+                .reap_remaining(Duration::from_secs(WEBVIEW_IDLE_REAP_SECS))
+                .is_some()
+                || self.idle_exit_secs > 0
+            {
                 self.maintenance_wake.notify();
             }
-            cx.notify();
         } else {
             self.worker.shutdown();
-            self.preloader_worker.shutdown();
             self.webview.destroy();
+            notify_daemon_viewer_visibility(false);
             self.maintenance_wake.notify();
             cx.quit();
         }

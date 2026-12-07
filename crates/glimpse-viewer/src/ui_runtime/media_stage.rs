@@ -199,11 +199,6 @@ impl ImageTransform {
         std::mem::swap(&mut self.flip_h, &mut self.flip_v);
     }
 
-    pub fn rotate_ccw(&mut self) {
-        self.rot = (self.rot + 3) % 4;
-        std::mem::swap(&mut self.flip_h, &mut self.flip_v);
-    }
-
     pub fn flip_horizontal(&mut self) {
         self.flip_h = !self.flip_h;
     }
@@ -598,20 +593,33 @@ pub struct MediaStageCallbacks {
     pub on_mouse_up: MediaUnitFn,
 }
 
+/// Properties for rendering an interactive GPU pan/zoom/rotate/flip media stage.
+pub struct InteractiveMediaProps<'a> {
+    pub id: &'a str,
+    pub surface: Option<PreparedMediaSurface<'a>>,
+    pub raw_width: u32,
+    pub raw_height: u32,
+    pub stage: &'a ImageStageState,
+    pub transform: ImageTransform,
+    pub checkerboard: bool,
+}
+
 /// Renders an interactive GPU pan/zoom/rotate/flip media stage (`UiNode::MediaStage { interactive: true }`).
-#[allow(clippy::too_many_arguments)]
 pub fn render_interactive_media_stage(
-    id: &str,
-    surface: Option<PreparedMediaSurface<'_>>,
-    raw_width: u32,
-    raw_height: u32,
-    stage: &ImageStageState,
-    transform: ImageTransform,
-    checkerboard: bool,
+    props: InteractiveMediaProps<'_>,
     callbacks: MediaStageCallbacks,
     strings: &Strings,
     cx: &App,
 ) -> AnyElement {
+    let InteractiveMediaProps {
+        id,
+        surface,
+        raw_width,
+        raw_height,
+        stage,
+        transform,
+        checkerboard,
+    } = props;
     let (eff_w, eff_h) = if transform.swaps_axes() {
         (raw_height.max(1), raw_width.max(1))
     } else {
@@ -748,19 +756,31 @@ pub fn render_interactive_media_stage(
     root.into_any_element()
 }
 
+/// Properties for rendering a non-interactive inline image/thumbnail.
+pub struct InlineMediaProps<'a> {
+    pub id: &'a str,
+    pub surface: Option<PreparedMediaSurface<'a>>,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub max_height: Option<f32>,
+    pub caption: Option<&'a str>,
+}
+
 /// Renders a non-interactive inline image/thumbnail (`UiNode::MediaStage { interactive: false }`)
 /// such as Markdown figures, PDF pages, or Audio album art.
-#[allow(clippy::too_many_arguments)]
 pub fn render_inline_media(
-    id: &str,
-    surface: Option<PreparedMediaSurface<'_>>,
-    width: Option<u32>,
-    height: Option<u32>,
-    max_height: Option<f32>,
-    caption: Option<&str>,
+    props: InlineMediaProps<'_>,
     on_click: Option<MediaUnitFn>,
     cx: &App,
 ) -> AnyElement {
+    let InlineMediaProps {
+        id,
+        surface,
+        width,
+        height,
+        max_height,
+        caption,
+    } = props;
     let border = cx.theme().border.opacity(0.5);
     let muted = cx.theme().muted_foreground;
 
@@ -860,19 +880,30 @@ pub fn render_inline_media(
     frame.into_any_element()
 }
 
+/// Properties for rendering the full-window interactive image Lightbox modal overlay.
+pub struct LightboxProps<'a> {
+    pub image: &'a Arc<Image>,
+    pub caption: &'a str,
+    pub width: u32,
+    pub height: u32,
+    pub stage: &'a ImageStageState,
+}
+
 /// Renders the full-window interactive image Lightbox modal overlay.
-#[allow(clippy::too_many_arguments)]
 pub fn render_lightbox_overlay(
-    image: &Arc<Image>,
-    caption: &str,
-    width: u32,
-    height: u32,
-    stage: &ImageStageState,
+    props: LightboxProps<'_>,
     callbacks: MediaStageCallbacks,
     on_close: MediaUnitFn,
     strings: &Strings,
     cx: &App,
 ) -> AnyElement {
+    let LightboxProps {
+        image,
+        caption,
+        width,
+        height,
+        stage,
+    } = props;
     let on_close = Rc::new(on_close);
     let close_bg = Rc::clone(&on_close);
     let close_btn = on_close;
@@ -934,13 +965,15 @@ pub fn render_lightbox_overlay(
                 .min_h(px(0.0))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(render_interactive_media_stage(
-                    "lightbox",
-                    Some(PreparedMediaSurface::Raster(image)),
-                    width,
-                    height,
-                    stage,
-                    ImageTransform::default(),
-                    false,
+                    InteractiveMediaProps {
+                        id: "lightbox",
+                        surface: Some(PreparedMediaSurface::Raster(image)),
+                        raw_width: width,
+                        raw_height: height,
+                        stage,
+                        transform: ImageTransform::default(),
+                        checkerboard: false,
+                    },
                     callbacks,
                     strings,
                     cx,
@@ -975,8 +1008,10 @@ mod tests {
         let (_, _, out_cw) = transform_bgra_pixels(&src, 2, 2, tf);
         assert_eq!([out_cw[0], out_cw[4], out_cw[8], out_cw[12]], [4, 2, 3, 1]);
 
-        // Rotate CCW reverses RotateCW -> back to [B, A / D, C]
-        tf.rotate_ccw();
+        // Three more CW rotations reverse one RotateCW -> back to [B, A / D, C]
+        for _ in 0..3 {
+            tf.rotate_cw();
+        }
         let (_, _, out_back) = transform_bgra_pixels(&src, 2, 2, tf);
         assert_eq!(out_back, out);
 

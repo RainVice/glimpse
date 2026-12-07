@@ -11,13 +11,11 @@ pub enum PluginRuntime {
     /// Native dynamic library (`.dll` on Windows / `.dylib` on macOS / `.so` on Linux) speaking
     /// Glimpse's binary C-ABI v2 with `HostVTable` cross-plugin capability callbacks.
     Native,
-    /// Cross-platform sandboxed WebAssembly module (`.wasm`).
-    Wasm,
-    /// Out-of-process JSON-RPC executable (any language).
-    Subprocess,
 }
 
-/// Declarative permissions displayed to the user when inspecting a `.glimpseplugin` package.
+/// Declarative permission metadata displayed to the user when inspecting a `.glimpseplugin`
+/// package. Native plugins execute in-process inside `glimpse-worker` without OS sandboxing, so
+/// these entries document declared intent rather than enforcing kernel-level isolation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PluginPermission {
@@ -269,8 +267,8 @@ id = "community.torrent"
 name = "Torrent Viewer"
 version = "0.2.0"
 repository = "https://github.com/example/glimpse-torrent"
-runtime = "wasm"
-entry = "plugin.wasm"
+runtime = "native"
+entry = "libtorrent.so"
 permissions = ["read_target_file"]
 
 [[capabilities]]
@@ -312,8 +310,8 @@ target = "directory"
 id = "bad"
 name = "Bad"
 version = "0.1.0"
-runtime = "wasm"
-entry = "bad.wasm"
+runtime = "native"
+entry = "libbad.so"
 "#;
         assert!(PluginManifest::from_toml_str(missing_caps).is_err());
 
@@ -321,8 +319,8 @@ entry = "bad.wasm"
 id = "evil"
 name = "Evil"
 version = "0.1.0"
-runtime = "wasm"
-entry = "../escape.wasm"
+runtime = "native"
+entry = "../escape.so"
 
 [[capabilities]]
 name = "preview.open"

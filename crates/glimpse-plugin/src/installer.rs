@@ -202,8 +202,8 @@ mod tests {
 id = "dev.glimpse.sample"
 name = "Sample Plugin"
 version = "1.0.0"
-runtime = "wasm"
-entry = "plugin.wasm"
+runtime = "native"
+entry = "libsample.so"
 permissions = ["read_target_file"]
 
 [[capabilities]]
@@ -212,8 +212,8 @@ extensions = ["sample"]
 "#,
             )
             .unwrap();
-            zip.start_file("plugin.wasm", opts).unwrap();
-            zip.write_all(b"\0asm\x01\0\0\0").unwrap();
+            zip.start_file("libsample.so", opts).unwrap();
+            zip.write_all(b"\x7FELF").unwrap();
             zip.finish().unwrap();
         }
 
@@ -234,6 +234,6 @@ extensions = ["sample"]
     fn rejects_zip_slip_traversal_entries() {
         assert!(safe_relative_path("../evil.dll").is_err());
         assert!(safe_relative_path("/etc/passwd").is_err());
-        assert!(safe_relative_path("bin/plugin.wasm").is_ok());
+        assert!(safe_relative_path("bin/libplugin.so").is_ok());
     }
 }

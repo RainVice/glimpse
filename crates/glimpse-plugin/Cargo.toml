@@ -4,11 +4,11 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Lazy manifest-first plugin registry, .glimpseplugin installer, and WASM/Subprocess runtimes for Glimpse."
+description = "Lazy manifest-first plugin registry, .glimpseplugin installer, and Native C-ABI v2 runtime for Glimpse."
 
 [features]
 default = ["runtime"]
-runtime = ["dep:glimpse-plugin-sdk", "dep:libloading", "dep:tracing", "dep:wasmi"]
+runtime = ["dep:glimpse-plugin-sdk", "dep:libloading", "dep:tracing"]
 
 [dependencies]
 anyhow.workspace = true
@@ -17,5 +17,4 @@ glimpse-plugin-sdk = { workspace = true, optional = true }
 libloading = { workspace = true, optional = true }
 serde_json.workspace = true
 tracing = { workspace = true, optional = true }
-wasmi = { workspace = true, optional = true }
 zip.workspace = true

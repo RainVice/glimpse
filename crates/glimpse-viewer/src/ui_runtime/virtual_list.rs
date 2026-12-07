@@ -16,6 +16,17 @@ pub struct VirtualListLayoutOpts {
     pub item_gap: Option<f32>,
 }
 
+/// Properties for rendering a [`UiNode::VirtualList`](glimpse_core::UiNode::VirtualList).
+pub struct VirtualListProps<'a> {
+    pub id: &'a str,
+    pub items: &'a [ListItem],
+    pub fixed_item_height: Option<f32>,
+    pub layout: VirtualListLayoutOpts,
+    pub empty_message: Option<&'a str>,
+    pub active_match_idx: Option<usize>,
+    pub synced_active_idx: Option<usize>,
+}
+
 /// Renders a generic `UiNode::VirtualList` natively in GPUI.
 ///
 /// - When `fixed_item_height` is `Some(row_h)`, performs O(1) virtual windowing with exact
@@ -23,17 +34,10 @@ pub struct VirtualListLayoutOpts {
 /// - When `fixed_item_height` is `None`, renders each item as a direct child of the tracked
 ///   scroll viewport so `ScrollHandle::scroll_to_top_of_item(index)` jumps accurately to any block
 ///   (Markdown headings, PDF pages, etc.) while honoring optional centered `max_content_width`.
-#[allow(clippy::too_many_arguments)]
 pub fn render_virtual_list<FRender, FDispatch>(
-    id: &str,
-    items: &[ListItem],
-    fixed_item_height: Option<f32>,
-    layout: VirtualListLayoutOpts,
-    empty_message: Option<&str>,
+    props: VirtualListProps<'_>,
     scroll_handle: &ScrollHandle,
     search: &SearchMatcher,
-    active_match_idx: Option<usize>,
-    synced_active_idx: Option<usize>,
     render_item_content: FRender,
     on_dispatch: FDispatch,
     cx: &App,
@@ -42,6 +46,15 @@ where
     FRender: Fn(&glimpse_core::UiNode, usize) -> AnyElement,
     FDispatch: Fn(EventTarget, &mut Window, &mut App) + Clone + 'static,
 {
+    let VirtualListProps {
+        id,
+        items,
+        fixed_item_height,
+        layout,
+        empty_message,
+        active_match_idx,
+        synced_active_idx,
+    } = props;
     let muted = cx.theme().muted_foreground;
     let hover_bg = cx.theme().secondary.opacity(0.65);
     let (accent_base, _, accent_bg) = active_accent_colors(cx);
@@ -95,24 +108,23 @@ where
             rows = rows.child(div().w_full().h(px(top_spacer)).flex_shrink_0());
         }
 
+        let row_ctx = ListRowRenderCtx {
+            list_id: id,
+            fixed_h: Some(row_h),
+            flush_doc: false,
+            search,
+            active_match_idx,
+            synced_active_idx,
+            hover_bg,
+            accent_base,
+            accent_bg,
+            match_bg,
+            active_match_bg,
+            render_item_content: &render_item_content,
+            on_dispatch: &on_dispatch,
+        };
         for (idx, item) in items.iter().enumerate().take(end).skip(start) {
-            rows = rows.child(render_single_list_row(
-                id,
-                idx,
-                item,
-                Some(row_h),
-                false,
-                search,
-                active_match_idx,
-                synced_active_idx,
-                hover_bg,
-                accent_base,
-                accent_bg,
-                match_bg,
-                active_match_bg,
-                &render_item_content,
-                &on_dispatch,
-            ));
+            rows = rows.child(row_ctx.render(idx, item));
         }
 
         if bottom_spacer > 0.5 {
@@ -148,24 +160,23 @@ where
             vp = vp.gap(px(gap));
         }
 
+        let row_ctx = ListRowRenderCtx {
+            list_id: id,
+            fixed_h: None,
+            flush_doc,
+            search,
+            active_match_idx,
+            synced_active_idx,
+            hover_bg,
+            accent_base,
+            accent_bg,
+            match_bg,
+            active_match_bg,
+            render_item_content: &render_item_content,
+            on_dispatch: &on_dispatch,
+        };
         for (idx, item) in items.iter().enumerate() {
-            let row_el = render_single_list_row(
-                id,
-                idx,
-                item,
-                None,
-                flush_doc,
-                search,
-                active_match_idx,
-                synced_active_idx,
-                hover_bg,
-                accent_base,
-                accent_bg,
-                match_bg,
-                active_match_bg,
-                &render_item_content,
-                &on_dispatch,
-            );
+            let row_el = row_ctx.render(idx, item);
             if let Some(mw) = layout.max_content_width {
                 vp = vp.child(
                     div()
@@ -196,14 +207,11 @@ where
         .into_any_element()
 }
 
-#[allow(clippy::too_many_arguments)]
-fn render_single_list_row<FRender, FDispatch>(
-    list_id: &str,
-    idx: usize,
-    item: &ListItem,
+struct ListRowRenderCtx<'a, FRender, FDispatch> {
+    list_id: &'a str,
     fixed_h: Option<f32>,
     flush_doc: bool,
-    search: &SearchMatcher,
+    search: &'a SearchMatcher,
     active_match_idx: Option<usize>,
     synced_active_idx: Option<usize>,
     hover_bg: Hsla,
@@ -211,85 +219,91 @@ fn render_single_list_row<FRender, FDispatch>(
     accent_bg: Hsla,
     match_bg: Hsla,
     active_match_bg: Hsla,
-    render_item_content: &FRender,
-    on_dispatch: &Rc<FDispatch>,
-) -> AnyElement
+    render_item_content: &'a FRender,
+    on_dispatch: &'a Rc<FDispatch>,
+}
+
+impl<FRender, FDispatch> ListRowRenderCtx<'_, FRender, FDispatch>
 where
     FRender: Fn(&glimpse_core::UiNode, usize) -> AnyElement,
     FDispatch: Fn(EventTarget, &mut Window, &mut App) + 'static,
 {
-    let is_match = search.is_active() && search.is_match(&item.searchable_text);
-    let is_active_match = active_match_idx == Some(idx) && is_match;
-    let is_synced_active = synced_active_idx == Some(idx);
-    let is_selected = item.selected || is_synced_active;
-    let indent_px = f32::from(item.depth.min(10)) * 16.0;
+    fn render(&self, idx: usize, item: &ListItem) -> AnyElement {
+        let is_match = self.search.is_active() && self.search.is_match(&item.searchable_text);
+        let is_active_match = self.active_match_idx == Some(idx) && is_match;
+        let is_synced_active = self.synced_active_idx == Some(idx);
+        let is_selected = item.selected || is_synced_active;
+        let indent_px = f32::from(item.depth.min(10)) * 16.0;
 
-    let mut row = div()
-        .id(ElementId::Name(
-            format!("vlist-{list_id}-item-{idx}").into(),
-        ))
-        .flex()
-        .w_full()
-        .min_w(px(0.0))
-        .flex_shrink_0()
-        .rounded_lg();
+        let mut row = div()
+            .id(ElementId::Name(
+                format!("vlist-{}-item-{idx}", self.list_id).into(),
+            ))
+            .flex()
+            .w_full()
+            .min_w(px(0.0))
+            .flex_shrink_0()
+            .rounded_lg();
 
-    if flush_doc && item.on_click.is_none() {
-        // Editorial document blocks (Markdown / HTML / Office) stretch to 100% width and strictly
-        // clip outer overflow so wide tables/code blocks scroll strictly INSIDE their own cards.
-        row = row.flex_col().items_stretch().overflow_hidden();
-    } else {
-        row = row.flex_row().items_center();
-    }
-
-    if synced_active_idx.is_some() {
-        // Reserve a constant 1px border on synced thumbnail cards so active highlight causes 0px shift.
-        row = row.border_1().border_color(if is_synced_active {
-            accent_base.opacity(0.75)
+        if self.flush_doc && item.on_click.is_none() {
+            // Editorial document blocks (Markdown / HTML / Office) stretch to 100% width and strictly
+            // clip outer overflow so wide tables/code blocks scroll strictly INSIDE their own cards.
+            row = row.flex_col().items_stretch().overflow_hidden();
         } else {
-            transparent_black()
-        });
-    }
-
-    if flush_doc && item.on_click.is_none() {
-        if indent_px > 0.0 {
-            row = row.pl(px(indent_px));
+            row = row.flex_row().items_center();
         }
-    } else if synced_active_idx.is_some() {
-        row = row.justify_center().p(px(4.0));
-    } else {
-        row = row.pl(px(8.0 + indent_px)).pr_2();
-        row = if let Some(h) = fixed_h {
-            row.h(px(h))
-        } else {
-            row.py_1()
-        };
-    }
 
-    if is_selected {
-        row = row.bg(accent_bg);
-    } else if is_active_match {
-        row = row.bg(active_match_bg);
-    } else if is_match {
-        row = row.bg(match_bg);
-    }
-
-    if let Some(target) = item.on_click.clone() {
-        let cb = Rc::clone(on_dispatch);
-        row = row
-            .cursor_pointer()
-            .hover(move |s| {
-                if is_selected {
-                    s.bg(accent_bg)
-                } else {
-                    s.bg(hover_bg)
-                }
-            })
-            .on_click(move |_, window, cx| {
-                cb(target.clone(), window, cx);
+        if self.synced_active_idx.is_some() {
+            // Reserve a constant 1px border on synced thumbnail cards so active highlight causes 0px shift.
+            row = row.border_1().border_color(if is_synced_active {
+                self.accent_base.opacity(0.75)
+            } else {
+                transparent_black()
             });
-    }
+        }
 
-    row.child(render_item_content(&item.content, idx))
-        .into_any_element()
+        if self.flush_doc && item.on_click.is_none() {
+            if indent_px > 0.0 {
+                row = row.pl(px(indent_px));
+            }
+        } else if self.synced_active_idx.is_some() {
+            row = row.justify_center().p(px(4.0));
+        } else {
+            row = row.pl(px(8.0 + indent_px)).pr_2();
+            row = if let Some(h) = self.fixed_h {
+                row.h(px(h))
+            } else {
+                row.py_1()
+            };
+        }
+
+        if is_selected {
+            row = row.bg(self.accent_bg);
+        } else if is_active_match {
+            row = row.bg(self.active_match_bg);
+        } else if is_match {
+            row = row.bg(self.match_bg);
+        }
+
+        if let Some(target) = item.on_click.clone() {
+            let cb = Rc::clone(self.on_dispatch);
+            let accent_bg = self.accent_bg;
+            let hover_bg = self.hover_bg;
+            row = row
+                .cursor_pointer()
+                .hover(move |s| {
+                    if is_selected {
+                        s.bg(accent_bg)
+                    } else {
+                        s.bg(hover_bg)
+                    }
+                })
+                .on_click(move |_, window, cx| {
+                    cb(target.clone(), window, cx);
+                });
+        }
+
+        row.child((self.render_item_content)(&item.content, idx))
+            .into_any_element()
+    }
 }

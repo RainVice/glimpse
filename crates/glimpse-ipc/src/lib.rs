@@ -92,6 +92,11 @@ pub enum DaemonCommand {
         #[serde(default)]
         open_plugin_manager: bool,
     },
+    /// Notifies `glimpse-daemon` whenever the preview overlay becomes visible or hidden so
+    /// low-level mouse-follow hooks and Explorer navigation IPC run strictly while visible.
+    ViewerVisibilityChanged {
+        visible: bool,
+    },
     Quit,
 }
 

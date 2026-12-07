@@ -13,7 +13,7 @@ use std::{
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
-        mpsc::{Receiver, RecvTimeoutError},
+        mpsc::Receiver,
     },
     time::{Duration, Instant},
 };
@@ -36,11 +36,11 @@ const ARROW_DEBOUNCE: Duration = Duration::from_millis(35);
 const SPACE_DEBOUNCE: Duration = Duration::from_millis(90);
 const FOREGROUND_PREWARM_DEBOUNCE: Duration = Duration::from_millis(120);
 const VIEWER_SPAWN_COOLDOWN: Duration = Duration::from_millis(1500);
-const WORKSET_TRIM_IDLE_DELAY: Duration = Duration::from_secs(3);
 
 struct ViewerSupervisor {
     viewer_ep: String,
     spawn_state: Mutex<Option<Instant>>,
+    viewer_visible: AtomicBool,
 }
 
 impl ViewerSupervisor {
@@ -48,6 +48,7 @@ impl ViewerSupervisor {
         Self {
             viewer_ep,
             spawn_state: Mutex::new(None),
+            viewer_visible: AtomicBool::new(false),
         }
     }
 
@@ -55,9 +56,22 @@ impl ViewerSupervisor {
         is_endpoint_alive(&self.viewer_ep)
     }
 
+    fn is_viewer_visible(&self) -> bool {
+        self.viewer_visible.load(Ordering::Acquire)
+    }
+
+    fn set_viewer_visible(&self, visible: bool) {
+        self.viewer_visible.store(visible, Ordering::Release);
+        native_platform().set_mouse_follow_enabled(visible);
+    }
+
     /// Sends a command only if a viewer instance is already listening.
     fn send_if_running(&self, cmd: &DaemonCommand) -> bool {
-        send_message(&self.viewer_ep, cmd).is_ok()
+        let ok = send_message(&self.viewer_ep, cmd).is_ok();
+        if !ok && self.is_viewer_visible() {
+            self.set_viewer_visible(false);
+        }
+        ok
     }
 
     /// Delivers `cmd` to an active viewer, spawning `glimpse-viewer --serve` on demand
@@ -226,11 +240,15 @@ fn spawn_ipc_server(
                     DaemonCommand::Quit => {
                         info!("received Quit over daemon IPC");
                         shutdown.store(true, Ordering::Relaxed);
+                        supervisor.set_viewer_visible(false);
                         updater.shutdown();
                         let _ = supervisor.send_if_running(&DaemonCommand::Quit);
                         let _ = send_message(&manager_endpoint(), &DaemonCommand::Quit);
                         native_platform().stop_tray_loop();
                         break;
+                    }
+                    DaemonCommand::ViewerVisibilityChanged { visible } => {
+                        supervisor.set_viewer_visible(visible);
                     }
                     DaemonCommand::OpenPluginManager { tab, query } => {
                         open_plugin_manager_window(tab, query.as_deref());
@@ -279,26 +297,11 @@ fn spawn_keyboard_worker(
             let platform = native_platform();
             let req_gen = RequestIdGenerator::new();
             let mut last_space: Option<Instant> = None;
-            let mut needs_trim = false;
 
             while !shutdown.load(Ordering::Relaxed) {
-                let key = if needs_trim {
-                    match rx.recv_timeout(WORKSET_TRIM_IDLE_DELAY) {
-                        Ok(k) => k,
-                        Err(RecvTimeoutError::Timeout) => {
-                            platform.trim_working_set();
-                            needs_trim = false;
-                            continue;
-                        }
-                        Err(RecvTimeoutError::Disconnected) => break,
-                    }
-                } else {
-                    match rx.recv() {
-                        Ok(k) => k,
-                        Err(_) => break,
-                    }
+                let Ok(key) = rx.recv() else {
+                    break;
                 };
-                needs_trim = true;
 
                 match key {
                     HookKey::TriggerPreview => {
@@ -326,7 +329,7 @@ fn spawn_keyboard_worker(
                         }
                     }
                     HookKey::Left | HookKey::Right | HookKey::Up | HookKey::Down => {
-                        if !supervisor.is_running() || !platform.is_file_manager_ready() {
+                        if !supervisor.is_viewer_visible() || !platform.is_file_manager_ready() {
                             continue;
                         }
                         follow_explorer_selection(
@@ -339,7 +342,8 @@ fn spawn_keyboard_worker(
                         );
                     }
                     HookKey::MouseClick => {
-                        if !supervisor.is_running() || !platform.is_foreground_file_manager() {
+                        if !supervisor.is_viewer_visible() || !platform.is_foreground_file_manager()
+                        {
                             continue;
                         }
                         follow_explorer_selection(
@@ -352,7 +356,7 @@ fn spawn_keyboard_worker(
                         );
                     }
                     HookKey::Escape | HookKey::Enter => {
-                        if platform.is_file_manager_ready() {
+                        if supervisor.is_viewer_visible() && platform.is_file_manager_ready() {
                             let _ = supervisor.send_if_running(&DaemonCommand::Close);
                         }
                     }
@@ -422,27 +426,10 @@ fn spawn_foreground_worker(
     std::thread::Builder::new()
         .name("glimpse-fg-worker".to_string())
         .spawn(move || {
-            let platform = native_platform();
-            let mut needs_trim = false;
-
             while !shutdown.load(Ordering::Relaxed) {
-                let mut in_file_manager = if needs_trim {
-                    match rx.recv_timeout(WORKSET_TRIM_IDLE_DELAY) {
-                        Ok(v) => v,
-                        Err(RecvTimeoutError::Timeout) => {
-                            platform.trim_working_set();
-                            needs_trim = false;
-                            continue;
-                        }
-                        Err(RecvTimeoutError::Disconnected) => break,
-                    }
-                } else {
-                    match rx.recv() {
-                        Ok(v) => v,
-                        Err(_) => break,
-                    }
+                let Ok(mut in_file_manager) = rx.recv() else {
+                    break;
                 };
-                needs_trim = true;
 
                 while let Ok(newer) = rx.try_recv() {
                     in_file_manager = newer;
@@ -580,17 +567,6 @@ fn main() -> Result<()> {
         open_plugin_manager_window(PluginManagerTab::Marketplace, None);
     }
 
-    // Release one-time startup/tray initialization pages back to the OS once settled.
-    let trim_shutdown = shutdown.clone();
-    let _ = std::thread::Builder::new()
-        .name("glimpse-startup-trim".to_string())
-        .spawn(move || {
-            std::thread::sleep(Duration::from_millis(1500));
-            if !trim_shutdown.load(Ordering::Relaxed) {
-                native_platform().trim_working_set();
-            }
-        });
-
     let tray_supervisor = supervisor.clone();
     let tray_updater = updater.clone();
     let tray_shutdown = shutdown.clone();
@@ -607,11 +583,9 @@ fn main() -> Result<()> {
                     PluginManagerTab::Installed
                 };
                 open_plugin_manager_window(tab, None);
-                p.trim_working_set();
             }
             TrayCommand::OpenSettings => {
                 open_plugin_manager_window(PluginManagerTab::Settings, None);
-                p.trim_working_set();
             }
             TrayCommand::CheckForUpdates => {
                 tray_updater.trigger_manual_check();
@@ -623,7 +597,6 @@ fn main() -> Result<()> {
                 } else {
                     info!(enabled = next, "updated autostart setting");
                 }
-                p.trim_working_set();
             }
             TrayCommand::OpenPluginsFolder => {
                 let dir = default_plugins_dir();
@@ -633,7 +606,6 @@ fn main() -> Result<()> {
                 if let Err(err) = p.open_with_default(&dir) {
                     warn!(error = %err, path = %dir.display(), "failed to open plugins dir");
                 }
-                p.trim_working_set();
             }
             TrayCommand::SetTheme(mode) => {
                 let mut cfg = AppConfig::load();
@@ -646,7 +618,6 @@ fn main() -> Result<()> {
                 let cmd = DaemonCommand::SetTheme { mode };
                 let _ = tray_supervisor.send_if_running(&cmd);
                 let _ = send_message(&manager_endpoint(), &cmd);
-                p.trim_working_set();
             }
             TrayCommand::SetLanguage(lang_tag) => {
                 let mut cfg = AppConfig::load();
@@ -659,11 +630,11 @@ fn main() -> Result<()> {
                 let cmd = DaemonCommand::SetLocale { tag: cfg.language };
                 let _ = tray_supervisor.send_if_running(&cmd);
                 let _ = send_message(&manager_endpoint(), &cmd);
-                p.trim_working_set();
             }
             TrayCommand::Quit => {
                 info!("tray requested quit");
                 tray_shutdown.store(true, Ordering::Relaxed);
+                tray_supervisor.set_viewer_visible(false);
                 tray_updater.shutdown();
                 let _ = tray_supervisor.send_if_running(&DaemonCommand::Quit);
                 let _ = send_message(&manager_endpoint(), &DaemonCommand::Quit);

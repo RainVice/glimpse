@@ -76,13 +76,8 @@ pub fn estimate_text_px(text: &str, font_px: f32) -> f32 {
 /// Estimates the rendered width (including trailing flex gap) of a single plugin [`HeaderItem`].
 pub fn estimate_header_item_width(item: &HeaderItem) -> f32 {
     match item {
-        HeaderItem::Button {
-            icon,
-            custom_svg,
-            label,
-            ..
-        } => {
-            let has_icon = icon.is_some() || custom_svg.is_some();
+        HeaderItem::Button { icon, label, .. } => {
+            let has_icon = icon.is_some();
             let text_w = label
                 .as_deref()
                 .map(|l| estimate_text_px(l, 14.0))
@@ -123,7 +118,6 @@ pub fn estimate_header_item_width(item: &HeaderItem) -> f32 {
                 .unwrap_or(selected.as_str());
             (estimate_text_px(active_lbl, 12.0).min(120.0) + 38.0).max(64.0) + 4.0
         }
-        HeaderItem::Divider => DIVIDER_W,
     }
 }
 
@@ -139,8 +133,7 @@ fn estimate_pager_width(pager_text: Option<&str>) -> f32 {
 /// - Left window controls (Sidebar toggle, Back, Topmost, Pin) always stay visible on the left;
 /// - Filename drag strip always keeps at least `MIN_TITLE_W` logical pixels (with ellipsis);
 /// - Close button (`×`) is never clipped or folded;
-/// - Only right-side controls (plugin toolbar items, pager, and right host actions) fold into `⋯`;
-/// - No dangling leading, trailing, or consecutive `HeaderItem::Divider` entries remain visible.
+/// - Only right-side controls (plugin toolbar items, pager, and right host actions) fold into `⋯`.
 pub fn compute_header_layout(
     viewport_width: f32,
     has_sidebar: bool,
@@ -198,20 +191,8 @@ pub fn compute_header_layout(
     let mut overflow_plugin_indices = Vec::new();
     let mut plugin_divider_charged = false;
 
-    for (idx, item) in plugin_items.iter().enumerate() {
-        if matches!(item, HeaderItem::Divider) {
-            if visible_plugin_indices
-                .last()
-                .is_some_and(|&prev| !matches!(plugin_items[prev], HeaderItem::Divider))
-                && DIVIDER_W <= budget
-            {
-                budget -= DIVIDER_W;
-                visible_plugin_indices.push(idx);
-            }
-            continue;
-        }
-
-        let need = plugin_widths[idx]
+    for (idx, &item_w) in plugin_widths.iter().enumerate() {
+        let need = item_w
             + if plugin_divider_charged {
                 0.0
             } else {
@@ -224,15 +205,6 @@ pub fn compute_header_layout(
         } else {
             overflow_plugin_indices.push(idx);
         }
-    }
-
-    // Trim any trailing divider left at the end of visible plugin items and refund its budget.
-    while visible_plugin_indices
-        .last()
-        .is_some_and(|&last| matches!(plugin_items[last], HeaderItem::Divider))
-    {
-        visible_plugin_indices.pop();
-        budget += DIVIDER_W;
     }
 
     let mut show_pager = false;
@@ -339,18 +311,7 @@ mod tests {
     }
 
     fn icon_button(id: &str) -> HeaderItem {
-        HeaderItem::Button {
-            id: id.into(),
-            icon: Some(IconToken::RotateCw),
-            custom_svg: None,
-            label: None,
-            tooltip: Some(id.into()),
-            active: false,
-            primary: false,
-            disabled: false,
-            binding: None,
-            action: EventTarget::plugin(id),
-        }
+        HeaderItem::icon_btn(id, IconToken::RotateCw, id, false, EventTarget::plugin(id))
     }
 
     fn total_rendered_width(
@@ -444,13 +405,11 @@ mod tests {
     }
 
     #[test]
-    fn heavy_plugin_toolbar_folds_excess_items_strips_dangling_dividers_and_never_clips() {
+    fn heavy_plugin_toolbar_folds_excess_items_and_never_clips() {
         let items = vec![
             office_toggle(),
-            HeaderItem::Divider,
             icon_button("a"),
             icon_button("b"),
-            HeaderItem::Divider,
             icon_button("c"),
             icon_button("d"),
             icon_button("e"),
@@ -458,12 +417,6 @@ mod tests {
         for width in [560.0, 640.0, 760.0, 960.0] {
             for has_sidebar in [false, true] {
                 let plan = compute_header_layout(width, has_sidebar, false, Some("1/10"), &items);
-                if let Some(&first) = plan.visible_plugin_indices.first() {
-                    assert!(!matches!(items[first], HeaderItem::Divider));
-                }
-                if let Some(&last) = plan.visible_plugin_indices.last() {
-                    assert!(!matches!(items[last], HeaderItem::Divider));
-                }
                 let rendered =
                     total_rendered_width(&plan, has_sidebar, false, Some("1/10"), &items);
                 assert!(

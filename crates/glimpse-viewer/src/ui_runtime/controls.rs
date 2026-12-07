@@ -1,21 +1,16 @@
-//! Pure-GPUI generic interactive controls (`Slider`, `Toggle`, `Select`), `SurfaceBinding`
-//! dynamic state resolution, and sanitized custom `<svg>` icon rendering.
+//! Pure-GPUI generic interactive controls (`Slider`, `Select`) and `SurfaceBinding`
+//! dynamic state resolution.
 
 use std::{cell::Cell, collections::HashMap, rc::Rc};
 
-use glimpse_core::{
-    EventTarget, IconToken, SelectOption, SurfaceBinding, SurfaceStateSnapshot, UiTone,
-};
+use glimpse_core::{EventTarget, IconToken, SelectOption, SurfaceBinding, SurfaceStateSnapshot};
 use gpui_kit::{
     component::{ActiveTheme, Icon},
     prelude::FluentBuilder as _,
     *,
 };
 
-use super::{active_accent_colors, map_icon, map_tone};
-
-/// Maximum accepted inline custom SVG payload (8 KiB).
-pub const MAX_CUSTOM_SVG_BYTES: usize = 8 * 1024;
+use super::{active_accent_colors, map_icon};
 
 // ── Generic SurfaceBinding State Resolvers ──────────────────────────────────────────────────────
 
@@ -143,89 +138,7 @@ pub fn resolve_bound_options<'a>(
         .unwrap_or(fallback)
 }
 
-// ── Safe Custom SVG Sanitization & Rasterization ────────────────────────────────────────────────
-
-fn hsla_to_css_hex(color: Hsla) -> String {
-    let rgb = color.to_rgb();
-    let r = (rgb.r.clamp(0.0, 1.0) * 255.0).round() as u8;
-    let g = (rgb.g.clamp(0.0, 1.0) * 255.0).round() as u8;
-    let b = (rgb.b.clamp(0.0, 1.0) * 255.0).round() as u8;
-    format!("#{r:02x}{g:02x}{b:02x}")
-}
-
-/// Validates a plugin-supplied `<svg>` snippet (<= 8 KiB, no `<script>`, no `javascript:`, no
-/// inline `on*=` event handlers) and substitutes `currentColor` with the resolved theme hex color.
-pub fn sanitize_and_tint_custom_svg(raw: &str, tint_hex: &str) -> Option<Vec<u8>> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.len() > MAX_CUSTOM_SVG_BYTES {
-        return None;
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    if !lower.contains("<svg")
-        || lower.contains("<script")
-        || lower.contains("javascript:")
-        || lower.contains("<foreignobject")
-        || has_inline_event_handler(&lower)
-    {
-        return None;
-    }
-    let tinted = trimmed
-        .replace("currentColor", tint_hex)
-        .replace("currentcolor", tint_hex);
-    Some(tinted.into_bytes())
-}
-
-fn has_inline_event_handler(lower: &str) -> bool {
-    let bytes = lower.as_bytes();
-    for i in 0..bytes.len().saturating_sub(4) {
-        if bytes[i].is_ascii_whitespace()
-            && bytes[i + 1] == b'o'
-            && bytes[i + 2] == b'n'
-            && bytes[i + 3].is_ascii_alphabetic()
-        {
-            let mut j = i + 4;
-            while j < bytes.len() && bytes[j].is_ascii_alphabetic() {
-                j += 1;
-            }
-            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                j += 1;
-            }
-            if j < bytes.len() && bytes[j] == b'=' {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-/// Renders a sanitized plugin-supplied inline `<svg>` icon at `size_px` tinted by `color`.
-pub fn render_custom_svg_icon(
-    raw_svg: &str,
-    size_px: f32,
-    color: Hsla,
-    cx: &App,
-) -> Option<AnyElement> {
-    let hex = hsla_to_css_hex(color);
-    let sanitized = sanitize_and_tint_custom_svg(raw_svg, &hex)?;
-    let parsed = cx.svg_renderer().parse_svg(&sanitized).ok()?;
-    let px_dim = (size_px.clamp(10.0, 64.0) * 2.0).round() as i32;
-    let render_img = cx
-        .svg_renderer()
-        .render_parsed(
-            &parsed,
-            SvgSize::ExactSize(Size::new(DevicePixels(px_dim), DevicePixels(px_dim))),
-        )
-        .ok()?;
-    Some(
-        img(render_img)
-            .w(px(size_px.clamp(10.0, 64.0)))
-            .h(px(size_px.clamp(10.0, 64.0)))
-            .flex_shrink_0()
-            .into_any_element(),
-    )
-}
-
-// ── Pure GPUI Slider, Toggle & Select Controls ──────────────────────────────────────────────────
+// ── Pure GPUI Slider & Select Controls ──────────────────────────────────────────────────────────
 
 /// Initial payload passed from `UiNode::Slider` on pointer press to initiate window-level drag tracking.
 #[derive(Clone)]
@@ -241,9 +154,17 @@ pub struct SliderDragStart {
     pub on_commit: Option<EventTarget>,
 }
 
+/// Payload forwarded when the user clicks a `Select` dropdown trigger.
+#[derive(Clone)]
+pub struct SelectOpenRequest {
+    pub select_id: String,
+    pub selected: String,
+    pub options: Vec<SelectOption>,
+    pub on_change: EventTarget,
+}
+
 pub type SliderDragStartFn = Rc<dyn Fn(SliderDragStart, &mut Window, &mut App) + 'static>;
-pub type SelectOpenFn =
-    Rc<dyn Fn(String, String, Vec<SelectOption>, EventTarget, &mut Window, &mut App) + 'static>;
+pub type SelectOpenFn = Rc<dyn Fn(SelectOpenRequest, &mut Window, &mut App) + 'static>;
 
 /// Maps a window-space pointer X coordinate onto `[min, max]` clamped cleanly even when the cursor
 /// leaves the slider bar or the viewer window during an active drag capture.
@@ -273,24 +194,41 @@ pub fn slider_value_from_pointer(
     v.clamp(min, max)
 }
 
+/// Properties for rendering a horizontal [`UiNode::Slider`](glimpse_core::UiNode::Slider).
+pub struct SliderProps<'a> {
+    pub id: &'a str,
+    pub value: f64,
+    pub min: f64,
+    pub max: f64,
+    pub step: Option<f64>,
+    pub width: Option<f32>,
+    pub disabled: bool,
+    pub is_dragging: bool,
+    pub on_change: EventTarget,
+    pub on_drag_start: Option<EventTarget>,
+    pub on_commit: Option<EventTarget>,
+}
+
 /// Renders a sleek Islands pure-GPUI horizontal slider with click-to-seek and window-captured drag.
-#[allow(clippy::too_many_arguments)]
 pub fn render_slider(
-    id: &str,
-    value: f64,
-    min: f64,
-    max: f64,
-    step: Option<f64>,
-    width: Option<f32>,
-    disabled: bool,
+    props: SliderProps<'_>,
     bounds_cell: Rc<Cell<Option<Bounds<Pixels>>>>,
-    is_dragging: bool,
-    on_change: EventTarget,
-    on_drag_start: Option<EventTarget>,
-    on_commit: Option<EventTarget>,
     on_slider_drag_start: SliderDragStartFn,
     cx: &App,
 ) -> AnyElement {
+    let SliderProps {
+        id,
+        value,
+        min,
+        max,
+        step,
+        width,
+        disabled,
+        is_dragging,
+        on_change,
+        on_drag_start,
+        on_commit,
+    } = props;
     let (accent_base, accent_fg, _) = active_accent_colors(cx);
     let track_bg = cx.theme().secondary.opacity(0.75);
     let span = (max - min).max(f64::EPSILON);
@@ -388,94 +326,37 @@ pub fn render_slider(
         .into_any_element()
 }
 
-/// Renders a compact pill toggle switch with optional label.
-#[allow(clippy::too_many_arguments)]
-pub fn render_toggle(
-    id: &str,
-    label: Option<&str>,
-    checked: bool,
-    disabled: bool,
-    on_change: EventTarget,
-    on_dispatch: super::DispatchFn,
-    cx: &App,
-) -> AnyElement {
-    let (accent_base, _, _) = active_accent_colors(cx);
-    let track_bg = if checked {
-        accent_base
-    } else {
-        cx.theme().muted_foreground.opacity(0.35)
-    };
-    let fg = cx.theme().foreground;
-
-    let pill = div()
-        .w(px(30.0))
-        .h(px(16.0))
-        .p(px(2.0))
-        .rounded_full()
-        .bg(track_bg)
-        .flex()
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .flex_shrink_0()
-        .when(checked, |d| d.justify_end())
-        .when(!checked, |d| d.justify_start())
-        .child(
-            div()
-                .w(px(12.0))
-                .h(px(12.0))
-                .rounded_full()
-                .bg(rgb(0xFFFFFF))
-                .shadow_xs(),
-        );
-
-    let mut row = div()
-        .id(ElementId::Name(format!("ui-toggle-{id}").into()))
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(6.0))
-        .flex_shrink_0()
-        .child(pill);
-
-    if let Some(lbl) = label
-        && !lbl.is_empty()
-    {
-        row = row.child(div().text_xs().text_color(fg).child(lbl.to_string()));
-    }
-
-    if disabled {
-        row = row.opacity(0.45);
-    } else {
-        let next_val = if checked { "false" } else { "true" };
-        let target = on_change.with_value(next_val);
-        row = row
-            .cursor_pointer()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(move |_, window, cx| {
-                on_dispatch(target.clone(), window, cx);
-            });
-    }
-
-    row.into_any_element()
+/// Properties for rendering a dropdown selector (`UiNode::Select` & `HeaderItem::Select`).
+pub struct SelectProps<'a> {
+    pub id: &'a str,
+    pub icon: Option<IconToken>,
+    pub selected: &'a str,
+    pub options: &'a [SelectOption],
+    pub placeholder: Option<&'a str>,
+    pub width: Option<f32>,
+    pub disabled: bool,
+    pub is_open: bool,
+    pub on_change: EventTarget,
 }
 
 /// Renders a compact Islands dropdown selector (`UiNode::Select` & `HeaderItem::Select`).
-#[allow(clippy::too_many_arguments)]
 pub fn render_select(
-    id: &str,
-    icon: Option<IconToken>,
-    selected: &str,
-    options: &[SelectOption],
-    placeholder: Option<&str>,
-    width: Option<f32>,
-    disabled: bool,
-    is_open: bool,
-    on_change: EventTarget,
+    props: SelectProps<'_>,
     on_select_open: SelectOpenFn,
     on_dispatch: super::DispatchFn,
     cx: &App,
 ) -> AnyElement {
+    let SelectProps {
+        id,
+        icon,
+        selected,
+        options,
+        placeholder,
+        width,
+        disabled,
+        is_open,
+        on_change,
+    } = props;
     let fg = cx.theme().foreground;
     let muted = cx.theme().muted_foreground;
     let border = cx.theme().border.opacity(0.55);
@@ -540,23 +421,18 @@ pub fn render_select(
     if disabled || options.is_empty() {
         trigger = trigger.opacity(0.45);
     } else {
-        let sid = id.to_string();
-        let cur = selected.to_string();
-        let opts = options.to_vec();
-        let tgt = on_change.clone();
+        let req = SelectOpenRequest {
+            select_id: id.to_string(),
+            selected: selected.to_string(),
+            options: options.to_vec(),
+            on_change: on_change.clone(),
+        };
         trigger = trigger
             .cursor_pointer()
             .hover(move |s| s.bg(hover_bg))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(move |_, window, cx| {
-                on_select_open(
-                    sid.clone(),
-                    cur.clone(),
-                    opts.clone(),
-                    tgt.clone(),
-                    window,
-                    cx,
-                );
+                on_select_open(req.clone(), window, cx);
             });
     }
 
@@ -635,41 +511,9 @@ pub fn render_select(
     wrapper.into_any_element()
 }
 
-/// Resolves a semantic [`UiTone`] into a tinted SVG or fallback icon element.
-pub fn render_svg_icon_node(svg: &str, size: f32, tone: UiTone, cx: &App) -> AnyElement {
-    let color = map_tone(tone, cx);
-    if let Some(el) = render_custom_svg_icon(svg, size, color, cx) {
-        return el;
-    }
-    Icon::new(map_icon(IconToken::File))
-        .size(px(size.max(10.0)))
-        .text_color(color)
-        .into_any_element()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[::core::prelude::v1::test]
-    fn sanitizes_valid_svg_and_rejects_scripts_and_oversized_payloads() {
-        let valid = r#"<svg viewBox="0 0 24 24"><path stroke="currentColor" d="M0 0"/></svg>"#;
-        let out = sanitize_and_tint_custom_svg(valid, "#3b82f6").unwrap();
-        let text = String::from_utf8(out).unwrap();
-        assert!(text.contains(r##"stroke="#3b82f6""##));
-
-        let xss_script = r#"<svg><script>alert(1)</script></svg>"#;
-        assert!(sanitize_and_tint_custom_svg(xss_script, "#fff").is_none());
-
-        let xss_event = r#"<svg onload="alert(1)"><rect/></svg>"#;
-        assert!(sanitize_and_tint_custom_svg(xss_event, "#fff").is_none());
-
-        let xss_js_uri = r#"<svg><a href="javascript:alert(1)"/></svg>"#;
-        assert!(sanitize_and_tint_custom_svg(xss_js_uri, "#fff").is_none());
-
-        let huge = format!("<svg>{}</svg>", "a".repeat(MAX_CUSTOM_SVG_BYTES + 16));
-        assert!(sanitize_and_tint_custom_svg(&huge, "#fff").is_none());
-    }
 
     #[::core::prelude::v1::test]
     fn resolves_surface_binding_values_icons_and_options() {

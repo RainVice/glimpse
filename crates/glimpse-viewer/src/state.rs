@@ -34,8 +34,12 @@ use crate::{
 };
 
 pub const PANE_INSPECTOR: &str = "inspector";
-pub const PRIMARY_WORKER_IDLE_SECS: u64 = 15;
-pub const PRELOADER_WORKER_IDLE_SECS: u64 = 8;
+/// Private-memory ceiling (64 MiB) above which an idle resident `glimpse-worker` is recycled
+/// after hiding the viewer and replaced with a fresh low-memory standby.
+pub const WORKER_RECYCLE_THRESHOLD_BYTES: u64 = 64 * 1024 * 1024;
+/// Brief grace window before uncloaking a loading shell so fast decodes (<80ms) appear
+/// directly with final content and zero "Loading preview..." flash.
+pub const REVEAL_GRACE_MS: u64 = 80;
 pub const MAX_VIEWPORT_HL_CACHE_ENTRIES: usize = 512;
 /// Hard ceiling on recursive `EmbeddedPreview` nesting (e.g. Folder -> Archive -> Archive -> File).
 pub const MAX_EMBEDDED_DEPTH: usize = 4;
@@ -324,7 +328,6 @@ pub struct GlimpseViewer {
     pub hotkeys: HotkeyConfig,
     pub plugin_prefs: PluginPrefsStore,
     pub worker: Arc<WorkerClient>,
-    pub preloader_worker: Arc<WorkerClient>,
     pub cache: Arc<PreviewCache>,
 
     // Process & window lifecycle
@@ -341,7 +344,9 @@ pub struct GlimpseViewer {
     pub preload_generation: Arc<AtomicU64>,
     pub remote_image_gen: Arc<AtomicU64>,
     pub pending_reveal_gen: Option<u64>,
-    pub pending_hide_gen: Option<u64>,
+    /// Tracks whether the OS overlay window has already been shown (cloaked or revealed) for the
+    /// current visible session so fast decodes (<80ms) can uncloak directly with final content.
+    pub reveal_window_shown: bool,
     pub idle_since: Option<Instant>,
     pub idle_exit_secs: u64,
     pub last_scroll_activity: Option<Instant>,
@@ -363,8 +368,8 @@ pub struct GlimpseViewer {
     // Native child surfaces (WebFrame + generic NativeSurface) & background async channels
     pub webview: NativeWebViewHost,
     pub native_surface: NativeSurfaceHost,
-    pub remote_img_tx: Sender<(u64, SurfaceTarget, String, Vec<u8>)>,
-    pub remote_img_rx: Receiver<(u64, SurfaceTarget, String, Vec<u8>)>,
+    pub remote_img_tx: Sender<(u64, SurfaceTarget, String, Option<Vec<u8>>)>,
+    pub remote_img_rx: Receiver<(u64, SurfaceTarget, String, Option<Vec<u8>>)>,
     pub hl_tx: Sender<ViewportHighlightResult>,
     pub hl_rx: Receiver<ViewportHighlightResult>,
 

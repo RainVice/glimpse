@@ -87,18 +87,28 @@ fn boldify_header_spans(spans: &[InlineSpan]) -> Vec<InlineSpan> {
         .collect()
 }
 
+/// Borrowed table schema & cell contents shared by inline and modal `RichTable` renderers.
+#[derive(Clone, Copy)]
+pub struct RichTableData<'a> {
+    pub headers: &'a [Vec<InlineSpan>],
+    pub rows: &'a [Vec<Vec<InlineSpan>>],
+    pub alignments: &'a [TableAlignment],
+}
+
 /// Renders the shared core table rows (used identically by inline `UiNode::RichTable` cards and
 /// the full-window table preview modal).
-#[allow(clippy::too_many_arguments)]
 fn build_table_grid(
-    headers: &[Vec<InlineSpan>],
-    rows: &[Vec<Vec<InlineSpan>>],
-    alignments: &[TableAlignment],
+    data: RichTableData<'_>,
     col_widths: &[f32],
     search: &SearchMatcher,
     on_open_url: &OpenUrlFn,
     cx: &App,
 ) -> Div {
+    let RichTableData {
+        headers,
+        rows,
+        alignments,
+    } = data;
     let is_dark = cx.theme().background.l < 0.5;
     let border = cx.theme().border.opacity(0.45);
     let hdr_bg = cx
@@ -132,11 +142,8 @@ fn build_table_grid(
                 line_height: Some(1.45),
                 ..Default::default()
             },
-            None,
             search,
-            false,
             None,
-            0,
             Some(on_open_url.clone()),
             cx,
         );
@@ -196,39 +203,41 @@ fn build_table_grid(
     grid
 }
 
+/// Properties for rendering an inline [`UiNode::RichTable`](glimpse_core::UiNode::RichTable) card.
+pub struct RichTableInlineProps<'a> {
+    pub id: &'a str,
+    pub data: RichTableData<'a>,
+    pub expandable: bool,
+    pub scroll_handle: &'a ScrollHandle,
+    pub search: &'a SearchMatcher,
+    pub strings: &'a Strings,
+}
+
 /// Renders an inline `UiNode::RichTable` card: fills 100% available width, never overflows its
 /// parent bounds (strict internal horizontal scrolling), and reveals a floating top-right expand
 /// button on hover when `expandable` is enabled.
-#[allow(clippy::too_many_arguments)]
 pub fn render_rich_table_inline(
-    id: &str,
-    headers: &[Vec<InlineSpan>],
-    rows: &[Vec<Vec<InlineSpan>>],
-    alignments: &[TableAlignment],
-    expandable: bool,
-    scroll_handle: &ScrollHandle,
-    search: &SearchMatcher,
-    strings: &Strings,
+    props: RichTableInlineProps<'_>,
     on_open_url: &OpenUrlFn,
     on_expand: &OpenTableModalFn,
     cx: &App,
 ) -> AnyElement {
+    let RichTableInlineProps {
+        id,
+        data,
+        expandable,
+        scroll_handle,
+        search,
+        strings,
+    } = props;
     let is_dark = cx.theme().background.l < 0.5;
     let border = cx.theme().border.opacity(0.55);
     let card_bg = cx
         .theme()
         .secondary
         .opacity(if is_dark { 0.20 } else { 0.14 });
-    let col_widths = compute_table_column_widths(headers, rows, false);
-    let table_grid = build_table_grid(
-        headers,
-        rows,
-        alignments,
-        &col_widths,
-        search,
-        on_open_url,
-        cx,
-    );
+    let col_widths = compute_table_column_widths(data.headers, data.rows, false);
+    let table_grid = build_table_grid(data, &col_widths, search, on_open_url, cx);
 
     let group_name: SharedString = format!("rich-tbl-grp-{id}").into();
     let h_viewport = div()
@@ -254,9 +263,9 @@ pub fn render_rich_table_inline(
         .child(Scrollbar::horizontal(scroll_handle));
 
     if expandable {
-        let headers_cl = headers.to_vec();
-        let rows_cl = rows.to_vec();
-        let aligns_cl = alignments.to_vec();
+        let headers_cl = data.headers.to_vec();
+        let rows_cl = data.rows.to_vec();
+        let aligns_cl = data.alignments.to_vec();
         let cb = on_expand.clone();
         let btn_bg = cx.theme().background.opacity(0.92);
 
@@ -296,36 +305,25 @@ pub fn render_rich_table_inline(
 
 /// Renders the host-native full-window table preview modal overlay (supports smooth 2D vertical +
 /// horizontal scrolling when wide/tall, dismissed via `Esc`, backdrop click, or `×`).
-#[allow(clippy::too_many_arguments)]
 pub fn render_table_modal_overlay(
-    headers: &[Vec<InlineSpan>],
-    rows: &[Vec<Vec<InlineSpan>>],
-    alignments: &[TableAlignment],
-    h_scroll: &ScrollHandle,
-    v_scroll: &ScrollHandle,
+    data: RichTableData<'_>,
+    scroll_handles: (&ScrollHandle, &ScrollHandle),
     search: &SearchMatcher,
     strings: &Strings,
     on_open_url: &OpenUrlFn,
     on_close: impl Fn(&mut Window, &mut App) + 'static,
     cx: &App,
 ) -> AnyElement {
+    let (h_scroll, v_scroll) = scroll_handles;
     let is_dark = cx.theme().background.l < 0.5;
     let fg = cx.theme().foreground;
     let muted = cx.theme().muted_foreground;
     let border = cx.theme().border.opacity(0.55);
-    let col_widths = compute_table_column_widths(headers, rows, true);
+    let col_widths = compute_table_column_widths(data.headers, data.rows, true);
     let col_count = col_widths.len();
-    let row_count = rows.len();
+    let row_count = data.rows.len();
 
-    let table_grid = build_table_grid(
-        headers,
-        rows,
-        alignments,
-        &col_widths,
-        search,
-        on_open_url,
-        cx,
-    );
+    let table_grid = build_table_grid(data, &col_widths, search, on_open_url, cx);
 
     let on_close = Rc::new(on_close);
     let close_backdrop = on_close.clone();

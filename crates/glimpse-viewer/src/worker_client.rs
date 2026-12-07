@@ -17,7 +17,8 @@ use glimpse_ipc::{
     IpcError, WORKER_PLUGIN_ENTER_MARKER, WORKER_PLUGIN_EXIT_MARKER, WorkerRequest, WorkerResponse,
     read_worker_response, write_worker_request,
 };
-use tracing::{debug, warn};
+use glimpse_platform::{PlatformBridge, native_platform};
+use tracing::{debug, info, warn};
 
 const MAX_STDERR_LINES: usize = 80;
 const MAX_STDERR_LINE_CHARS: usize = 512;
@@ -54,6 +55,16 @@ impl std::error::Error for WorkerClientError {}
 pub fn extract_worker_error(err: &anyhow::Error) -> Option<&PreviewErrorInfo> {
     err.downcast_ref::<WorkerClientError>()
         .map(|e| e.info.as_ref())
+}
+
+/// Parameters for dispatching an interactive UI event to a plugin inside `glimpse-worker`.
+pub struct WorkerDispatchRequest<'a> {
+    pub plugin_id: &'a str,
+    pub path: &'a Path,
+    pub session_state: Option<&'a str>,
+    pub event_id: &'a str,
+    pub payload: Option<&'a str>,
+    pub context: &'a RenderContext,
 }
 
 #[derive(Default)]
@@ -107,6 +118,10 @@ struct WorkerProcess {
 }
 
 impl WorkerProcess {
+    fn pid(&self) -> Option<u32> {
+        self.child.lock().ok().map(|c| c.id())
+    }
+
     fn is_exited(&self) -> bool {
         self.child
             .lock()
@@ -225,21 +240,103 @@ impl Drop for WorkerProcess {
     }
 }
 
-/// Thread-safe v2 client for a disposable out-of-process `glimpse-worker` subprocess.
+/// Thread-safe v2 client for the resident out-of-process `glimpse-worker` subprocess.
 ///
-/// Supports cooperative cancellation + bounded hard-kill preemption so rapid keyboard/mouse
-/// file switching never queues stale decodes behind slow archives, PDFs, or large images.
+/// The worker stays warm (zero idle-timeout teardown) with all plugin manifests preloaded so
+/// previews stay instant, while cooperative cancellation + bounded hard-kill preemption ensure
+/// rapid navigation never queues behind slow decodes, and post-hide memory-threshold recycling
+/// reclaims allocator arenas after heavy documents.
 pub struct WorkerClient {
-    idle_secs: u64,
     state: Mutex<Option<Arc<WorkerProcess>>>,
 }
 
+impl Default for WorkerClient {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl WorkerClient {
-    pub fn new(idle_secs: u64) -> Self {
+    pub fn new() -> Self {
         Self {
-            idle_secs: idle_secs.max(1),
             state: Mutex::new(None),
         }
+    }
+
+    pub fn is_busy(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|p| p.is_busy())
+    }
+
+    /// Ensures a live resident `glimpse-worker` subprocess is running so plugin manifests are
+    /// already parsed in memory before the user triggers a preview.
+    pub fn prewarm(&self) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.as_ref().is_some_and(|p| !p.is_exited()) {
+            return;
+        }
+        match spawn_worker_process() {
+            Ok(proc) => {
+                *guard = Some(Arc::new(proc));
+            }
+            Err(err) => {
+                warn!(error = %err, "failed to prewarm resident glimpse-worker");
+            }
+        }
+    }
+
+    /// Checks the resident worker's OS private memory commit and, if idle and above
+    /// `max_private_bytes`, gracefully shuts it down and prewarms a fresh low-memory standby.
+    pub fn recycle_if_bloated(&self, max_private_bytes: u64) -> bool {
+        let candidate = {
+            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.clone()
+        };
+        let Some(proc) = candidate else {
+            return false;
+        };
+        if proc.is_exited() || proc.is_busy() {
+            return false;
+        }
+        let Some(pid) = proc.pid() else {
+            return false;
+        };
+        let Some(private_bytes) = native_platform().process_private_bytes(pid) else {
+            return false;
+        };
+        if private_bytes <= max_private_bytes {
+            return false;
+        }
+
+        // Atomically detach the bloated worker only if it is still the active idle instance.
+        let detached = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if guard
+                .as_ref()
+                .is_some_and(|cur| Arc::ptr_eq(cur, &proc) && !cur.is_busy())
+            {
+                guard.take()
+            } else {
+                None
+            }
+        };
+        let Some(old_proc) = detached else {
+            return false;
+        };
+
+        info!(
+            pid,
+            private_mib = private_bytes / (1024 * 1024),
+            threshold_mib = max_private_bytes / (1024 * 1024),
+            "recycling heavy glimpse-worker after hide and prewarming fresh standby"
+        );
+        let _ = old_proc.send_and_recv(&WorkerRequest::Shutdown);
+        old_proc.force_kill();
+        self.prewarm();
+        true
     }
 
     pub fn open(
@@ -313,25 +410,17 @@ impl WorkerClient {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn dispatch(
-        &self,
-        plugin_id: &str,
-        path: &Path,
-        session_state: Option<&str>,
-        event_id: &str,
-        payload: Option<&str>,
-        context: &RenderContext,
-    ) -> Result<WorkerDispatchResult> {
-        let req = WorkerRequest::Dispatch {
-            plugin_id: plugin_id.to_string(),
+    pub fn dispatch(&self, req: WorkerDispatchRequest<'_>) -> Result<WorkerDispatchResult> {
+        let path = req.path;
+        let wire_req = WorkerRequest::Dispatch {
+            plugin_id: req.plugin_id.to_string(),
             path: path.to_path_buf(),
-            session_state: session_state.map(str::to_string),
-            event_id: event_id.to_string(),
-            payload: payload.map(str::to_string),
-            context: context.clone(),
+            session_state: req.session_state.map(str::to_string),
+            event_id: req.event_id.to_string(),
+            payload: req.payload.map(str::to_string),
+            context: req.context.clone(),
         };
-        match self.request(&req, Some(path), None)? {
+        match self.request(&wire_req, Some(path), None)? {
             Some(WorkerResponse::View { view }) => Ok(WorkerDispatchResult::View(view)),
             Some(WorkerResponse::Effects {
                 effects,
@@ -445,7 +534,7 @@ impl WorkerClient {
             return Ok(Some((Arc::clone(proc), had_existing)));
         }
 
-        let spawned = Arc::new(spawn_worker_process(self.idle_secs).map_err(|err| {
+        let spawned = Arc::new(spawn_worker_process().map_err(|err| {
             let mut info =
                 PreviewErrorInfo::core("glimpse-worker", err.to_string(), format!("{err:#}"));
             if let Some(p) = target_path {
@@ -585,13 +674,12 @@ fn build_worker_crash_error(
     info
 }
 
-fn spawn_worker_process(idle_secs: u64) -> Result<WorkerProcess> {
+fn spawn_worker_process() -> Result<WorkerProcess> {
     let bin = glimpse_core::resolve_sibling_binary("glimpse-worker");
-    debug!(worker = %bin.display(), idle_secs, "spawning disposable glimpse-worker");
+    debug!(worker = %bin.display(), "spawning resident glimpse-worker");
 
     let mut cmd = Command::new(&bin);
-    cmd.args(["--idle-secs", &idle_secs.to_string()])
-        .stdin(Stdio::piped())
+    cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     glimpse_core::configure_no_window(&mut cmd);

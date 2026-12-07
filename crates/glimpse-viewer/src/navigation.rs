@@ -1,6 +1,6 @@
 use std::{
     path::Path,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use glimpse_core::{DefaultCopy, GridCell, UiNode, spans_plain_text};
@@ -64,7 +64,7 @@ impl GlimpseViewer {
                 }
             }
         }
-        self.last_scroll_activity = Some(Instant::now());
+        self.mark_scroll_activity();
         cx.notify();
     }
 
@@ -624,7 +624,7 @@ impl GlimpseViewer {
                 vt.highlighted_jump_line = Some(line_idx);
             }
         }
-        self.last_scroll_activity = Some(Instant::now());
+        self.mark_scroll_activity();
         cx.notify();
     }
 

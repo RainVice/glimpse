@@ -15,27 +15,31 @@ use super::{SearchMatcher, active_accent_colors, rich_text::build_inline_spans};
 
 const GRID_OVERSCAN: usize = 12;
 
+/// Properties for rendering a virtualized [`UiNode::DataGrid`](glimpse_core::UiNode::DataGrid).
+pub struct DataGridProps<'a> {
+    pub id: &'a str,
+    pub columns: &'a [GridColumn],
+    pub rows: &'a [GridRow],
+    pub sort_col: Option<usize>,
+    pub sort_asc: bool,
+    pub striped: bool,
+    pub compact: bool,
+    pub show_header: bool,
+    pub empty_message: Option<&'a str>,
+    pub on_sort: Option<&'a EventTarget>,
+    pub selected_cell: Option<(usize, usize)>,
+    pub active_match_row: Option<usize>,
+}
+
 /// Renders a generic virtualized multi-column `UiNode::DataGrid` natively in GPUI.
 ///
 /// Powers directory browsers, archive trees, CSV/Excel spreadsheets, and Markdown tables
 /// uniformly with refined Islands column headers, vector sort chevrons, tree indentation
 /// (`row.depth`), cell selection, search match highlights, and O(1) virtual scrolling.
-#[allow(clippy::too_many_arguments)]
 pub fn render_data_grid<FRender, FDispatch, FSelectCell>(
-    id: &str,
-    columns: &[GridColumn],
-    rows: &[GridRow],
-    sort_col: Option<usize>,
-    sort_asc: bool,
-    striped: bool,
-    compact: bool,
-    show_header: bool,
-    empty_message: Option<&str>,
-    on_sort: Option<&EventTarget>,
-    selected_cell: Option<(usize, usize)>,
+    props: DataGridProps<'_>,
     scroll_handle: &ScrollHandle,
     search: &SearchMatcher,
-    active_match_row: Option<usize>,
     render_node: FRender,
     on_dispatch: FDispatch,
     on_select_cell: FSelectCell,
@@ -46,6 +50,20 @@ where
     FDispatch: Fn(EventTarget, &mut Window, &mut App) + Clone + 'static,
     FSelectCell: Fn(String, usize, usize, &mut Window, &mut App) + Clone + 'static,
 {
+    let DataGridProps {
+        id,
+        columns,
+        rows,
+        sort_col,
+        sort_asc,
+        striped,
+        compact,
+        show_header,
+        empty_message,
+        on_sort,
+        selected_cell,
+        active_match_row,
+    } = props;
     let fg = cx.theme().foreground;
     let muted = cx.theme().muted_foreground;
     let border = cx.theme().border.opacity(0.35);

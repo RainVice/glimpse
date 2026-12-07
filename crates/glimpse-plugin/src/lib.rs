@@ -1,4 +1,5 @@
 pub mod installer;
+pub mod package_preview;
 #[cfg(feature = "runtime")]
 pub mod runtime;
 
@@ -9,13 +10,14 @@ use std::{
 
 use anyhow::Result;
 #[cfg(feature = "runtime")]
-use glimpse_core::{CancelToken, DecoderRegistry, PluginView, RenderContext, cap};
+use glimpse_core::{CancelToken, PluginView, RenderContext, cap};
 use glimpse_core::{CapabilityDecl, FileProbe, PluginManifest, PreviewErrorInfo};
 #[cfg(feature = "runtime")]
 use tracing::{debug, warn};
 
 pub use glimpse_core::default_plugins_dir;
 pub use installer::{inspect_package, install_package, uninstall_plugin};
+pub use package_preview::build_plugin_package_view;
 #[cfg(feature = "runtime")]
 pub use runtime::{CapabilityBusCallbacks, PluginHost, PluginLifecycleHook};
 
@@ -85,6 +87,17 @@ pub enum DispatchOutcome {
         effects: Vec<glimpse_core::HostEffect>,
         session_state: Option<String>,
     },
+}
+
+/// Parameters for [`PluginRegistry::dispatch`].
+#[cfg(feature = "runtime")]
+pub struct DispatchArgs<'a> {
+    pub plugin_id: &'a str,
+    pub path: &'a Path,
+    pub session_state: Option<String>,
+    pub event_id: &'a str,
+    pub payload: Option<String>,
+    pub ctx: &'a RenderContext,
 }
 
 /// Mtime-cached host-owned [`glimpse_core::PluginPrefsStore`] so worker processes reflect live
@@ -454,18 +467,20 @@ impl PluginRegistry {
 
     /// Dispatches an interactive UI event to a specific plugin (`Open`/`Dispatch` session loop).
     #[cfg(feature = "runtime")]
-    #[allow(clippy::too_many_arguments)]
     pub fn dispatch(
         &self,
         host: &PluginHost,
-        plugin_id: &str,
-        path: &Path,
-        session_state: Option<String>,
-        event_id: &str,
-        payload: Option<String>,
-        ctx: &RenderContext,
+        args: DispatchArgs<'_>,
         cancel: &CancelToken,
     ) -> Result<DispatchOutcome> {
+        let DispatchArgs {
+            plugin_id,
+            path,
+            session_state,
+            event_id,
+            payload,
+            ctx,
+        } = args;
         let Some(plugin) = self.find_by_id(plugin_id) else {
             anyhow::bail!("plugin `{plugin_id}` is not installed or enabled");
         };
@@ -520,14 +535,14 @@ impl PluginRegistry {
     }
 
     /// Full microkernel open pipeline:
-    /// 1. Matches highest-priority `preview.open` plugin (falling back to core `.glimpseplugin` / Hex).
+    /// 1. Matches highest-priority `preview.open` plugin (falling back to built-in `.glimpseplugin`
+    ///    package inspection or universal Hex/Info fallback).
     /// 2. Follows `view.redirect_path` up to `max_redirects`.
     /// 3. Aggregates matching `inspector.extract` and `chrome.contribute` plugins cleanly.
     #[cfg(feature = "runtime")]
     pub fn open_with_fallback(
         &self,
         host: &PluginHost,
-        core: &DecoderRegistry,
         path: &Path,
         max_redirects: u8,
         ctx: &RenderContext,
@@ -536,15 +551,16 @@ impl PluginRegistry {
         let mut current: PathBuf = path.to_path_buf();
         for _ in 0..=max_redirects {
             let probe = FileProbe::from_path(&current)?;
-            let core_match = core.match_decoder(&probe);
-            let core_priority = core_match.as_ref().map_or(i32::MIN, |d| d.priority());
+            let is_plugin_pkg =
+                !probe.is_dir && probe.extension.as_deref() == Some("glimpseplugin");
+            let min_priority = if is_plugin_pkg { 95 } else { i32::MIN };
 
-            let mut view = match self.try_open(host, &probe, core_priority, ctx, cancel)? {
+            let mut view = match self.try_open(host, &probe, min_priority, ctx, cancel)? {
                 Some(v) => v,
-                None => match core_match {
-                    Some(d) => d.decode(&probe, cancel)?,
-                    None => core.decode(&probe, cancel)?,
-                },
+                None if is_plugin_pkg => {
+                    crate::package_preview::build_plugin_package_view(&probe, cancel)?
+                }
+                None => glimpse_core::build_hex_fallback_view(&probe, cancel)?,
             };
 
             if let Some(target) = view.redirect_path.take() {
@@ -557,7 +573,7 @@ impl PluginRegistry {
         }
 
         let probe = FileProbe::from_path(&current)?;
-        let view = core.decode(&probe, cancel)?;
+        let view = glimpse_core::build_hex_fallback_view(&probe, cancel)?;
         Ok((probe, view))
     }
 
@@ -682,8 +698,8 @@ mod tests {
 id = "community.low"
 name = "Low"
 version = "0.1.0"
-runtime = "wasm"
-entry = "low.wasm"
+runtime = "native"
+entry = "liblow.so"
 
 [[capabilities]]
 name = "preview.open"
@@ -699,8 +715,8 @@ extensions = ["demo"]
 id = "community.high"
 name = "High"
 version = "0.1.0"
-runtime = "wasm"
-entry = "high.wasm"
+runtime = "native"
+entry = "libhigh.so"
 
 [[capabilities]]
 name = "preview.open"
@@ -756,12 +772,10 @@ extensions = ["brk"]
         let mut reg = PluginRegistry::new();
         reg.scan_dir(&dir).unwrap();
         let host = PluginHost::new();
-        let core = DecoderRegistry::new();
 
         let err = reg
             .open_with_fallback(
                 &host,
-                &core,
                 &target,
                 2,
                 &RenderContext::default(),

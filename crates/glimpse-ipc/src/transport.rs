@@ -1,5 +1,3 @@
-use std::io::{Read, Write};
-
 use serde::{Serialize, de::DeserializeOwned};
 
 use crate::{IpcError, read_frame, write_frame};
@@ -313,7 +311,3 @@ pub fn write_message<T: Serialize>(stream: &mut IpcStream, msg: &T) -> Result<()
 pub fn is_endpoint_alive(endpoint: &str) -> bool {
     imp::connect(endpoint).is_ok()
 }
-
-// Keep Read/Write trait imports live across cfg splits.
-#[allow(dead_code)]
-fn _assert_stream_traits<T: Read + Write>() {}

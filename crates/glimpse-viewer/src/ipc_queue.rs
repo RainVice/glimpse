@@ -120,6 +120,26 @@ impl AsyncWakeSignal {
         })
         .await
     }
+
+    /// Waits until either `self.notify()` fires or `timer` completes, whichever happens first.
+    pub async fn wait_or<F: std::future::Future<Output = ()>>(&self, timer: F) {
+        let mut timer = std::pin::pin!(timer);
+        std::future::poll_fn(|cx| {
+            {
+                let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.0 {
+                    guard.0 = false;
+                    return Poll::Ready(());
+                }
+                guard.1 = Some(cx.waker().clone());
+            }
+            if timer.as_mut().poll(cx).is_ready() {
+                return Poll::Ready(());
+            }
+            Poll::Pending
+        })
+        .await;
+    }
 }
 
 pub fn spawn_viewer_ipc_listener(server: IpcServer) -> Arc<AsyncIpcQueue> {

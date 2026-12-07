@@ -126,9 +126,11 @@ pub trait PlatformBridge: Send + Sync {
     fn start_foreground_watcher(&self) -> Result<Option<Receiver<bool>>> {
         Ok(None)
     }
-    /// Advises the OS virtual memory manager to trim standby pages from this process's
-    /// working set (used immediately after hiding or hidden pre-warming).
-    fn trim_working_set(&self) {}
+    /// Returns private/resident memory usage in bytes for `pid`, used to deterministically
+    /// recycle the background worker subprocess after unusually heavy files (e.g. giant PSD/PDF).
+    fn process_private_bytes(&self, _pid: u32) -> Option<u64> {
+        None
+    }
     fn resolve_selection(&self) -> Result<Option<SelectionSnapshot>>;
     fn open_with_default(&self, path: &Path) -> Result<()>;
     /// Opens an HTTP(S) URL safely in the user's default web browser (using `ShellExecuteW`
@@ -140,6 +142,9 @@ pub trait PlatformBridge: Send + Sync {
     /// Atomically updates the global preview trigger shortcut matched by the OS keyboard hook
     /// (`None` disables global trigger interception while keeping arrow/Esc/Enter follow intact).
     fn set_global_preview_hotkey(&self, _spec: Option<&glimpse_core::HotkeySpec>) {}
+    /// Dynamically attaches or detaches the OS low-level mouse hook so mouse movement incurs
+    /// 0 callbacks whenever the preview overlay is hidden.
+    fn set_mouse_follow_enabled(&self, _enabled: bool) {}
     fn run_tray_loop(&self, on_command: Box<dyn Fn(TrayCommand) + Send + 'static>) -> Result<bool>;
     /// Updates the system tray icon badge (red dot), tooltip, and dynamic menu state.
     fn update_tray_state(&self, _state: TrayBadgeState) {}
@@ -170,9 +175,15 @@ pub trait PlatformBridge: Send + Sync {
     /// Plugin Manager continues running background installs after the user closes the window).
     fn hide_standard_window(&self, _raw_handle: isize) {}
 
+    /// Toggles native maximized/restored state for a standard desktop window.
+    /// Returns `true` when handled directly by the OS platform bridge.
+    fn toggle_maximize_window(&self, _raw_handle: isize) -> bool {
+        false
+    }
+
     /// Configures a preview window as a hidden floating overlay (toolwindow + rounded corners +
-    /// alpha=0, WITHOUT showing or activating it) and optionally positions it to `initial_rect`
-    /// `(x, y, width, height)` in physical screen pixels before Frame 1 renders.
+    /// hidden-paint guard, WITHOUT showing or activating it) and optionally positions it to
+    /// `initial_rect` `(x, y, width, height)` in physical screen pixels before Frame 1 renders.
     fn configure_floating_overlay_hidden(
         &self,
         _raw_handle: isize,
@@ -181,18 +192,15 @@ pub trait PlatformBridge: Send + Sync {
     ) {
     }
 
-    /// Shows/raises the overlay at alpha=0 (visually invisible, yet presentable so GPUI renders
-    /// frame 1 of the new document without flashing the previous file's stale GPU backbuffer).
-    fn show_overlay_prepare_transparent(&self, _raw_handle: isize, _topmost: bool) {}
+    /// Shows/raises the overlay while cloaked (`DWMWA_CLOAK = 1` on Windows) so GPUI renders and
+    /// presents Frame 1 invisibly without mutating `WS_EX_LAYERED` or flashing stale pixels.
+    fn show_overlay_prepare_cloaked(&self, _raw_handle: isize, _topmost: bool) {}
 
-    /// Reveals the prepared overlay at full opacity once GPUI has presented the fresh frame.
-    fn reveal_overlay_opaque(&self, _raw_handle: isize) {}
+    /// Atomically uncloaks the prepared overlay once GPUI has presented Frame 1.
+    fn reveal_overlay(&self, _raw_handle: isize) {}
 
-    /// Makes the overlay instantly transparent (`alpha=0`) while keeping it presentable for 1 frame
-    /// so GPUI paints a clean empty frame over the DWM swapchain before [`Self::hide_overlay`].
-    fn hide_overlay_prepare(&self, _raw_handle: isize) {}
-
-    /// Hides the floating overlay cleanly (no taskbar stub) while keeping the warm process alive.
+    /// Synchronously hides the floating overlay (clearing any pending update region cleanly so
+    /// hidden windows incur 0.0% CPU) while keeping the warm process alive.
     fn hide_overlay(&self, _raw_handle: isize) {}
 
     /// Toggles always-on-top z-order without stealing focus.
@@ -295,6 +303,38 @@ mod unsupported {
         ) -> Result<bool> {
             Ok(false)
         }
+
+        fn process_private_bytes(&self, pid: u32) -> Option<u64> {
+            let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+            parse_linux_proc_status_private_bytes(&status)
+        }
+    }
+
+    pub(super) fn parse_linux_proc_status_private_bytes(status: &str) -> Option<u64> {
+        let mut rss_anon_kb = None;
+        let mut vm_swap_kb = None;
+        let mut vm_rss_kb = None;
+        for line in status.lines() {
+            let Some((key, rest)) = line.split_once(':') else {
+                continue;
+            };
+            let kb = || {
+                rest.split_whitespace()
+                    .next()
+                    .and_then(|v| v.parse::<u64>().ok())
+            };
+            match key {
+                "RssAnon" => rss_anon_kb = kb(),
+                "VmSwap" => vm_swap_kb = kb(),
+                "VmRSS" => vm_rss_kb = kb(),
+                _ => {}
+            }
+        }
+        if let Some(anon) = rss_anon_kb {
+            Some(anon.saturating_add(vm_swap_kb.unwrap_or(0)).saturating_mul(1024))
+        } else {
+            vm_rss_kb.map(|rss| rss.saturating_mul(1024))
+        }
     }
 }
 
@@ -312,5 +352,20 @@ mod tests {
         assert_eq!(sanitize_suggested_filename("cover.jpg"), "cover.jpg");
         assert_eq!(sanitize_suggested_filename("../../evil/a:b?.png"), "ab.png");
         assert_eq!(sanitize_suggested_filename("   ...  "), "untitled");
+    }
+
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    #[test]
+    fn parses_linux_proc_status_private_bytes() {
+        let sample = "Name:\tglimpse-worker\nVmRSS:\t24576 kB\nRssAnon:\t16384 kB\nVmSwap:\t1024 kB\n";
+        assert_eq!(
+            unsupported::parse_linux_proc_status_private_bytes(sample),
+            Some((16384 + 1024) * 1024)
+        );
+        assert_eq!(
+            unsupported::parse_linux_proc_status_private_bytes("VmRSS:\t8192 kB\n"),
+            Some(8192 * 1024)
+        );
+        assert!(native_platform().process_private_bytes(std::process::id()).is_some());
     }
 }

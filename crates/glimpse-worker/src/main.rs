@@ -4,23 +4,17 @@ use std::{
     backtrace::Backtrace,
     io::{BufReader, BufWriter, Write as _},
     path::Path,
-    sync::{
-        Arc, Mutex,
-        mpsc::{self, RecvTimeoutError},
-    },
-    time::Duration,
+    sync::{Arc, Mutex, mpsc},
 };
 
 use glimpse_core::{CancelToken, ErrorSource, PreviewErrorInfo};
-use glimpse_decoders::core_registry;
 use glimpse_ipc::{
     WORKER_PLUGIN_ENTER_MARKER, WORKER_PLUGIN_EXIT_MARKER, WorkerRequest, WorkerResponse,
     read_worker_request, write_worker_response,
 };
-use glimpse_plugin::{DispatchOutcome, PluginHost, PluginRegistry, extract_plugin_error};
-use tracing::info;
-
-const DEFAULT_IDLE_SECS: u64 = 15;
+use glimpse_plugin::{
+    DispatchArgs, DispatchOutcome, PluginHost, PluginRegistry, extract_plugin_error,
+};
 
 static ACTIVE_PLUGIN: Mutex<Option<ErrorSource>> = Mutex::new(None);
 
@@ -71,19 +65,6 @@ fn error_response_from_anyhow(err: anyhow::Error, path: Option<&Path>) -> Worker
     }
 }
 
-fn parse_idle_secs() -> u64 {
-    let mut args = std::env::args().skip(1);
-    while let Some(arg) = args.next() {
-        if arg == "--idle-secs"
-            && let Some(val) = args.next()
-            && let Ok(secs) = val.parse::<u64>()
-        {
-            return secs.max(1);
-        }
-    }
-    DEFAULT_IDLE_SECS
-}
-
 fn main() {
     install_worker_panic_hook();
 
@@ -95,10 +76,6 @@ fn main() {
         )
         .init();
 
-    let idle_secs = parse_idle_secs();
-    let idle_timeout = Duration::from_secs(idle_secs);
-
-    let registry = core_registry();
     let mut plugins = PluginRegistry::load_default();
     let host = PluginHost::new().with_lifecycle_hook(Arc::new(|manifest, entering| {
         if entering {
@@ -155,25 +132,19 @@ fn main() {
     let stdout = std::io::stdout();
     let mut writer = BufWriter::with_capacity(256 * 1024, stdout.lock());
 
-    loop {
-        match rx.recv_timeout(idle_timeout) {
-            Ok(WorkerRequest::Open {
+    while let Ok(req) = rx.recv() {
+        match req {
+            WorkerRequest::Open {
                 path,
                 max_redirects,
                 context,
-            }) => {
+            } => {
                 let cancel = CancelToken::new();
                 if let Ok(mut guard) = active_cancel.lock() {
                     *guard = Some(cancel.clone());
                 }
-                let outcome = plugins.open_with_fallback(
-                    &host,
-                    &registry,
-                    &path,
-                    max_redirects,
-                    &context,
-                    &cancel,
-                );
+                let outcome =
+                    plugins.open_with_fallback(&host, &path, max_redirects, &context, &cancel);
                 if let Ok(mut guard) = active_cancel.lock() {
                     *guard = None;
                 }
@@ -191,26 +162,28 @@ fn main() {
                     break;
                 }
             }
-            Ok(WorkerRequest::Dispatch {
+            WorkerRequest::Dispatch {
                 plugin_id,
                 path,
                 session_state,
                 event_id,
                 payload,
                 context,
-            }) => {
+            } => {
                 let cancel = CancelToken::new();
                 if let Ok(mut guard) = active_cancel.lock() {
                     *guard = Some(cancel.clone());
                 }
                 let outcome = plugins.dispatch(
                     &host,
-                    &plugin_id,
-                    &path,
-                    session_state,
-                    &event_id,
-                    payload,
-                    &context,
+                    DispatchArgs {
+                        plugin_id: &plugin_id,
+                        path: &path,
+                        session_state,
+                        event_id: &event_id,
+                        payload,
+                        ctx: &context,
+                    },
                     &cancel,
                 );
                 if let Ok(mut guard) = active_cancel.lock() {
@@ -235,12 +208,12 @@ fn main() {
                     break;
                 }
             }
-            Ok(WorkerRequest::CallCapability {
+            WorkerRequest::CallCapability {
                 capability,
                 plugin_id,
                 payload,
                 context,
-            }) => {
+            } => {
                 let cancel = CancelToken::new();
                 if let Ok(mut guard) = active_cancel.lock() {
                     *guard = Some(cancel.clone());
@@ -276,25 +249,17 @@ fn main() {
                     break;
                 }
             }
-            Ok(WorkerRequest::ReloadPlugins) => {
+            WorkerRequest::ReloadPlugins => {
                 plugins = PluginRegistry::load_default();
                 if write_worker_response(&mut writer, WorkerResponse::Ok).is_err() {
                     break;
                 }
             }
-            Ok(WorkerRequest::Cancel) => {}
-            Ok(WorkerRequest::Shutdown) => {
+            WorkerRequest::Cancel => {}
+            WorkerRequest::Shutdown => {
                 let _ = write_worker_response(&mut writer, WorkerResponse::Ok);
                 break;
             }
-            Err(RecvTimeoutError::Timeout) => {
-                info!(
-                    idle_secs,
-                    "glimpse-worker idle timeout reached; exiting to reclaim plugin memory"
-                );
-                break;
-            }
-            Err(RecvTimeoutError::Disconnected) => break,
         }
     }
 

@@ -9,6 +9,7 @@ use glimpse_core::{HotkeySpec, MOD_BIT_ALT, MOD_BIT_CTRL, MOD_BIT_META, MOD_BIT_
 use tracing::warn;
 use windows::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, WPARAM},
+    System::Threading::GetCurrentThreadId,
     UI::{
         Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent},
         Input::KeyboardAndMouse::{
@@ -17,9 +18,10 @@ use windows::Win32::{
         },
         WindowsAndMessaging::{
             CallNextHookEx, DispatchMessageW, EVENT_SYSTEM_FOREGROUND, GetForegroundWindow,
-            GetMessageW, HHOOK, KBDLLHOOKSTRUCT, MSG, SetWindowsHookExW, TranslateMessage,
-            UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WINEVENT_OUTOFCONTEXT,
-            WINEVENT_SKIPOWNPROCESS, WM_KEYDOWN, WM_LBUTTONUP, WM_SYSKEYDOWN,
+            GetMessageW, HHOOK, KBDLLHOOKSTRUCT, MSG, PostThreadMessageW, SetWindowsHookExW,
+            TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL,
+            WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_KEYDOWN, WM_LBUTTONUP,
+            WM_SYSKEYDOWN,
         },
     },
 };
@@ -27,15 +29,39 @@ use windows::Win32::{
 use super::explorer::is_file_manager_hwnd;
 use crate::HookKey;
 
+const WM_TOGGLE_MOUSE_HOOK: u32 = WM_APP + 1;
+
 static HOOK_SENDER: OnceLock<SyncSender<HookKey>> = OnceLock::new();
 static FG_SENDER: OnceLock<SyncSender<bool>> = OnceLock::new();
 static FG_LAST_IN_FILE_MANAGER: AtomicBool = AtomicBool::new(false);
 /// Lock-free packed `(mod_bits << 16) | vk` for the global preview trigger (`0` = disabled).
 static GLOBAL_TRIGGER_PACKED: AtomicU32 = AtomicU32::new(VK_SPACE.0 as u32);
+static HOOK_THREAD_ID: AtomicU32 = AtomicU32::new(0);
+static MOUSE_HOOK_WANTED: AtomicBool = AtomicBool::new(false);
 
 pub(super) fn set_global_preview_hotkey(spec: Option<&HotkeySpec>) {
     let packed = spec.and_then(HotkeySpec::to_win32_packed).unwrap_or(0);
     GLOBAL_TRIGGER_PACKED.store(packed, Ordering::Release);
+}
+
+pub(super) fn set_mouse_follow_enabled(enabled: bool) {
+    let prev = MOUSE_HOOK_WANTED.swap(enabled, Ordering::AcqRel);
+    if prev == enabled {
+        return;
+    }
+    let tid = HOOK_THREAD_ID.load(Ordering::Acquire);
+    if tid != 0 {
+        // SAFETY: Posts a thread message to our own `glimpse-ll-hook` message loop so
+        // `SetWindowsHookExW` / `UnhookWindowsHookEx` runs on the hook-owning thread.
+        let _ = unsafe {
+            PostThreadMessageW(
+                tid,
+                WM_TOGGLE_MOUSE_HOOK,
+                WPARAM(usize::from(enabled)),
+                LPARAM(0),
+            )
+        };
+    }
 }
 
 pub(super) fn start_foreground_watcher() -> Result<Option<Receiver<bool>>> {
@@ -87,6 +113,22 @@ pub(super) fn start_foreground_watcher() -> Result<Option<Receiver<bool>>> {
     Ok(Some(rx))
 }
 
+fn sync_mouse_hook(mouse_hook: &mut Option<HHOOK>) {
+    let want = MOUSE_HOOK_WANTED.load(Ordering::Acquire);
+    if want && mouse_hook.is_none() {
+        // SAFETY: Installed on the active hook message-loop thread only while preview is visible.
+        match unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(ll_mouse_proc), None, 0) } {
+            Ok(h) => *mouse_hook = Some(h),
+            Err(err) => warn!(error = %err, "failed to install on-demand WH_MOUSE_LL hook"),
+        }
+    } else if !want
+        && let Some(h) = mouse_hook.take()
+    {
+        // SAFETY: Unhooks the mouse hook owned by this thread immediately when preview hides.
+        let _ = unsafe { UnhookWindowsHookEx(h) };
+    }
+}
+
 pub(super) fn start_keyboard_hook() -> Result<Option<Receiver<HookKey>>> {
     let (tx, rx) = mpsc::sync_channel::<HookKey>(64);
     if HOOK_SENDER.set(tx).is_err() {
@@ -96,7 +138,8 @@ pub(super) fn start_keyboard_hook() -> Result<Option<Receiver<HookKey>>> {
     std::thread::Builder::new()
         .name("glimpse-ll-hook".to_string())
         .spawn(|| {
-            // SAFETY: Installs lightweight WH_KEYBOARD_LL + WH_MOUSE_LL hooks on one shared Win32 message loop.
+            // SAFETY: Installs lightweight WH_KEYBOARD_LL on this message-loop thread;
+            // WH_MOUSE_LL is attached dynamically only while the preview overlay is visible.
             let kb_hook: HHOOK =
                 match unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_keyboard_proc), None, 0) }
                 {
@@ -106,23 +149,25 @@ pub(super) fn start_keyboard_hook() -> Result<Option<Receiver<HookKey>>> {
                         return;
                     }
                 };
-            let mouse_hook: Option<HHOOK> =
-                match unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(ll_mouse_proc), None, 0) } {
-                    Ok(h) => Some(h),
-                    Err(err) => {
-                        warn!(error = %err, "failed to install WH_MOUSE_LL hook");
-                        None
-                    }
-                };
+            let tid = unsafe { GetCurrentThreadId() };
+            HOOK_THREAD_ID.store(tid, Ordering::Release);
+
+            let mut mouse_hook: Option<HHOOK> = None;
+            sync_mouse_hook(&mut mouse_hook);
 
             let mut msg = MSG::default();
             while unsafe { GetMessageW(&mut msg, None, 0, 0) }.as_bool() {
+                if msg.hwnd.0.is_null() && msg.message == WM_TOGGLE_MOUSE_HOOK {
+                    sync_mouse_hook(&mut mouse_hook);
+                    continue;
+                }
                 unsafe {
                     let _ = TranslateMessage(&msg);
                     DispatchMessageW(&msg);
                 }
             }
 
+            HOOK_THREAD_ID.store(0, Ordering::Release);
             unsafe {
                 if let Some(mh) = mouse_hook {
                     let _ = UnhookWindowsHookEx(mh);

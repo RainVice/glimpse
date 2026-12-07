@@ -16,7 +16,6 @@ fn worker_decodes_reloads_and_exits_cleanly_on_shutdown() {
     fs::write(&sample, [0x00, 0x01, 0x02, 0xFF, b'G', b'L', b'M']).unwrap();
 
     let mut child = Command::new(env!("CARGO_BIN_EXE_glimpse-worker"))
-        .args(["--idle-secs", "15"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -61,27 +60,32 @@ fn worker_decodes_reloads_and_exits_cleanly_on_shutdown() {
 }
 
 #[test]
-fn worker_self_exits_after_idle_timeout() {
+fn worker_stays_resident_until_stdin_eof() {
     let mut child = Command::new(env!("CARGO_BIN_EXE_glimpse-worker"))
-        .args(["--idle-secs", "1"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
         .expect("spawn glimpse-worker");
 
-    // Keep stdin open so exit MUST happen via idle timeout (not EOF).
-    let _stdin = child.stdin.take().unwrap();
+    let stdin = child.stdin.take().unwrap();
+    std::thread::sleep(Duration::from_millis(250));
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "resident glimpse-worker must remain alive while stdin is open"
+    );
+
+    drop(stdin);
     let started = Instant::now();
     let status = loop {
         if let Some(st) = child.try_wait().unwrap() {
             break st;
         }
         assert!(
-            started.elapsed() < Duration::from_secs(6),
-            "glimpse-worker did not auto-exit after 1s idle timeout"
+            started.elapsed() < Duration::from_secs(5),
+            "glimpse-worker did not exit cleanly after stdin EOF"
         );
-        std::thread::sleep(Duration::from_millis(50));
+        std::thread::sleep(Duration::from_millis(25));
     };
     assert!(status.success());
 }
@@ -95,7 +99,6 @@ fn worker_returns_structured_error_detail_for_missing_file() {
     let _ = fs::remove_file(&missing);
 
     let mut child = Command::new(env!("CARGO_BIN_EXE_glimpse-worker"))
-        .args(["--idle-secs", "15"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())

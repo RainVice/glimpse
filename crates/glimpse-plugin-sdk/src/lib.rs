@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 pub use glimpse_core::{
     Align, CancelToken, CapabilityDecl, ChromeContributeRequest, ChromeContributeResponse,
-    ContextMenuItem, ContributorActionRequest, ContributorActionResponse, Decoder, DefaultCopy,
+    ContextMenuItem, ContributorActionRequest, ContributorActionResponse, DefaultCopy,
     DetectLanguageRequest, DetectLanguageResponse, Direction, EmbeddedTarget, EventTarget,
     FileProbe, FontAsset, GridCell, GridColumn, GridRow, HeaderItem, HighlightRequest,
     HighlightResponse, HostEffect, IconToken, ImageFormatKind, InlineSpan, InspectorExtractRequest,
@@ -19,7 +19,7 @@ pub use glimpse_core::{
     StatusItem, StyledSpan, SurfaceBinding, SurfaceStateSnapshot, SurfaceStyle, TabItem,
     TableAlignment, TargetMatchKind, TextSize, TextWeight, ThemePreference, UiNode, UiTone,
     VectorShape, VirtualTextContext, VirtualTextSnapshot, WebFrameSource, WidgetKind, cap,
-    format_bytes, format_epoch_utc, parse_svg_dimensions, parse_svg_viewbox, priority,
+    format_bytes, format_epoch_utc, parse_svg_dimensions, parse_svg_viewbox,
     resolve_local_asset_path, spans_plain_text,
 };
 
@@ -479,48 +479,55 @@ fn write_owned_bytes(bytes: Vec<u8>, out_ptr: *mut *mut u8, out_len: *mut usize)
     }
 }
 
+/// Raw C-ABI arguments forwarded from `glimpse_surface_create` into [`handle_surface_create`].
+pub struct SurfaceCreateRawArgs {
+    pub parent_handle: isize,
+    pub width: u32,
+    pub height: u32,
+    pub scale_x100: u32,
+    pub cfg_ptr: *const u8,
+    pub cfg_len: usize,
+    pub err_ptr: *mut *mut u8,
+    pub err_len: *mut usize,
+}
+
 /// Panic-safe C-ABI trampoline for `glimpse_surface_create`.
 ///
 /// # Safety
-/// `cfg_ptr` must point to `cfg_len` readable bytes (or be null if `cfg_len == 0`).
-/// `err_ptr` / `err_len` may be null or valid writable pointers.
-#[allow(clippy::too_many_arguments)]
-pub unsafe fn handle_surface_create<S, F>(
-    parent_handle: isize,
-    width: u32,
-    height: u32,
-    scale_x100: u32,
-    cfg_ptr: *const u8,
-    cfg_len: usize,
-    err_ptr: *mut *mut u8,
-    err_len: *mut usize,
-    factory: F,
-) -> *mut c_void
+/// `args.cfg_ptr` must point to `args.cfg_len` readable bytes (or be null if `args.cfg_len == 0`).
+/// `args.err_ptr` / `args.err_len` may be null or valid writable pointers.
+pub unsafe fn handle_surface_create<S, F>(args: SurfaceCreateRawArgs, factory: F) -> *mut c_void
 where
     S: NativeSurfaceInstance,
     F: FnOnce(isize, u32, u32, u32, &str) -> Result<S, String>,
 {
     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let cfg = if cfg_ptr.is_null() || cfg_len == 0 {
+        let cfg = if args.cfg_ptr.is_null() || args.cfg_len == 0 {
             ""
         } else {
-            let bytes = unsafe { slice::from_raw_parts(cfg_ptr, cfg_len) };
+            let bytes = unsafe { slice::from_raw_parts(args.cfg_ptr, args.cfg_len) };
             std::str::from_utf8(bytes).map_err(|e| format!("invalid UTF-8 surface config: {e}"))?
         };
-        factory(parent_handle, width, height, scale_x100, cfg)
+        factory(
+            args.parent_handle,
+            args.width,
+            args.height,
+            args.scale_x100,
+            cfg,
+        )
     }));
 
     match res {
         Ok(Ok(instance)) => Box::into_raw(Box::new(instance)) as *mut c_void,
         Ok(Err(msg)) => {
-            write_owned_bytes(msg.into_bytes(), err_ptr, err_len);
+            write_owned_bytes(msg.into_bytes(), args.err_ptr, args.err_len);
             std::ptr::null_mut()
         }
         Err(_) => {
             write_owned_bytes(
                 b"native surface panicked during create".to_vec(),
-                err_ptr,
-                err_len,
+                args.err_ptr,
+                args.err_len,
             );
             std::ptr::null_mut()
         }
@@ -653,14 +660,16 @@ macro_rules! export_native_surface {
         ) -> *mut ::std::ffi::c_void {
             unsafe {
                 $crate::handle_surface_create::<$surface_ty, _>(
-                    parent_handle,
-                    width,
-                    height,
-                    scale_x100,
-                    cfg_ptr,
-                    cfg_len,
-                    err_ptr,
-                    err_len,
+                    $crate::SurfaceCreateRawArgs {
+                        parent_handle,
+                        width,
+                        height,
+                        scale_x100,
+                        cfg_ptr,
+                        cfg_len,
+                        err_ptr,
+                        err_len,
+                    },
                     $factory,
                 )
             }
@@ -769,14 +778,16 @@ mod tests {
 
         let inst = unsafe {
             handle_surface_create(
-                0,
-                640,
-                360,
-                100,
-                cfg.as_ptr(),
-                cfg.len(),
-                &mut err_ptr,
-                &mut err_len,
+                SurfaceCreateRawArgs {
+                    parent_handle: 0,
+                    width: 640,
+                    height: 360,
+                    scale_x100: 100,
+                    cfg_ptr: cfg.as_ptr(),
+                    cfg_len: cfg.len(),
+                    err_ptr: &mut err_ptr,
+                    err_len: &mut err_len,
+                },
                 |_parent, w, h, _s, raw| {
                     let parsed: serde_json::Value =
                         serde_json::from_str(raw).map_err(|e| e.to_string())?;

@@ -3,7 +3,6 @@ resolver = "2"
 members = [
     "crates/glimpse-core",
     "crates/glimpse-ipc",
-    "crates/glimpse-decoders",
     "crates/glimpse-plugin",
     "crates/glimpse-plugin-sdk",
     "crates/glimpse-platform",
@@ -15,7 +14,7 @@ members = [
 ]
 
 [workspace.package]
-version = "1.0.0-alpha.10"
+version = "1.0.0-alpha.11"
 edition = "2024"
 rust-version = "1.92"
 license = "MIT OR Apache-2.0"
@@ -38,7 +37,6 @@ gpui-kit = { version = "0.12.0", default-features = false, features = ["gpui-fas
 
 # Microkernel plugin host & packaging
 libloading = "0.8"
-wasmi = "0.40"
 zip = { version = "9.9", default-features = false, features = ["deflate"] }
 
 # Native windowing & embedded WebView
@@ -71,7 +69,6 @@ windows-core = "0.61"
 # Internal crates
 glimpse-core = { path = "crates/glimpse-core" }
 glimpse-ipc = { path = "crates/glimpse-ipc" }
-glimpse-decoders = { path = "crates/glimpse-decoders" }
 glimpse-plugin = { path = "crates/glimpse-plugin" }
 glimpse-plugin-sdk = { path = "crates/glimpse-plugin-sdk" }
 glimpse-platform = { path = "crates/glimpse-platform" }

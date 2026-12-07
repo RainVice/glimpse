@@ -237,38 +237,31 @@ impl PageFlowState {
     }
 
     /// Computes new `(scroll_x, scroll_y)` after a zoom transition so the exact document point
-    /// under `(rel_x, rel_y)` inside the viewport stays locked under the mouse cursor.
-    #[allow(clippy::too_many_arguments)]
+    /// under `rel` (`(rel_x, rel_y)`) inside `viewport` (`(vp_w, vp_h)`) stays locked under the cursor.
     pub fn compute_anchored_scroll(
-        old_content_w: f32,
-        old_total_h: f32,
-        old_rects: &[(f32, f32, f32, f32)],
-        old_zoom_ratio: f32,
-        old_scroll_x: f32,
-        old_scroll_y: f32,
-        vp_w: f32,
-        vp_h: f32,
-        rel_x: f32,
-        rel_y: f32,
-        new_content_w: f32,
-        new_total_h: f32,
-        new_rects: &[(f32, f32, f32, f32)],
-        new_zoom_ratio: f32,
+        old: PageFlowLayoutSnapshot<'_>,
+        old_scroll: (f32, f32),
+        viewport: (f32, f32),
+        rel: (f32, f32),
+        new: PageFlowLayoutSnapshot<'_>,
     ) -> (f32, f32) {
-        let max_scroll_x = (new_content_w - vp_w).max(0.0);
-        let max_scroll_y = (new_total_h - vp_h).max(0.0);
+        let (old_scroll_x, old_scroll_y) = old_scroll;
+        let (vp_w, vp_h) = viewport;
+        let (rel_x, rel_y) = rel;
+        let max_scroll_x = (new.content_w - vp_w).max(0.0);
+        let max_scroll_y = (new.total_h - vp_h).max(0.0);
 
-        let old_v_pad = ((vp_h - old_total_h) * 0.5).max(0.0);
-        let new_v_pad = ((vp_h - new_total_h) * 0.5).max(0.0);
+        let old_v_pad = ((vp_h - old.total_h) * 0.5).max(0.0);
+        let new_v_pad = ((vp_h - new.total_h) * 0.5).max(0.0);
         let old_content_x = old_scroll_x.max(0.0) + rel_x;
         let old_content_y = old_scroll_y.max(0.0) + rel_y;
 
-        if old_rects.is_empty() || new_rects.len() != old_rects.len() {
-            let ratio = (new_zoom_ratio / old_zoom_ratio.max(0.01)).max(0.01);
-            let dx = old_content_x - old_content_w * 0.5;
-            let new_cx = new_content_w * 0.5 + dx * ratio;
-            let frac_y = (old_content_y / old_total_h.max(1.0)).clamp(0.0, 1.0);
-            let new_cy = frac_y * new_total_h;
+        if old.rects.is_empty() || new.rects.len() != old.rects.len() {
+            let ratio = (new.zoom_ratio / old.zoom_ratio.max(0.01)).max(0.01);
+            let dx = old_content_x - old.content_w * 0.5;
+            let new_cx = new.content_w * 0.5 + dx * ratio;
+            let frac_y = (old_content_y / old.total_h.max(1.0)).clamp(0.0, 1.0);
+            let new_cy = frac_y * new.total_h;
             return (
                 (new_cx - rel_x).clamp(0.0, max_scroll_x),
                 (new_cy - rel_y).clamp(0.0, max_scroll_y),
@@ -279,7 +272,7 @@ impl PageFlowState {
         // never introduce vertical drift while zooming in/out on later pages.
         let mut anchor_idx = 0usize;
         let mut best_dist = f32::MAX;
-        for (idx, &(top, _dw, _dh, row_h)) in old_rects.iter().enumerate() {
+        for (idx, &(top, _dw, _dh, row_h)) in old.rects.iter().enumerate() {
             let page_top = old_v_pad + top;
             let page_bottom = page_top + row_h;
             if old_content_y >= page_top && old_content_y <= page_bottom {
@@ -297,14 +290,14 @@ impl PageFlowState {
             }
         }
 
-        let (old_top, _, old_dh, _) = old_rects[anchor_idx];
-        let (new_top, _, new_dh, _) = new_rects[anchor_idx];
+        let (old_top, _, old_dh, _) = old.rects[anchor_idx];
+        let (new_top, _, new_dh, _) = new.rects[anchor_idx];
         let old_page_h = old_dh + PAGE_FLOW_SHEET_BORDER;
         let new_page_h = new_dh + PAGE_FLOW_SHEET_BORDER;
         let scale_ratio = if old_page_h > 0.5 {
             new_page_h / old_page_h
         } else {
-            (new_zoom_ratio / old_zoom_ratio.max(0.01)).max(0.01)
+            (new.zoom_ratio / old.zoom_ratio.max(0.01)).max(0.01)
         };
 
         let old_page_top = old_v_pad + old_top;
@@ -313,8 +306,8 @@ impl PageFlowState {
         let new_content_y = new_page_top + frac_y * new_page_h.max(1.0);
         let new_scroll_y = (new_content_y - rel_y).clamp(0.0, max_scroll_y);
 
-        let dx_from_center = old_content_x - old_content_w * 0.5;
-        let new_content_x = new_content_w * 0.5 + dx_from_center * scale_ratio;
+        let dx_from_center = old_content_x - old.content_w * 0.5;
+        let new_content_x = new.content_w * 0.5 + dx_from_center * scale_ratio;
         let new_scroll_x = (new_content_x - rel_x).clamp(0.0, max_scroll_x);
 
         (new_scroll_x, new_scroll_y)
@@ -377,6 +370,15 @@ impl PageFlowState {
     }
 }
 
+/// Snapshot of a `PageFlowState` layout before or after a zoom transition for cursor-anchored scrolling.
+#[derive(Clone, Copy)]
+pub struct PageFlowLayoutSnapshot<'a> {
+    pub content_w: f32,
+    pub total_h: f32,
+    pub rects: &'a [(f32, f32, f32, f32)],
+    pub zoom_ratio: f32,
+}
+
 pub type PageFlowZoomFn = Box<dyn Fn(isize, Point<Pixels>, &mut Window, &mut App) + 'static>;
 pub type PageFlowScrollFn = Box<dyn Fn(&mut Window, &mut App) + 'static>;
 pub type PageFlowMouseDownFn = Box<dyn Fn(Point<Pixels>, usize, &mut Window, &mut App) + 'static>;
@@ -391,20 +393,24 @@ pub struct PageFlowCallbacks {
     pub on_mouse_up: PageFlowMouseUpFn,
 }
 
+/// Properties for rendering a [`UiNode::PageFlow`](glimpse_core::UiNode::PageFlow) viewport.
+pub struct PageFlowProps<'a> {
+    pub id: &'a str,
+    pub pages: &'a [PageFlowItem],
+    pub state: &'a PageFlowState,
+    pub empty_message: Option<&'a str>,
+    pub active_match_idx: Option<usize>,
+}
+
 /// Renders a generic `UiNode::PageFlow` document viewport natively in GPUI:
 /// - True horizontal centering for all pages and dual-page spreads (plus vertical centering for single-page docs)
 /// - Crisp paper sheet elevation on a subtle recessed canvas
 /// - Exact 2D cursor-anchored `Ctrl + Wheel` zoom & smooth mouse drag-to-pan (NO modal lightbox!)
 /// - Bidirectional scroll & active-highlight sync with an optional sidebar thumbnail list
-#[allow(clippy::too_many_arguments)]
 pub fn render_page_flow<'a, FResolve>(
-    id: &str,
-    pages: &[PageFlowItem],
-    state: &PageFlowState,
-    empty_message: Option<&str>,
+    props: PageFlowProps<'_>,
     scroll_handle: &ScrollHandle,
     search: &SearchMatcher,
-    active_match_idx: Option<usize>,
     resolve_surface: FResolve,
     callbacks: PageFlowCallbacks,
     cx: &App,
@@ -412,6 +418,13 @@ pub fn render_page_flow<'a, FResolve>(
 where
     FResolve: Fn(&PageFlowItem) -> Option<PreparedMediaSurface<'a>>,
 {
+    let PageFlowProps {
+        id,
+        pages,
+        state,
+        empty_message,
+        active_match_idx,
+    } = props;
     let muted = cx.theme().muted_foreground;
     let is_dark = cx.theme().background.l < 0.5;
     let canvas_bg = if is_dark {
@@ -645,7 +658,9 @@ mod tests {
     use glimpse_core::PageFitMode;
     use gpui_kit::{point, px};
 
-    use super::{PAGE_FLOW_PAD_Y, PAGE_FLOW_SHEET_BORDER, PageFlowState};
+    use super::{
+        PAGE_FLOW_PAD_Y, PAGE_FLOW_SHEET_BORDER, PageFlowLayoutSnapshot, PageFlowState,
+    };
 
     #[test]
     fn anchored_zoom_keeps_cursor_pixel_locked_in_2d() {
@@ -668,20 +683,21 @@ mod tests {
         let new_ratio = flow.effective_zoom_ratio();
 
         let (new_sx, new_sy) = PageFlowState::compute_anchored_scroll(
-            old_cw,
-            old_th,
-            &old_rects,
-            old_ratio,
-            old_scroll_x,
-            old_scroll_y,
-            vp_w,
-            vp_h,
-            rel_x,
-            rel_y,
-            new_cw,
-            new_th,
-            &flow.layout_rects,
-            new_ratio,
+            PageFlowLayoutSnapshot {
+                content_w: old_cw,
+                total_h: old_th,
+                rects: &old_rects,
+                zoom_ratio: old_ratio,
+            },
+            (old_scroll_x, old_scroll_y),
+            (vp_w, vp_h),
+            (rel_x, rel_y),
+            PageFlowLayoutSnapshot {
+                content_w: new_cw,
+                total_h: new_th,
+                rects: &flow.layout_rects,
+                zoom_ratio: new_ratio,
+            },
         );
 
         // Verify the page-relative Y coordinate under rel_y matches before and after zoom.

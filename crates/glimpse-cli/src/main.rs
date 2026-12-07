@@ -5,7 +5,6 @@ use clap::Parser;
 use glimpse_core::{
     CancelToken, PluginManagerTab, RequestId, absolutize_path, format_bytes, resolve_sibling_binary,
 };
-use glimpse_decoders::core_registry;
 use glimpse_ipc::{
     DaemonCommand, daemon_endpoint, manager_endpoint, send_message, viewer_endpoint,
 };
@@ -123,7 +122,6 @@ fn main() -> Result<()> {
     }
 
     if cli.probe {
-        let registry = core_registry();
         let plugins = PluginRegistry::load_default();
         let host = PluginHost::new();
 
@@ -131,7 +129,6 @@ fn main() -> Result<()> {
             let cancel = CancelToken::new();
             let (probe, view) = plugins.open_with_fallback(
                 &host,
-                &registry,
                 path,
                 3,
                 &glimpse_core::RenderContext::default(),

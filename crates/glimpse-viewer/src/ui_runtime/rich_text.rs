@@ -148,40 +148,39 @@ pub fn apply_text_size(el: Div, size: TextSize) -> Div {
 
 /// Optional editorial typography & spacing parameters for [`render_rich_text`].
 #[derive(Debug, Clone, Copy, Default)]
-pub struct RichTextStyleOpts {
+pub struct RichTextStyleOpts<'a> {
     pub quote_bar: bool,
     pub indent_level: u8,
+    pub prefix: Option<&'a str>,
     pub checked: Option<bool>,
     pub monospace: bool,
     pub margin_top: Option<f32>,
     pub margin_bottom: Option<f32>,
     pub line_height: Option<f32>,
     pub bottom_divider: bool,
+    pub is_active_match: bool,
 }
 
 /// Renders a generic `UiNode::RichText` block natively in GPUI with full drag selection,
 /// clickable links, optional flush editorial quote rule, monospace code support, and checkboxes.
-#[allow(clippy::too_many_arguments)]
 pub fn render_rich_text(
     spans: &[InlineSpan],
     size: TextSize,
-    opts: RichTextStyleOpts,
-    prefix: Option<&str>,
+    opts: RichTextStyleOpts<'_>,
     search: &SearchMatcher,
-    is_active_match: bool,
-    selection_handle: Option<TextSelectionHandle>,
-    doc_order: u64,
+    selection: Option<(TextSelectionHandle, u64)>,
     on_open_url: Option<OpenUrlFn>,
     cx: &App,
 ) -> AnyElement {
-    let (plain, highlights, links) = build_inline_spans(spans, search, is_active_match, cx);
+    let prefix = opts.prefix;
+    let (plain, highlights, links) = build_inline_spans(spans, search, opts.is_active_match, cx);
     let display_text = if plain.is_empty() {
         " ".to_string()
     } else {
         plain
     };
 
-    let text_el: AnyElement = if let Some(handle) = selection_handle {
+    let text_el: AnyElement = if let Some((handle, doc_order)) = selection {
         let mut sel = SelectableText::new(handle, display_text, highlights, doc_order);
         if !links.is_empty()
             && let Some(open_url) = on_open_url

@@ -377,13 +377,6 @@ pub enum HostEffect {
     InstallPluginPackage {
         path: String,
     },
-    OpenEmbeddedPreview {
-        slot_id: String,
-        target: EmbeddedTarget,
-    },
-    CloseEmbeddedPreview {
-        slot_id: String,
-    },
     ScrollListTo {
         list_id: String,
         index: usize,
@@ -396,9 +389,6 @@ pub enum HostEffect {
         media_id: String,
     },
     MediaRotateCw {
-        media_id: String,
-    },
-    MediaRotateCcw {
         media_id: String,
     },
     MediaFlipH {
@@ -433,7 +423,7 @@ pub enum HostEffect {
         script: String,
     },
     /// Sends an opaque command to an active [`UiNode::NativeSurface`] instance.
-    /// When triggered from a valued control (`Slider`, `Toggle`, `Select`), any `{{value}}`
+    /// When triggered from a valued control (`Slider`, `Select`), any `{{value}}`
     /// placeholder in `payload` (or `None` payload) is substituted with the control's new value.
     SurfaceCommand {
         surface_id: String,
@@ -448,10 +438,6 @@ pub enum HostEffect {
     },
     ToggleWordWrap,
     ToggleMinimap,
-    OpenGoToLine,
-    AdjustTextZoom {
-        delta: i8,
-    },
     Toast {
         message: String,
     },
@@ -473,7 +459,7 @@ pub enum SaveSource {
     Text { content: String },
 }
 
-/// Generic live-state binding connecting a host UI control (`Slider`, `Toggle`, `Select`,
+/// Generic live-state binding connecting a host UI control (`Slider`, `Select`,
 /// `DynamicText`, `Button`) to keys returned by [`UiNode::NativeSurface`] polling.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SurfaceBinding {
@@ -660,8 +646,6 @@ pub enum HeaderItem {
     Button {
         id: String,
         icon: Option<IconToken>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        custom_svg: Option<String>,
         label: Option<String>,
         tooltip: Option<String>,
         active: bool,
@@ -705,7 +689,29 @@ pub enum HeaderItem {
         binding: Option<SurfaceBinding>,
         on_change: EventTarget,
     },
-    Divider,
+}
+
+impl HeaderItem {
+    /// Creates an icon-only header toolbar button with tooltip, active state, and target action.
+    pub fn icon_btn(
+        id: impl Into<String>,
+        icon: IconToken,
+        tooltip: impl Into<String>,
+        active: bool,
+        action: EventTarget,
+    ) -> Self {
+        Self::Button {
+            id: id.into(),
+            icon: Some(icon),
+            label: None,
+            tooltip: Some(tooltip.into()),
+            active,
+            primary: false,
+            disabled: false,
+            binding: None,
+            action,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -1124,8 +1130,6 @@ pub enum UiNode {
         id: String,
         label: Option<String>,
         icon: Option<IconToken>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        custom_svg: Option<String>,
         tooltip: Option<String>,
         primary: bool,
         active: bool,
@@ -1169,17 +1173,6 @@ pub enum UiNode {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         on_commit: Option<Box<EventTarget>>,
     },
-    Toggle {
-        id: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        label: Option<String>,
-        checked: bool,
-        #[serde(default)]
-        disabled: bool,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        binding: Option<SurfaceBinding>,
-        on_change: EventTarget,
-    },
     Select {
         id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1209,12 +1202,6 @@ pub enum UiNode {
     },
     Icon {
         icon: IconToken,
-        size: f32,
-        tone: UiTone,
-    },
-    /// Plugin-supplied inline `<svg>` icon (max 8 KiB, `<script>` stripped/rejected, tinted by `tone`).
-    SvgIcon {
-        svg: String,
         size: f32,
         tone: UiTone,
     },
@@ -1264,6 +1251,70 @@ pub enum UiNode {
 }
 
 impl UiNode {
+    pub fn row(gap: f32, children: Vec<UiNode>) -> Self {
+        Self::Stack {
+            direction: Direction::Row,
+            gap,
+            padding: 0.0,
+            align: Align::Center,
+            justify: Justify::Start,
+            surface: SurfaceStyle::None,
+            border: false,
+            rounded: false,
+            fill: false,
+            max_width: None,
+            children,
+        }
+    }
+
+    pub fn col(gap: f32, children: Vec<UiNode>) -> Self {
+        Self::Stack {
+            direction: Direction::Column,
+            gap,
+            padding: 0.0,
+            align: Align::Stretch,
+            justify: Justify::Start,
+            surface: SurfaceStyle::None,
+            border: false,
+            rounded: false,
+            fill: false,
+            max_width: None,
+            children,
+        }
+    }
+
+    pub fn card(padding: f32, gap: f32, children: Vec<UiNode>) -> Self {
+        Self::Stack {
+            direction: Direction::Column,
+            gap,
+            padding,
+            align: Align::Stretch,
+            justify: Justify::Start,
+            surface: SurfaceStyle::Card,
+            border: true,
+            rounded: true,
+            fill: false,
+            max_width: None,
+            children,
+        }
+    }
+
+    pub fn rich_para(spans: Vec<InlineSpan>) -> Self {
+        Self::RichText {
+            spans,
+            size: TextSize::Md,
+            quote_bar: false,
+            indent_level: 0,
+            prefix: None,
+            checked: None,
+            monospace: false,
+            margin_top: 0.0,
+            margin_bottom: 6.0,
+            line_height: Some(1.66),
+            bottom_divider: false,
+        }
+    }
+
     pub fn text(text: impl Into<String>) -> Self {
         Self::Text {
             text: text.into(),
@@ -1450,7 +1501,7 @@ pub struct PluginView {
     pub plugin_id: String,
     pub title_icon: Option<IconToken>,
     /// Opaque plugin-owned state string echoed back on `Dispatch` events so plugins stay stateless
-    /// across worker restarts and WASM invocations.
+    /// across worker restarts.
     pub session_state: Option<String>,
     pub header_items: Vec<HeaderItem>,
     pub status_items: Vec<StatusItem>,
@@ -1563,7 +1614,6 @@ pub fn build_hex_fallback_view(probe: &FileProbe, cancel: &CancelToken) -> Resul
                 id: "fallback-find-folder-plugin".to_string(),
                 label: Some(find_plugin_label),
                 icon: Some(IconToken::Package),
-                custom_svg: None,
                 tooltip: None,
                 primary: true,
                 active: false,
@@ -1682,7 +1732,6 @@ pub fn build_hex_fallback_view(probe: &FileProbe, cancel: &CancelToken) -> Resul
     view.header_items.push(HeaderItem::Button {
         id: "fallback-find-plugin".to_string(),
         icon: Some(IconToken::Package),
-        custom_svg: None,
         label: Some(btn_label),
         tooltip: None,
         active: false,
@@ -1709,6 +1758,27 @@ pub fn build_hex_fallback_view(probe: &FileProbe, cancel: &CancelToken) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn routes_binary_and_directory_to_hex_fallback_views() {
+        let dir = std::env::temp_dir().join(format!("glimpse-hex-fb-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let bin_path = dir.join("blob.bin");
+        std::fs::write(&bin_path, [0x00u8, 0xFF, 0x10, 0x41, 0x42, 0x43]).unwrap();
+
+        let bin_probe = FileProbe::from_path(&bin_path).unwrap();
+        let bin_view = build_hex_fallback_view(&bin_probe, &CancelToken::new()).unwrap();
+        assert_eq!(bin_view.plugin_id, "builtin.hex_fallback");
+        assert!(matches!(bin_view.body, UiNode::VirtualText { .. }));
+
+        let dir_probe = FileProbe::from_path(&dir).unwrap();
+        let dir_view = build_hex_fallback_view(&dir_probe, &CancelToken::new()).unwrap();
+        assert_eq!(dir_view.plugin_id, "builtin.hex_fallback");
+        assert!(matches!(dir_view.body, UiNode::Stack { .. }));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn detaches_and_reattaches_blobs_cleanly() {

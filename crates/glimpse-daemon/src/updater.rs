@@ -156,7 +156,6 @@ fn refresh_local_plugins(state: &Mutex<UpdateState>) {
         }
         native_platform().update_tray_state(guard.to_badge());
     }
-    native_platform().trim_working_set();
 }
 
 fn run_check(state: &Mutex<UpdateState>, manual: bool) {
@@ -309,7 +308,6 @@ fn run_check(state: &Mutex<UpdateState>, manual: bool) {
     if let Some((title, body, action)) = notification {
         native_platform().show_tray_notification(&title, &body, action);
     }
-    native_platform().trim_working_set();
 }
 
 fn perform_app_update(state: &Mutex<UpdateState>) {
@@ -351,7 +349,6 @@ fn perform_app_update(state: &Mutex<UpdateState>) {
             TrayNotificationAction::None,
         );
     }
-    native_platform().trim_working_set();
 }
 
 fn launch_app_update(

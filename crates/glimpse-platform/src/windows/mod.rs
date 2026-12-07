@@ -9,11 +9,12 @@ use std::{path::Path, process::Command, sync::mpsc::Receiver};
 use anyhow::{Result, bail};
 use glimpse_core::configure_no_window;
 use windows::Win32::{
-    Foundation::HANDLE,
+    Foundation::CloseHandle,
     System::{
-        Memory::{GetProcessHeaps, HEAP_FLAGS, HeapCompact},
-        ProcessStatus::K32EmptyWorkingSet,
-        Threading::{GetCurrentProcess, SetProcessWorkingSetSize},
+        ProcessStatus::{
+            K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
+        },
+        Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION},
     },
     UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL},
 };
@@ -40,31 +41,26 @@ impl PlatformBridge for WindowsPlatform {
         hooks::start_foreground_watcher()
     }
 
-    fn trim_working_set(&self) {
-        // SAFETY: Compact all process heaps so deallocated Rust/CRT/D2D/DirectWrite segments are
-        // decommitted back to the OS, then trim standby pages from the process working set while
-        // keeping the hidden window and GPU device warm for instant (<15ms) reopen.
+    fn process_private_bytes(&self, pid: u32) -> Option<u64> {
+        if pid == 0 {
+            return None;
+        }
+        // SAFETY: Opens a limited query-only handle to our child worker process and reads its
+        // commit/private byte counter before closing the handle.
         unsafe {
-            let mut stack_heaps = [HANDLE::default(); 32];
-            let count = GetProcessHeaps(&mut stack_heaps) as usize;
-            if count > 0 && count <= stack_heaps.len() {
-                for &heap in &stack_heaps[..count] {
-                    if !heap.is_invalid() {
-                        let _ = HeapCompact(heap, HEAP_FLAGS(0));
-                    }
-                }
-            } else if count > stack_heaps.len() {
-                let mut dyn_heaps = vec![HANDLE::default(); count];
-                let filled = (GetProcessHeaps(&mut dyn_heaps) as usize).min(dyn_heaps.len());
-                for &heap in &dyn_heaps[..filled] {
-                    if !heap.is_invalid() {
-                        let _ = HeapCompact(heap, HEAP_FLAGS(0));
-                    }
-                }
-            }
-            let proc = GetCurrentProcess();
-            let _ = SetProcessWorkingSetSize(proc, usize::MAX, usize::MAX);
-            let _ = K32EmptyWorkingSet(proc);
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+            let mut counters = PROCESS_MEMORY_COUNTERS_EX {
+                cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32,
+                ..Default::default()
+            };
+            let ok = K32GetProcessMemoryInfo(
+                handle,
+                (&raw mut counters).cast::<PROCESS_MEMORY_COUNTERS>(),
+                counters.cb,
+            )
+            .as_bool();
+            let _ = CloseHandle(handle);
+            ok.then_some(counters.PrivateUsage as u64)
         }
     }
 
@@ -120,6 +116,10 @@ impl PlatformBridge for WindowsPlatform {
         hooks::set_global_preview_hotkey(spec);
     }
 
+    fn set_mouse_follow_enabled(&self, enabled: bool) {
+        hooks::set_mouse_follow_enabled(enabled);
+    }
+
     fn run_tray_loop(&self, on_command: Box<dyn Fn(TrayCommand) + Send + 'static>) -> Result<bool> {
         tray::run_tray_loop(on_command)
     }
@@ -157,6 +157,10 @@ impl PlatformBridge for WindowsPlatform {
         overlay::hide_overlay(raw_handle);
     }
 
+    fn toggle_maximize_window(&self, raw_handle: isize) -> bool {
+        overlay::toggle_maximize_window(raw_handle)
+    }
+
     fn configure_floating_overlay_hidden(
         &self,
         raw_handle: isize,
@@ -166,16 +170,12 @@ impl PlatformBridge for WindowsPlatform {
         overlay::configure_floating_overlay_hidden(raw_handle, topmost, initial_rect);
     }
 
-    fn show_overlay_prepare_transparent(&self, raw_handle: isize, topmost: bool) {
-        overlay::show_overlay_prepare_transparent(raw_handle, topmost);
+    fn show_overlay_prepare_cloaked(&self, raw_handle: isize, topmost: bool) {
+        overlay::show_overlay_prepare_cloaked(raw_handle, topmost);
     }
 
-    fn reveal_overlay_opaque(&self, raw_handle: isize) {
-        overlay::reveal_overlay_opaque(raw_handle);
-    }
-
-    fn hide_overlay_prepare(&self, raw_handle: isize) {
-        overlay::hide_overlay_prepare(raw_handle);
+    fn reveal_overlay(&self, raw_handle: isize) {
+        overlay::reveal_overlay(raw_handle);
     }
 
     fn hide_overlay(&self, raw_handle: isize) {
