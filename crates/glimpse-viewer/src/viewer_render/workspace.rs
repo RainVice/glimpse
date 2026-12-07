@@ -361,7 +361,11 @@ impl GlimpseViewer {
         bar.into_any_element()
     }
 
-    pub(super) fn render_main_workspace(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn render_main_workspace(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let s = self.locale.strings();
         let muted = cx.theme().muted_foreground;
 
@@ -1064,4 +1068,3 @@ fn render_embedded_slot_islands_at(
 
     (sb_pane, body_el)
 }
-

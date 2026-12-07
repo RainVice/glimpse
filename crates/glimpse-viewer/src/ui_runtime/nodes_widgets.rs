@@ -331,9 +331,7 @@ pub(super) fn render_page_flow_node(node: &UiNode, env: &UiRenderEnv<'_>, cx: &A
         env.search,
         |page| resolve_media_surface(&page.id, &page.source, env).0,
         PageFlowCallbacks {
-            on_wheel_zoom: Box::new(move |dir, pos, w, cx| {
-                cb_zoom(fid_z.clone(), dir, pos, w, cx)
-            }),
+            on_wheel_zoom: Box::new(move |dir, pos, w, cx| cb_zoom(fid_z.clone(), dir, pos, w, cx)),
             on_scroll_activity: Box::new(move |w, cx| cb_scroll(w, cx)),
             on_mouse_down: Box::new(move |pos, clicks, w, cx| {
                 cb_down(fid_d.clone(), pos, clicks, w, cx)
@@ -453,8 +451,9 @@ pub(super) fn render_slider_node(node: &UiNode, env: &UiRenderEnv<'_>, cx: &App)
     };
     let drag_val = env.surface.slider_drags.get(id).copied();
     let live_max = resolve_bound_max(&env.surface.surface_states, binding.as_ref(), *max);
-    let live_val = drag_val
-        .unwrap_or_else(|| resolve_bound_f64(&env.surface.surface_states, binding.as_ref(), *value));
+    let live_val = drag_val.unwrap_or_else(|| {
+        resolve_bound_f64(&env.surface.surface_states, binding.as_ref(), *value)
+    });
     let bounds_cell = env
         .surface
         .slider_bounds
@@ -497,7 +496,8 @@ pub(super) fn render_select_node(node: &UiNode, env: &UiRenderEnv<'_>, cx: &App)
     else {
         unreachable!();
     };
-    let live_selected = resolve_bound_string(&env.surface.surface_states, binding.as_ref(), selected);
+    let live_selected =
+        resolve_bound_string(&env.surface.surface_states, binding.as_ref(), selected);
     let live_opts = resolve_bound_options(&env.surface.surface_states, binding.as_ref(), options);
     let is_open = env.surface.open_select_id.as_deref() == Some(id.as_str());
     render_select(

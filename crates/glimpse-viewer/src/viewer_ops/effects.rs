@@ -576,7 +576,6 @@ impl GlimpseViewer {
         cx.notify();
     }
 
-
     /// Activates the declarative `fallback` subtree of a failed `UiNode::NativeSurface` (e.g.
     /// wiring its nested `UiNode::WebFrame` strictly after native surface initialization fails).
     pub fn activate_surface_fallback(&mut self, target: SurfaceTarget, surface_id: &str) {
@@ -673,5 +672,4 @@ impl GlimpseViewer {
             }
         }
     }
-
 }

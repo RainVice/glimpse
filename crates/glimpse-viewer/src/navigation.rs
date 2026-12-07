@@ -1,7 +1,4 @@
-use std::{
-    path::Path,
-    time::Duration,
-};
+use std::{path::Path, time::Duration};
 
 use glimpse_core::{DefaultCopy, GridCell, UiNode, spans_plain_text};
 use glimpse_platform::{PlatformBridge, native_platform};

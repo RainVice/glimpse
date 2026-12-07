@@ -175,5 +175,4 @@ impl GlimpseViewer {
 
         bar.into_any_element()
     }
-
 }

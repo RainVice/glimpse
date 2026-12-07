@@ -23,7 +23,11 @@ use crate::{
 use super::{CategoryFilter, DisplayPluginRow, MutationKind, PluginManagerWindow};
 
 impl PluginManagerWindow {
-    pub(super) fn render_sidebar(&self, rows: &[DisplayPluginRow], cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn render_sidebar(
+        &self,
+        rows: &[DisplayPluginRow],
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let s = self.locale.strings();
         let fg = cx.theme().foreground;
         let muted = cx.theme().muted_foreground;

@@ -309,8 +309,8 @@ pub(super) fn focus_standard_window(raw_handle: isize) {
         use windows::Win32::{
             System::Threading::{AttachThreadInput, GetCurrentThreadId},
             UI::WindowsAndMessaging::{
-                BringWindowToTop, GetForegroundWindow, GetWindowThreadProcessId, IsIconic,
-                SW_SHOW, SetForegroundWindow,
+                BringWindowToTop, GetForegroundWindow, GetWindowThreadProcessId, IsIconic, SW_SHOW,
+                SetForegroundWindow,
             },
         };
 

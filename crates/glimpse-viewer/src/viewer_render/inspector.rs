@@ -423,5 +423,4 @@ impl GlimpseViewer {
             )
             .into_any_element()
     }
-
 }

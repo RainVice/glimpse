@@ -592,7 +592,6 @@ impl GlimpseViewer {
             });
         }
     }
-
 }
 
 // ── Generic `UiNode` Tree Walkers (100% Format-Blind) ───────────────────────────────────────────
@@ -691,7 +690,9 @@ impl SurfaceCollector<'_> {
             } => {
                 if *interactive {
                     self.surface.media_stages.entry(id.clone()).or_default();
-                    self.surface.media_sources.insert(id.clone(), source.clone());
+                    self.surface
+                        .media_sources
+                        .insert(id.clone(), source.clone());
                     if self.default_checkerboard {
                         self.surface
                             .media_checkerboards
@@ -736,9 +737,12 @@ impl SurfaceCollector<'_> {
                         .entry(thumb_id.clone())
                         .or_insert(0);
                 }
-                self.surface.page_flows.entry(id.clone()).or_insert_with(|| {
-                    PageFlowState::new(*default_fit, sync_thumb_list_id.clone(), dims)
-                });
+                self.surface
+                    .page_flows
+                    .entry(id.clone())
+                    .or_insert_with(|| {
+                        PageFlowState::new(*default_fit, sync_thumb_list_id.clone(), dims)
+                    });
             }
             UiNode::Slider { id, .. } => {
                 self.surface
@@ -919,7 +923,6 @@ fn prepare_media_source(
     }
 }
 
-
 pub(super) fn find_virtual_text_by_id<'a>(
     node: &'a UiNode,
     target_id: &str,
@@ -955,7 +958,10 @@ pub(super) fn find_virtual_text_hl_by_id<'a>(
     })
 }
 
-pub(super) fn find_media_dims(node: &UiNode, target_id: &str) -> Option<(Option<u32>, Option<u32>)> {
+pub(super) fn find_media_dims(
+    node: &UiNode,
+    target_id: &str,
+) -> Option<(Option<u32>, Option<u32>)> {
     node.find_map(&mut |n| match n {
         UiNode::MediaStage {
             id, width, height, ..

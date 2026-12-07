@@ -331,7 +331,10 @@ mod unsupported {
             }
         }
         if let Some(anon) = rss_anon_kb {
-            Some(anon.saturating_add(vm_swap_kb.unwrap_or(0)).saturating_mul(1024))
+            Some(
+                anon.saturating_add(vm_swap_kb.unwrap_or(0))
+                    .saturating_mul(1024),
+            )
         } else {
             vm_rss_kb.map(|rss| rss.saturating_mul(1024))
         }
@@ -357,7 +360,8 @@ mod tests {
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     #[test]
     fn parses_linux_proc_status_private_bytes() {
-        let sample = "Name:\tglimpse-worker\nVmRSS:\t24576 kB\nRssAnon:\t16384 kB\nVmSwap:\t1024 kB\n";
+        let sample =
+            "Name:\tglimpse-worker\nVmRSS:\t24576 kB\nRssAnon:\t16384 kB\nVmSwap:\t1024 kB\n";
         assert_eq!(
             unsupported::parse_linux_proc_status_private_bytes(sample),
             Some((16384 + 1024) * 1024)
@@ -366,6 +370,10 @@ mod tests {
             unsupported::parse_linux_proc_status_private_bytes("VmRSS:\t8192 kB\n"),
             Some(8192 * 1024)
         );
-        assert!(native_platform().process_private_bytes(std::process::id()).is_some());
+        assert!(
+            native_platform()
+                .process_private_bytes(std::process::id())
+                .is_some()
+        );
     }
 }

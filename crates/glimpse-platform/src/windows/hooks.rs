@@ -121,9 +121,7 @@ fn sync_mouse_hook(mouse_hook: &mut Option<HHOOK>) {
             Ok(h) => *mouse_hook = Some(h),
             Err(err) => warn!(error = %err, "failed to install on-demand WH_MOUSE_LL hook"),
         }
-    } else if !want
-        && let Some(h) = mouse_hook.take()
-    {
+    } else if !want && let Some(h) = mouse_hook.take() {
         // SAFETY: Unhooks the mouse hook owned by this thread immediately when preview hides.
         let _ = unsafe { UnhookWindowsHookEx(h) };
     }

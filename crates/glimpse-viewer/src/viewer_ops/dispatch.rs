@@ -61,7 +61,6 @@ impl GlimpseViewer {
         }
     }
 
-
     pub(super) fn dispatch_plugin_event(
         &mut self,
         target: SurfaceTarget,
@@ -336,5 +335,4 @@ impl GlimpseViewer {
         })
         .detach();
     }
-
 }

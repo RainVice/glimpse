@@ -240,7 +240,6 @@ impl GlimpseViewer {
         }
     }
 
-
     pub fn media_dims_for(&self, target: SurfaceTarget, media_id: &str) -> (u32, u32) {
         if let Some(v) = self.view_for(target)
             && let Some((w, h)) = find_media_dims(&v.body, media_id)
@@ -324,7 +323,6 @@ impl GlimpseViewer {
         }
     }
 
-
     pub fn preload_neighbors(&self, _cx: &Context<Self>) {
         if self.paths.len() <= 1 {
             return;
@@ -403,7 +401,6 @@ pub fn reveal_in_folder(path: &Path) {
         }
     }
 }
-
 
 /// Builds the host Basic Info inspector fields once per file load so 60fps renders do zero disk IO.
 pub fn build_host_basic_fields(path: &Path) -> Vec<InspectorField> {

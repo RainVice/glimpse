@@ -37,7 +37,6 @@ impl GlimpseViewer {
         cx.notify();
     }
 
-
     /// Synchronizes all active `UiNode::PageFlow` layouts and linked sidebar thumbnails right before rendering.
     pub fn sync_page_flows(&mut self, window: &Window) {
         let win = window.viewport_size();
@@ -387,7 +386,6 @@ impl GlimpseViewer {
         self.mark_scroll_activity();
         cx.notify();
     }
-
 }
 
 enum PageFlowZoomTarget {
@@ -395,4 +393,3 @@ enum PageFlowZoomTarget {
     Step(isize),
     Exact(f32),
 }
-

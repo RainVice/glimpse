@@ -186,13 +186,7 @@ pub(super) fn render_split_node(node: &UiNode, env: &UiRenderEnv<'_>, cx: &App) 
     let start_resize = Rc::clone(&env.callbacks.on_start_resize);
     render_island_workspace(
         vec![
-            IslandPane::left_sidebar(
-                id.clone(),
-                width,
-                *min_left_width,
-                *max_left_width,
-                left_el,
-            ),
+            IslandPane::left_sidebar(id.clone(), width, *min_left_width, *max_left_width, left_el),
             IslandPane::center(format!("{id}-right"), right_el),
         ],
         env.active_resize.map(|r| r.pane_id.as_str()),

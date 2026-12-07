@@ -658,9 +658,7 @@ mod tests {
     use glimpse_core::PageFitMode;
     use gpui_kit::{point, px};
 
-    use super::{
-        PAGE_FLOW_PAD_Y, PAGE_FLOW_SHEET_BORDER, PageFlowLayoutSnapshot, PageFlowState,
-    };
+    use super::{PAGE_FLOW_PAD_Y, PAGE_FLOW_SHEET_BORDER, PageFlowLayoutSnapshot, PageFlowState};
 
     #[test]
     fn anchored_zoom_keeps_cursor_pixel_locked_in_2d() {

@@ -7,9 +7,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use glimpse_core::{
-    CacheKey, EmbeddedTarget, EventTarget, PluginView, PreviewErrorInfo, UiNode,
-};
+use glimpse_core::{CacheKey, EmbeddedTarget, EventTarget, PluginView, PreviewErrorInfo, UiNode};
 use gpui_kit::{base::TextSelection, *};
 
 use crate::{
@@ -487,7 +485,6 @@ impl GlimpseViewer {
         })
         .detach();
     }
-
 }
 
 fn find_embedded_preview(node: &UiNode) -> Option<EmbeddedSlotSpec> {
