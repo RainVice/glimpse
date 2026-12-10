@@ -23,8 +23,8 @@ use gpui_kit::{
 use crate::{
     native_surface::ActiveNativeSurface,
     state::{
-        ActiveWebFrame, GlimpseViewer, MAX_VIEWPORT_HL_CACHE_ENTRIES, SurfaceTarget,
-        ViewSurfaceState, ViewportHighlightResult, VirtualTextSurface,
+        ActiveWebFrame, GlimpseViewer, LightboxMedia, LightboxState, MAX_VIEWPORT_HL_CACHE_ENTRIES,
+        SurfaceTarget, ViewSurfaceState, ViewportHighlightResult, VirtualTextSurface,
     },
     ui_runtime::{
         media_stage::{
@@ -200,8 +200,79 @@ impl GlimpseViewer {
     pub fn ensure_media_surfaces_prepared(&mut self, window: &mut Window, cx: &App) {
         let scale_factor = window.scale_factor().max(1.0);
         Self::prepare_surface_media(&mut self.surface, scale_factor, window, cx);
+        if let Some(lb) = self.surface.lightbox.as_mut() {
+            Self::prepare_lightbox_media(lb, scale_factor, window, cx);
+        }
         for emb in &mut self.embedded_stack {
             Self::prepare_surface_media(&mut emb.surface, scale_factor, window, cx);
+        }
+    }
+
+    fn prepare_lightbox_media(
+        lb: &mut LightboxState,
+        scale_factor: f32,
+        window: &mut Window,
+        cx: &App,
+    ) {
+        let tf = lb.transform;
+        let code = tf.canonical_code();
+        match &mut lb.media {
+            LightboxMedia::Svg {
+                raw_bytes,
+                parsed,
+                rendered,
+            } => {
+                if parsed.as_ref().is_none_or(|(_, c)| *c != code) {
+                    let transformed = wrap_transformed_svg(raw_bytes, tf);
+                    if let Ok(tree) = cx.svg_renderer().parse_svg(&transformed) {
+                        *parsed = Some((Arc::new(tree), code));
+                    }
+                }
+                let Some((tree, parsed_code)) = parsed.as_ref() else {
+                    return;
+                };
+                let (eff_w, eff_h) = if tf.swaps_axes() {
+                    (lb.height.max(1), lb.width.max(1))
+                } else {
+                    (lb.width.max(1), lb.height.max(1))
+                };
+                let key = svg_raster_key(
+                    eff_w,
+                    eff_h,
+                    lb.stage.effective_scale(eff_w, eff_h),
+                    scale_factor,
+                    *parsed_code,
+                );
+                if svg_key_matches(rendered.as_ref().map(|(_, k)| *k), key) {
+                    return;
+                }
+                let target_size = Size::new(DevicePixels(key.0 as i32), DevicePixels(key.1 as i32));
+                if let Ok(render_img) = cx
+                    .svg_renderer()
+                    .render_parsed(tree, SvgSize::ExactSize(target_size))
+                    && let Some((old_img, _)) = rendered.replace((render_img, key))
+                {
+                    let _ = window.drop_image(old_img);
+                }
+            }
+            LightboxMedia::Raster { image, transformed } => {
+                if tf.is_identity() {
+                    if let Some((old_img, _)) = transformed.take() {
+                        let _ = window.drop_image(old_img);
+                    }
+                    return;
+                }
+                if transformed.as_ref().is_some_and(|(_, c)| *c == code) {
+                    return;
+                }
+                if let Ok(decoded) = image.to_image_data(cx.svg_renderer())
+                    && let Some(next_img) = transform_render_image(&decoded, tf)
+                    && let Some((old_img, _)) = transformed.replace((next_img, code))
+                {
+                    let _ = window.drop_image(old_img);
+                }
+            }
+            LightboxMedia::Animated { anim, .. } => update_animated_transform(anim, tf, window),
         }
     }
 
@@ -223,11 +294,11 @@ impl GlimpseViewer {
             let Some(raw_bytes) = surface.svg_sources.get(&media_id).cloned() else {
                 continue;
             };
-            let needs_reparse = surface
+            if surface
                 .parsed_svgs
                 .get(&media_id)
-                .is_none_or(|(_, c)| *c != code);
-            if needs_reparse {
+                .is_none_or(|(_, c)| *c != code)
+            {
                 let transformed = wrap_transformed_svg(&raw_bytes, tf);
                 if let Ok(parsed) = cx.svg_renderer().parse_svg(&transformed) {
                     surface
@@ -239,36 +310,26 @@ impl GlimpseViewer {
             let Some((parsed, parsed_code)) = surface.parsed_svgs.get(&media_id).cloned() else {
                 continue;
             };
-            let (raw_w, raw_h) = glimpse_core::parse_svg_dimensions(&raw_bytes);
-            let nat_w = raw_w.unwrap_or(800).max(1);
-            let nat_h = raw_h.unwrap_or(600).max(1);
+            let (nat_w, nat_h) = surface
+                .media_dims
+                .get(&media_id)
+                .copied()
+                .unwrap_or_else(|| {
+                    let (rw, rh) = glimpse_core::parse_svg_dimensions(&raw_bytes);
+                    (rw.unwrap_or(800), rh.unwrap_or(600))
+                });
             let (eff_w, eff_h) = if tf.swaps_axes() {
-                (nat_h, nat_w)
+                (nat_h.max(1), nat_w.max(1))
             } else {
-                (nat_w, nat_h)
+                (nat_w.max(1), nat_h.max(1))
             };
             let zoom = surface
                 .media_stages
                 .get(&media_id)
                 .map(|st| st.effective_scale(eff_w, eff_h))
                 .unwrap_or(1.0);
-
-            let mut dev_w = (eff_w as f32 * zoom * scale_factor).round().max(16.0);
-            let mut dev_h = (eff_h as f32 * zoom * scale_factor).round().max(16.0);
-            let max_dim = dev_w.max(dev_h);
-            if max_dim > MAX_SVG_RASTER_DIM as f32 {
-                let ratio = MAX_SVG_RASTER_DIM as f32 / max_dim;
-                dev_w = (dev_w * ratio).round().max(16.0);
-                dev_h = (dev_h * ratio).round().max(16.0);
-            }
-            let key = (dev_w as u32, dev_h as u32, parsed_code);
-            if surface
-                .rendered_svgs
-                .get(&media_id)
-                .is_some_and(|(_, (pw, ph, pc))| {
-                    *pc == key.2 && pw.abs_diff(key.0) <= 4 && ph.abs_diff(key.1) <= 4
-                })
-            {
+            let key = svg_raster_key(eff_w, eff_h, zoom, scale_factor, parsed_code);
+            if svg_key_matches(surface.rendered_svgs.get(&media_id).map(|(_, k)| *k), key) {
                 continue;
             }
 
@@ -291,25 +352,9 @@ impl GlimpseViewer {
                 .get(&key)
                 .copied()
                 .unwrap_or_default();
-            let code = tf.canonical_code();
-            let Some(anim) = surface.animated_rasters.get_mut(&key) else {
-                continue;
-            };
-            if anim.transform_code == code {
-                continue;
+            if let Some(anim) = surface.animated_rasters.get_mut(&key) {
+                update_animated_transform(anim, tf, window);
             }
-            let next_active = if code == 0 {
-                Arc::clone(&anim.base)
-            } else if let Some(transformed) = transform_render_image(&anim.base, tf) {
-                transformed
-            } else {
-                continue;
-            };
-            let old_active = std::mem::replace(&mut anim.active, next_active);
-            if !Arc::ptr_eq(&old_active, &anim.base) {
-                let _ = window.drop_image(old_active);
-            }
-            anim.transform_code = code;
         }
 
         // 2B. Static raster image D4 transforms (PNG/JPEG/WebP/GIF/BMP/TIFF/ICO)
@@ -383,6 +428,7 @@ impl GlimpseViewer {
                     && let Some((fmt, w, h)) = sniff_image_format_and_dims(&bytes)
                 {
                     if fmt == ImageFormatKind::Svg {
+                        surface.media_dims.insert(url.clone(), (w, h));
                         surface.svg_sources.insert(url.clone(), bytes);
                     } else {
                         maybe_prepare_animated_raster(&url, fmt, &bytes, surface, cx);
@@ -685,14 +731,22 @@ impl SurfaceCollector<'_> {
             UiNode::MediaStage {
                 id,
                 source,
+                width,
+                height,
                 interactive,
                 ..
             } => {
+                self.surface
+                    .media_sources
+                    .insert(id.clone(), source.clone());
+                if let (Some(w), Some(h)) = (*width, *height)
+                    && w > 0
+                    && h > 0
+                {
+                    self.surface.media_dims.insert(id.clone(), (w, h));
+                }
                 if *interactive {
                     self.surface.media_stages.entry(id.clone()).or_default();
-                    self.surface
-                        .media_sources
-                        .insert(id.clone(), source.clone());
                     if self.default_checkerboard {
                         self.surface
                             .media_checkerboards
@@ -858,6 +912,11 @@ fn prepare_media_source(
         MediaSource::Blob { blob_id, format } => {
             if let Some(bytes) = view.blobs.get(blob_id) {
                 if *format == ImageFormatKind::Svg {
+                    if !surface.media_dims.contains_key(media_key)
+                        && let (Some(w), Some(h)) = glimpse_core::parse_svg_dimensions(bytes)
+                    {
+                        surface.media_dims.insert(media_key.to_string(), (w, h));
+                    }
                     surface
                         .svg_sources
                         .insert(media_key.to_string(), bytes.clone());
@@ -867,6 +926,11 @@ fn prepare_media_source(
                             .insert(media_key.to_string(), (Arc::new(parsed), 0));
                     }
                 } else {
+                    if !surface.media_dims.contains_key(media_key)
+                        && let Some((_, w, h)) = sniff_image_format_and_dims(bytes)
+                    {
+                        surface.media_dims.insert(media_key.to_string(), (w, h));
+                    }
                     maybe_prepare_animated_raster(media_key, *format, bytes, surface, cx);
                     if !surface.blob_images.contains_key(blob_id) {
                         let img = Arc::new(Image::from_bytes(
@@ -880,6 +944,11 @@ fn prepare_media_source(
         }
         MediaSource::SvgMarkup { xml } => {
             let bytes = xml.as_bytes().to_vec();
+            if !surface.media_dims.contains_key(media_key)
+                && let (Some(w), Some(h)) = glimpse_core::parse_svg_dimensions(&bytes)
+            {
+                surface.media_dims.insert(media_key.to_string(), (w, h));
+            }
             if let Ok(parsed) = cx.svg_renderer().parse_svg(&bytes) {
                 surface
                     .parsed_svgs
@@ -900,6 +969,10 @@ fn prepare_media_source(
                 if let Ok(bytes) = fs::read(&full)
                     && let Some((fmt, w, h)) = sniff_image_format_and_dims(&bytes)
                 {
+                    surface
+                        .media_dims
+                        .entry(media_key.to_string())
+                        .or_insert((w, h));
                     if fmt == ImageFormatKind::Svg {
                         if let Ok(parsed) = cx.svg_renderer().parse_svg(&bytes) {
                             surface
@@ -913,6 +986,11 @@ fn prepare_media_source(
                         surface.file_images.insert(path.clone(), (img, w, h));
                     }
                 }
+            } else if let Some(&(_, w, h)) = surface.file_images.get(path) {
+                surface
+                    .media_dims
+                    .entry(media_key.to_string())
+                    .or_insert((w, h));
             }
         }
         MediaSource::RemoteUrl { url } => {
@@ -921,6 +999,53 @@ fn prepare_media_source(
             }
         }
     }
+}
+
+fn svg_raster_key(
+    eff_w: u32,
+    eff_h: u32,
+    zoom: f32,
+    scale_factor: f32,
+    transform_code: u8,
+) -> (u32, u32, u8) {
+    let mut dev_w = (eff_w as f32 * zoom * scale_factor).round().max(16.0);
+    let mut dev_h = (eff_h as f32 * zoom * scale_factor).round().max(16.0);
+    let max_dim = dev_w.max(dev_h);
+    if max_dim > MAX_SVG_RASTER_DIM as f32 {
+        let ratio = MAX_SVG_RASTER_DIM as f32 / max_dim;
+        dev_w = (dev_w * ratio).round().max(16.0);
+        dev_h = (dev_h * ratio).round().max(16.0);
+    }
+    (dev_w as u32, dev_h as u32, transform_code)
+}
+
+fn svg_key_matches(prev: Option<(u32, u32, u8)>, next: (u32, u32, u8)) -> bool {
+    prev.is_some_and(|(pw, ph, pc)| {
+        pc == next.2 && pw.abs_diff(next.0) <= 4 && ph.abs_diff(next.1) <= 4
+    })
+}
+
+fn update_animated_transform(
+    anim: &mut AnimatedRasterState,
+    tf: crate::ui_runtime::media_stage::ImageTransform,
+    window: &mut Window,
+) {
+    let code = tf.canonical_code();
+    if anim.transform_code == code {
+        return;
+    }
+    let next_active = if code == 0 {
+        Arc::clone(&anim.base)
+    } else if let Some(transformed) = transform_render_image(&anim.base, tf) {
+        transformed
+    } else {
+        return;
+    };
+    let old_active = std::mem::replace(&mut anim.active, next_active);
+    if !Arc::ptr_eq(&old_active, &anim.base) {
+        let _ = window.drop_image(old_active);
+    }
+    anim.transform_code = code;
 }
 
 pub(super) fn find_virtual_text_by_id<'a>(
@@ -966,6 +1091,27 @@ pub(super) fn find_media_dims(
         UiNode::MediaStage {
             id, width, height, ..
         } if id == target_id => Some((*width, *height)),
+        _ => None,
+    })
+}
+
+pub(super) fn find_media_caption(node: &UiNode, target_id: &str) -> Option<String> {
+    node.find_map(&mut |n| match n {
+        UiNode::MediaStage { id, caption, .. } if id == target_id => caption.clone(),
+        _ => None,
+    })
+}
+
+/// Returns the ID of a full-window primary interactive `MediaStage` (`max_height: None`),
+/// ignoring inline interactive figures embedded inside scrollable documents.
+pub(crate) fn find_primary_interactive_media(node: &UiNode) -> Option<String> {
+    node.find_map(&mut |n| match n {
+        UiNode::MediaStage {
+            id,
+            interactive: true,
+            max_height: None,
+            ..
+        } => Some(id.clone()),
         _ => None,
     })
 }

@@ -238,6 +238,7 @@ mod tests {
                 max_height: None,
                 caption: None,
                 on_click: None,
+                expandable: false,
             },
         );
         view.blobs.insert("page_0".into(), raw_png.clone());

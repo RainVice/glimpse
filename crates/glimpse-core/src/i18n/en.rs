@@ -250,5 +250,11 @@ pub(super) const EN: Strings = Strings {
     tip_expand_table: "Expand table",
     table_modal_title: "Table Preview",
     table_modal_hint: "Scroll horizontally & vertically · Esc to close",
+    tip_expand_media: "Expand preview",
+    tip_rotate_cw: "Rotate 90° clockwise",
+    tip_checkerboard: "Toggle transparency grid",
+    tip_one_to_one: "Actual size (1:1)",
+    tip_save: "Save as…",
+    lightbox_default_title: "Media Preview",
     toast_max_nested_depth: "Maximum nested preview depth reached",
 };

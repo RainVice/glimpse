@@ -4,15 +4,18 @@ mod status_bar;
 mod toolbars;
 mod workspace;
 
-use std::{rc::Rc, sync::Arc};
+use std::rc::Rc;
 
 use gpui_kit::{component::ActiveTheme, *};
 
 use crate::{
     islands::island_canvas_bg,
-    state::GlimpseViewer,
+    state::{GlimpseViewer, LightboxMedia},
     ui_runtime::{
-        media_stage::{LightboxProps, MediaStageCallbacks, render_lightbox_overlay},
+        media_stage::{
+            LightboxProps, LightboxToolbarActions, MediaStageCallbacks, PreparedMediaSurface,
+            render_lightbox_overlay,
+        },
         rich_table::{RichTableData, render_table_modal_overlay},
     },
     viewer_ops::open_url_or_path,
@@ -122,6 +125,7 @@ impl Render for GlimpseViewer {
                 }
                 this.update_active_slider_drag(ev.position, left_pressed, window, cx);
                 this.update_active_page_flow_drag(ev.position, left_pressed, cx);
+                this.update_active_media_drags(ev.position, left_pressed, cx);
             }))
             .on_mouse_up(
                 MouseButton::Left,
@@ -132,6 +136,7 @@ impl Render for GlimpseViewer {
                         cx.notify();
                     }
                     this.end_all_page_flow_drags(cx);
+                    this.end_all_media_drags(cx);
                 }),
             )
             .on_mouse_up_out(
@@ -143,6 +148,7 @@ impl Render for GlimpseViewer {
                         cx.notify();
                     }
                     this.end_all_page_flow_drags(cx);
+                    this.end_all_media_drags(cx);
                 }),
             )
             .child(header);
@@ -190,29 +196,60 @@ impl Render for GlimpseViewer {
         }
 
         if let Some(lb) = &self.surface.lightbox {
-            let img = Arc::clone(&lb.image);
+            let surface = match &lb.media {
+                LightboxMedia::Raster { image, transformed } => Some(match transformed {
+                    Some((render_img, _)) => PreparedMediaSurface::Rendered(render_img, 0),
+                    None => PreparedMediaSurface::Raster(image),
+                }),
+                LightboxMedia::Svg { rendered, .. } => rendered
+                    .as_ref()
+                    .map(|(render_img, _)| PreparedMediaSurface::Rendered(render_img, 0)),
+                LightboxMedia::Animated { anim, .. } => Some(PreparedMediaSurface::Rendered(
+                    &anim.active,
+                    anim.frame_index,
+                )),
+            };
             let caption = lb.caption.clone();
             let width = lb.width;
             let height = lb.height;
             let stage = lb.stage.clone();
+            let transform = lb.transform;
+            let checkerboard = lb.checkerboard;
+
             let e_w = cx.entity().clone();
             let e_d = cx.entity().clone();
             let e_m = cx.entity().clone();
             let e_u = cx.entity().clone();
-            let e_c = cx.entity().clone();
+            let e_zo = cx.entity().clone();
+            let e_zr = cx.entity().clone();
+            let e_zi = cx.entity().clone();
+            let e_11 = cx.entity().clone();
+            let e_rot = cx.entity().clone();
+            let e_chk = cx.entity().clone();
+            let e_cp = cx.entity().clone();
+            let e_sv = cx.entity().clone();
+            let e_cl = cx.entity().clone();
+
             let lb_el = render_lightbox_overlay(
                 LightboxProps {
-                    image: &img,
+                    surface,
                     caption: &caption,
                     width,
                     height,
                     stage: &stage,
+                    transform,
+                    checkerboard,
                 },
                 MediaStageCallbacks {
                     on_wheel_zoom: Box::new(move |dir, pos, _, cx| {
                         e_w.update(cx, |this, cx| {
                             if let Some(lb) = &mut this.surface.lightbox {
-                                lb.stage.zoom_at(lb.width, lb.height, dir, Some(pos));
+                                let (ew, eh) = if lb.transform.swaps_axes() {
+                                    (lb.height, lb.width)
+                                } else {
+                                    (lb.width, lb.height)
+                                };
+                                lb.stage.zoom_at(ew, eh, dir, Some(pos));
                                 cx.notify();
                             }
                         });
@@ -248,12 +285,56 @@ impl Render for GlimpseViewer {
                         });
                     }),
                 },
-                Box::new(move |_, cx| {
-                    e_c.update(cx, |this, cx| {
-                        this.surface.lightbox = None;
-                        cx.notify();
-                    });
-                }),
+                LightboxToolbarActions {
+                    on_zoom_out: Box::new(move |_, cx| {
+                        e_zo.update(cx, |this, cx| this.zoom_active_surface(-1, cx));
+                    }),
+                    on_reset: Box::new(move |_, cx| {
+                        e_zr.update(cx, |this, cx| {
+                            if let Some(lb) = &mut this.surface.lightbox {
+                                lb.stage.reset();
+                                lb.transform = Default::default();
+                                cx.notify();
+                            }
+                        });
+                    }),
+                    on_zoom_in: Box::new(move |_, cx| {
+                        e_zi.update(cx, |this, cx| this.zoom_active_surface(1, cx));
+                    }),
+                    on_one_to_one: Box::new(move |_, cx| {
+                        e_11.update(cx, |this, cx| {
+                            if let Some(lb) = &mut this.surface.lightbox {
+                                lb.stage.toggle_one_to_one();
+                                cx.notify();
+                            }
+                        });
+                    }),
+                    on_rotate_cw: Box::new(move |_, cx| {
+                        e_rot.update(cx, |this, cx| {
+                            if let Some(lb) = &mut this.surface.lightbox {
+                                lb.transform.rotate_cw();
+                                cx.notify();
+                            }
+                        });
+                    }),
+                    on_toggle_checkerboard: Box::new(move |_, cx| {
+                        e_chk.update(cx, |this, cx| {
+                            if let Some(lb) = &mut this.surface.lightbox {
+                                lb.checkerboard = !lb.checkerboard;
+                                cx.notify();
+                            }
+                        });
+                    }),
+                    on_copy: Box::new(move |_, cx| {
+                        e_cp.update(cx, |this, cx| this.copy_lightbox_media(cx));
+                    }),
+                    on_save: Box::new(move |_, cx| {
+                        e_sv.update(cx, |this, cx| this.save_lightbox_media(cx));
+                    }),
+                    on_close: Box::new(move |window, cx| {
+                        e_cl.update(cx, |this, cx| this.close_lightbox(window, cx));
+                    }),
+                },
                 self.locale.strings(),
                 cx,
             );

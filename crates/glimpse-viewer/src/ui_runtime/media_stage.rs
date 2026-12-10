@@ -8,12 +8,16 @@ use std::{
 
 use glimpse_core::{ImageFormatKind, Strings};
 use gpui_kit::{
+    assets::IconName as LucideIcon,
     component::{
-        ActiveTheme, IconName,
+        ActiveTheme,
         button::{Button, ButtonVariant, ButtonVariants},
     },
+    prelude::FluentBuilder as _,
     *,
 };
+
+use super::active_toggle_variant;
 
 /// Discrete zoom steps (%) for keyboard & toolbar +/- stepping across image/media stages.
 pub const IMAGE_ZOOM_STEPS: &[u32] = &[
@@ -91,9 +95,9 @@ impl ImageStageState {
     }
 
     pub fn effective_scale(&self, img_w: u32, img_h: u32) -> f32 {
-        self.scale
-            .unwrap_or_else(|| self.fit_scale(img_w, img_h))
-            .clamp(MIN_IMAGE_SCALE, MAX_IMAGE_SCALE)
+        let fit = self.fit_scale(img_w, img_h);
+        let min_s = MIN_IMAGE_SCALE.min(fit);
+        self.scale.unwrap_or(fit).clamp(min_s, MAX_IMAGE_SCALE)
     }
 
     /// Zooms smoothly anchored at `cursor_pos` (or stage center when `None`) so the pixel under
@@ -105,10 +109,11 @@ impl ImageStageState {
         direction: isize,
         cursor_pos: Option<Point<Pixels>>,
     ) {
+        let min_s = MIN_IMAGE_SCALE.min(self.fit_scale(img_w, img_h));
         let old_scale = self.effective_scale(img_w, img_h);
         let next_scale = if cursor_pos.is_some() {
             let factor = if direction > 0 { 1.18 } else { 1.0 / 1.18 };
-            (old_scale * factor).clamp(MIN_IMAGE_SCALE, MAX_IMAGE_SCALE)
+            (old_scale * factor).clamp(min_s, MAX_IMAGE_SCALE)
         } else {
             let cur_pct = (old_scale * 100.0).round() as u32;
             let next_pct = if direction > 0 {
@@ -125,7 +130,7 @@ impl ImageStageState {
                     .find(|&step| step + 2 < cur_pct)
                     .unwrap_or(*IMAGE_ZOOM_STEPS.first().unwrap_or(&15))
             };
-            (next_pct as f32 / 100.0).clamp(MIN_IMAGE_SCALE, MAX_IMAGE_SCALE)
+            (next_pct as f32 / 100.0).clamp(min_s, MAX_IMAGE_SCALE)
         };
 
         if (next_scale - old_scale).abs() < 0.001 {
@@ -285,6 +290,34 @@ pub fn transform_render_image(
         frames.push(image::Frame::from_parts(buf, 0, 0, orig.delay(idx)));
     }
     Some(Arc::new(RenderImage::new(frames)))
+}
+
+/// Encodes a single BGRA frame of a GPUI [`RenderImage`] into standard RGBA PNG bytes
+/// (used for copying vector SVGs / rotated images cleanly to the OS image clipboard).
+pub fn encode_render_image_to_png(render_img: &RenderImage, frame_idx: usize) -> Option<Vec<u8>> {
+    use image::ImageEncoder as _;
+    let count = render_img.frame_count();
+    if count == 0 {
+        return None;
+    }
+    let idx = frame_idx.min(count - 1);
+    let sz = render_img.size(idx);
+    let w = sz.width.0.max(0) as u32;
+    let h = sz.height.0.max(0) as u32;
+    let bgra = render_img.as_bytes(idx)?;
+    let expected = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
+    if w == 0 || h == 0 || bgra.len() < expected {
+        return None;
+    }
+    let mut rgba = bgra[..expected].to_vec();
+    for px_chunk in rgba.as_chunks_mut::<4>().0 {
+        px_chunk.swap(0, 2); // BGRA -> RGBA
+    }
+    let mut png = Vec::new();
+    let enc = image::codecs::png::PngEncoder::new(&mut png);
+    enc.write_image(&rgba, w, h, image::ExtendedColorType::Rgba8)
+        .ok()?;
+    Some(png)
 }
 
 pub fn to_gpui_image_format(kind: ImageFormatKind) -> ImageFormat {
@@ -602,6 +635,9 @@ pub struct InteractiveMediaProps<'a> {
     pub stage: &'a ImageStageState,
     pub transform: ImageTransform,
     pub checkerboard: bool,
+    /// When `Some(max_h)`, renders as a bounded inline stage inside a scrollable document
+    /// (requiring `Ctrl`/`Cmd` + wheel to zoom so plain wheel scrolling stays uninterrupted).
+    pub embedded_max_height: Option<f32>,
 }
 
 /// Renders an interactive GPU pan/zoom/rotate/flip media stage (`UiNode::MediaStage { interactive: true }`).
@@ -619,6 +655,7 @@ pub fn render_interactive_media_stage(
         stage,
         transform,
         checkerboard,
+        embedded_max_height,
     } = props;
     let (eff_w, eff_h) = if transform.swaps_axes() {
         (raw_height.max(1), raw_width.max(1))
@@ -647,7 +684,7 @@ pub fn render_interactive_media_stage(
                 .max_w_full()
                 .max_h_full()
         } else {
-            el.w(px(draw_w)).h(px(draw_h))
+            el.w(px(draw_w)).h(px(draw_h)).flex_shrink_0()
         };
         el.object_fit(ObjectFit::Contain).into_any_element()
     };
@@ -664,7 +701,10 @@ pub fn render_interactive_media_stage(
                         .max_h_full()
                         .into_any_element()
                 } else {
-                    c.w(px(draw_w)).h(px(draw_h)).into_any_element()
+                    c.w(px(draw_w))
+                        .h(px(draw_h))
+                        .flex_shrink_0()
+                        .into_any_element()
                 }
             } else {
                 style_img(img(Arc::clone(render_img)))
@@ -678,6 +718,7 @@ pub fn render_interactive_media_stage(
     };
 
     let is_dragging = stage.drag_origin.is_some();
+    let require_mod_wheel = embedded_max_height.is_some();
     let MediaStageCallbacks {
         on_wheel_zoom,
         on_mouse_down,
@@ -689,20 +730,28 @@ pub fn render_interactive_media_stage(
         .id(ElementId::Name(format!("media-stage-{id}").into()))
         .relative()
         .flex()
-        .flex_1()
-        .size_full()
         .min_w(px(0.0))
         .min_h(px(0.0))
         .overflow_hidden()
         .items_center()
         .justify_center()
-        .bg(cx.theme().secondary.opacity(0.25))
+        .bg(cx
+            .theme()
+            .secondary
+            .opacity(if embedded_max_height.is_some() {
+                0.14
+            } else {
+                0.25
+            }))
         .cursor(if is_dragging {
             CursorStyle::ClosedHand
         } else {
             CursorStyle::OpenHand
         })
         .on_scroll(move |ev: &ScrollEvent, window, cx| {
+            if require_mod_wheel && !(ev.modifiers.control || ev.modifiers.platform) {
+                return;
+            }
             let dy: f32 = ev.delta.pixel_delta(px(20.0)).y.into();
             if dy.abs() > 0.01 {
                 on_wheel_zoom(if dy > 0.0 { 1 } else { -1 }, ev.position, window, cx);
@@ -710,6 +759,7 @@ pub fn render_interactive_media_stage(
             }
         })
         .on_mouse_down(MouseButton::Left, move |ev: &MouseDownEvent, window, cx| {
+            cx.stop_propagation();
             on_mouse_down(ev.position, ev.click_count, window, cx);
         })
         .on_mouse_move(move |ev: &MouseMoveEvent, window, cx| {
@@ -720,6 +770,14 @@ pub fn render_interactive_media_stage(
         .on_mouse_up(MouseButton::Left, move |_, window, cx| {
             on_mouse_up(window, cx);
         });
+
+    root = if let Some(max_h) = embedded_max_height {
+        let max_h = max_h.max(120.0);
+        let stage_h = (eff_h as f32 + 28.0).clamp(220.0f32.min(max_h), max_h);
+        root.w_full().h(px(stage_h)).flex_shrink_0()
+    } else {
+        root.flex_1().size_full()
+    };
 
     if checkerboard {
         let is_dark = cx.theme().background.l < 0.5;
@@ -735,6 +793,8 @@ pub fn render_interactive_media_stage(
         div()
             .flex()
             .size_full()
+            .min_w(px(0.0))
+            .min_h(px(0.0))
             .p_3()
             .items_center()
             .justify_center()
@@ -742,6 +802,7 @@ pub fn render_interactive_media_stage(
     } else {
         div()
             .flex()
+            .flex_shrink_0()
             .items_center()
             .justify_center()
             .ml(px(stage.pan_x * 2.0))
@@ -764,6 +825,33 @@ pub struct InlineMediaProps<'a> {
     pub height: Option<u32>,
     pub max_height: Option<f32>,
     pub caption: Option<&'a str>,
+    pub expandable: bool,
+    pub strings: &'a Strings,
+}
+
+fn style_inline_img(
+    mut im: Img,
+    width: Option<u32>,
+    height: Option<u32>,
+    max_height: Option<f32>,
+) -> AnyElement {
+    im = im.max_w_full().object_fit(ObjectFit::Contain);
+    if let Some(mh) = max_height {
+        im = im.max_h(px(mh));
+    }
+    if let (Some(w), Some(h)) = (width, height)
+        && w > 0
+        && h > 0
+    {
+        let mut disp_w = w as f32;
+        if let Some(mh) = max_height
+            && (h as f32) > mh
+        {
+            disp_w *= mh / (h as f32);
+        }
+        im = im.w(px(disp_w.max(16.0)));
+    }
+    im.rounded_md().into_any_element()
 }
 
 /// Renders a non-interactive inline image/thumbnail (`UiNode::MediaStage { interactive: false }`)
@@ -771,6 +859,7 @@ pub struct InlineMediaProps<'a> {
 pub fn render_inline_media(
     props: InlineMediaProps<'_>,
     on_click: Option<MediaUnitFn>,
+    on_expand: Option<MediaUnitFn>,
     cx: &App,
 ) -> AnyElement {
     let InlineMediaProps {
@@ -780,40 +869,26 @@ pub fn render_inline_media(
         height,
         max_height,
         caption,
+        expandable,
+        strings,
     } = props;
     let border = cx.theme().border.opacity(0.5);
     let muted = cx.theme().muted_foreground;
+    let has_surface = surface.is_some();
 
     let mut frame = div()
         .id(ElementId::Name(format!("inline-media-{id}").into()))
         .flex()
         .flex_col()
+        .max_w_full()
+        .min_w(px(0.0))
         .items_center()
         .gap_1()
         .overflow_hidden();
 
     let media_el: AnyElement = match surface {
         Some(PreparedMediaSurface::Raster(image)) => {
-            let mut im = img(Arc::clone(image)).object_fit(ObjectFit::Contain);
-            if let Some(mh) = max_height {
-                im = im.max_h(px(mh));
-            }
-            if let (Some(w), Some(h)) = (width, height)
-                && w > 0
-                && h > 0
-            {
-                let mut disp_w = w as f32;
-                let mut disp_h = h as f32;
-                if let Some(mh) = max_height
-                    && disp_h > mh
-                {
-                    let ratio = mh / disp_h;
-                    disp_w *= ratio;
-                    disp_h = mh;
-                }
-                im = im.w(px(disp_w)).h(px(disp_h));
-            }
-            im.rounded_md().into_any_element()
+            style_inline_img(img(Arc::clone(image)), width, height, max_height)
         }
         Some(PreparedMediaSurface::Rendered(render_img, frame_idx)) => {
             if render_img.frame_count() > 1 {
@@ -830,13 +905,10 @@ pub fn render_inline_media(
                 paint_animated_frame_canvas(Arc::clone(render_img), frame_idx, true)
                     .w(px(disp_w.max(16.0)))
                     .h(px(disp_h.max(16.0)))
+                    .max_w_full()
                     .into_any_element()
             } else {
-                let mut im = img(Arc::clone(render_img)).object_fit(ObjectFit::Contain);
-                if let Some(mh) = max_height {
-                    im = im.max_h(px(mh));
-                }
-                im.rounded_md().into_any_element()
+                style_inline_img(img(Arc::clone(render_img)), width, height, max_height)
             }
         }
         None => div()
@@ -852,7 +924,12 @@ pub fn render_inline_media(
             .into_any_element(),
     };
 
+    let group_name: SharedString = format!("inline-media-grp-{id}").into();
     let mut img_box = div()
+        .relative()
+        .group(group_name.clone())
+        .max_w_full()
+        .min_w(px(0.0))
         .rounded_lg()
         .overflow_hidden()
         .border_1()
@@ -870,6 +947,35 @@ pub fn render_inline_media(
                 });
     }
 
+    if expandable
+        && has_surface
+        && let Some(expand_cb) = on_expand
+    {
+        let btn_bg = cx.theme().background.opacity(0.92);
+        img_box = img_box.child(
+            div()
+                .absolute()
+                .top(px(6.0))
+                .right(px(6.0))
+                .opacity(0.0)
+                .group_hover(group_name, |st| st.opacity(1.0))
+                .rounded(px(6.0))
+                .bg(btn_bg)
+                .border_1()
+                .border_color(border)
+                .shadow_sm()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(
+                    Button::new(ElementId::Name(format!("inline-media-expand-{id}").into()))
+                        .with_variant(ButtonVariant::Ghost)
+                        .compact()
+                        .icon(LucideIcon::Maximize2)
+                        .tooltip(strings.tip_expand_media)
+                        .on_click(move |_, window, cx| expand_cb(window, cx)),
+                ),
+        );
+    }
+
     frame = frame.child(img_box);
     if let Some(cap) = caption
         && !cap.is_empty()
@@ -880,105 +986,286 @@ pub fn render_inline_media(
     frame.into_any_element()
 }
 
-/// Properties for rendering the full-window interactive image Lightbox modal overlay.
+/// Properties for rendering the full-window interactive multi-format Lightbox modal overlay.
 pub struct LightboxProps<'a> {
-    pub image: &'a Arc<Image>,
+    pub surface: Option<PreparedMediaSurface<'a>>,
     pub caption: &'a str,
     pub width: u32,
     pub height: u32,
     pub stage: &'a ImageStageState,
+    pub transform: ImageTransform,
+    pub checkerboard: bool,
 }
 
-/// Renders the full-window interactive image Lightbox modal overlay.
+/// Toolbar action callbacks wired to the Lightbox header controls.
+pub struct LightboxToolbarActions {
+    pub on_zoom_out: MediaUnitFn,
+    pub on_reset: MediaUnitFn,
+    pub on_zoom_in: MediaUnitFn,
+    pub on_one_to_one: MediaUnitFn,
+    pub on_rotate_cw: MediaUnitFn,
+    pub on_toggle_checkerboard: MediaUnitFn,
+    pub on_copy: MediaUnitFn,
+    pub on_save: MediaUnitFn,
+    pub on_close: MediaUnitFn,
+}
+
+/// Renders the full-window interactive multi-format Lightbox modal overlay (JetBrains Islands card,
+/// theme-aware canvas background, live SVG zoom×DPI re-rasterization, pan/zoom/rotate/copy/save).
 pub fn render_lightbox_overlay(
     props: LightboxProps<'_>,
     callbacks: MediaStageCallbacks,
-    on_close: MediaUnitFn,
+    actions: LightboxToolbarActions,
     strings: &Strings,
     cx: &App,
 ) -> AnyElement {
     let LightboxProps {
-        image,
+        surface,
         caption,
         width,
         height,
         stage,
+        transform,
+        checkerboard,
     } = props;
+    let LightboxToolbarActions {
+        on_zoom_out,
+        on_reset,
+        on_zoom_in,
+        on_one_to_one,
+        on_rotate_cw,
+        on_toggle_checkerboard,
+        on_copy,
+        on_save,
+        on_close,
+    } = actions;
+
+    let is_dark = cx.theme().background.l < 0.5;
+    let fg = cx.theme().foreground;
+    let muted = cx.theme().muted_foreground;
+    let border = cx.theme().border.opacity(0.55);
+
     let on_close = Rc::new(on_close);
     let close_bg = Rc::clone(&on_close);
     let close_btn = on_close;
 
+    let (eff_w, eff_h) = if transform.swaps_axes() {
+        (height.max(1), width.max(1))
+    } else {
+        (width.max(1), height.max(1))
+    };
+    let title = if caption.trim().is_empty() {
+        strings.lightbox_default_title
+    } else {
+        caption
+    };
     let zoom_label = stage
         .zoom_percent()
         .map(|p| format!("{p}%"))
         .unwrap_or_else(|| strings.zoom_fit.to_string());
+    let is_one_to_one = stage.is_one_to_one();
 
-    div()
-        .id("glimpse-lightbox-overlay")
-        .absolute()
-        .inset_0()
+    let sep = || {
+        div()
+            .w(px(1.0))
+            .h(px(14.0))
+            .mx(px(2.0))
+            .bg(border.opacity(0.7))
+    };
+
+    let dialog = div()
         .flex()
         .flex_col()
-        .bg(gpui_kit::black().opacity(0.84))
-        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-            close_bg(window, cx);
-        })
+        .size_full()
+        .min_w(px(0.0))
+        .min_h(px(0.0))
+        .rounded(px(12.0))
+        .bg(cx.theme().background)
+        .border_1()
+        .border_color(border)
+        .shadow_lg()
+        .overflow_hidden()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .child(
             div()
                 .flex()
                 .flex_row()
                 .items_center()
                 .justify_between()
-                .px_4()
-                .py_2()
-                .bg(gpui_kit::black().opacity(0.45))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .gap_3()
+                .px_3()
+                .h(px(42.0))
+                .flex_shrink_0()
+                .bg(cx
+                    .theme()
+                    .secondary
+                    .opacity(if is_dark { 0.35 } else { 0.45 }))
+                .border_b_1()
+                .border_color(border)
                 .child(
                     div()
                         .flex()
                         .flex_row()
                         .items_center()
-                        .gap_3()
-                        .text_xs()
-                        .text_color(gpui_kit::white().opacity(0.9))
-                        .child(caption.to_string())
+                        .gap_2()
+                        .min_w(px(0.0))
+                        .overflow_hidden()
                         .child(
                             div()
-                                .text_color(gpui_kit::white().opacity(0.6))
-                                .child(format!(
-                                    "{width}×{height} · {zoom_label} · {}",
-                                    strings.lightbox_hint
-                                )),
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(fg)
+                                .truncate()
+                                .whitespace_nowrap()
+                                .child(title.to_string()),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(muted)
+                                .flex_shrink_0()
+                                .child(format!("{eff_w}×{eff_h}")),
                         ),
                 )
                 .child(
-                    Button::new("lightbox-close")
-                        .with_variant(ButtonVariant::Ghost)
-                        .compact()
-                        .icon(IconName::Close)
-                        .on_click(move |_, window, cx| close_btn(window, cx)),
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_1()
+                        .flex_shrink_0()
+                        .child(
+                            Button::new("lightbox-zoom-out")
+                                .with_variant(ButtonVariant::Ghost)
+                                .compact()
+                                .icon(LucideIcon::ZoomOut)
+                                .tooltip(strings.hk_zoom_out)
+                                .on_click(move |_, window, cx| on_zoom_out(window, cx)),
+                        )
+                        .child(
+                            Button::new("lightbox-zoom-reset")
+                                .with_variant(ButtonVariant::Ghost)
+                                .compact()
+                                .label(zoom_label)
+                                .tooltip(strings.hk_zoom_reset)
+                                .on_click(move |_, window, cx| on_reset(window, cx)),
+                        )
+                        .child(
+                            Button::new("lightbox-zoom-in")
+                                .with_variant(ButtonVariant::Ghost)
+                                .compact()
+                                .icon(LucideIcon::ZoomIn)
+                                .tooltip(strings.hk_zoom_in)
+                                .on_click(move |_, window, cx| on_zoom_in(window, cx)),
+                        )
+                        .child(
+                            Button::new("lightbox-one-to-one")
+                                .with_variant(active_toggle_variant(is_one_to_one, cx))
+                                .compact()
+                                .label("1:1")
+                                .tooltip(strings.tip_one_to_one)
+                                .on_click(move |_, window, cx| on_one_to_one(window, cx)),
+                        )
+                        .child(sep())
+                        .child(
+                            Button::new("lightbox-rotate")
+                                .with_variant(ButtonVariant::Ghost)
+                                .compact()
+                                .icon(LucideIcon::RotateCw)
+                                .tooltip(strings.tip_rotate_cw)
+                                .on_click(move |_, window, cx| on_rotate_cw(window, cx)),
+                        )
+                        .child(
+                            Button::new("lightbox-checkerboard")
+                                .with_variant(active_toggle_variant(checkerboard, cx))
+                                .compact()
+                                .icon(LucideIcon::Grid2x2)
+                                .tooltip(strings.tip_checkerboard)
+                                .on_click(move |_, window, cx| on_toggle_checkerboard(window, cx)),
+                        )
+                        .child(sep())
+                        .child(
+                            Button::new("lightbox-copy")
+                                .with_variant(ButtonVariant::Ghost)
+                                .compact()
+                                .icon(LucideIcon::Copy)
+                                .tooltip(strings.tip_copy)
+                                .on_click(move |_, window, cx| on_copy(window, cx)),
+                        )
+                        .child(
+                            Button::new("lightbox-save")
+                                .with_variant(ButtonVariant::Ghost)
+                                .compact()
+                                .icon(LucideIcon::Save)
+                                .tooltip(strings.tip_save)
+                                .on_click(move |_, window, cx| on_save(window, cx)),
+                        )
+                        .child(sep())
+                        .child(
+                            Button::new("lightbox-close")
+                                .with_variant(ButtonVariant::Ghost)
+                                .compact()
+                                .icon(LucideIcon::X)
+                                .tooltip(strings.tip_close)
+                                .on_click(move |_, window, cx| close_btn(window, cx)),
+                        ),
                 ),
         )
         .child(
             div()
+                .relative()
+                .flex()
+                .flex_col()
                 .flex_1()
+                .size_full()
+                .min_w(px(0.0))
                 .min_h(px(0.0))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .overflow_hidden()
                 .child(render_interactive_media_stage(
                     InteractiveMediaProps {
                         id: "lightbox",
-                        surface: Some(PreparedMediaSurface::Raster(image)),
+                        surface,
                         raw_width: width,
                         raw_height: height,
                         stage,
-                        transform: ImageTransform::default(),
-                        checkerboard: false,
+                        transform,
+                        checkerboard,
+                        embedded_max_height: None,
                     },
                     callbacks,
                     strings,
                     cx,
-                )),
-        )
+                ))
+                .when(!strings.lightbox_hint.is_empty(), |d| {
+                    d.child(
+                        div()
+                            .absolute()
+                            .bottom(px(10.0))
+                            .left(px(12.0))
+                            .px_2()
+                            .py(px(3.0))
+                            .rounded_full()
+                            .bg(cx.theme().background.opacity(0.84))
+                            .border_1()
+                            .border_color(border.opacity(0.6))
+                            .text_xs()
+                            .text_color(muted)
+                            .child(strings.lightbox_hint),
+                    )
+                }),
+        );
+
+    div()
+        .id("glimpse-lightbox-overlay")
+        .absolute()
+        .inset_0()
+        .p_4()
+        .bg(Hsla::from(rgb(0x000000)).opacity(if is_dark { 0.68 } else { 0.48 }))
+        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+            cx.stop_propagation();
+            close_bg(window, cx);
+        })
+        .child(dialog)
         .into_any_element()
 }
 
@@ -1104,5 +1391,28 @@ mod tests {
         assert_eq!(anim.frame_index, 1);
         assert!(anim.advance(anim.next_frame_at));
         assert_eq!(anim.frame_index, 0);
+    }
+
+    #[::core::prelude::v1::test]
+    fn encodes_bgra_render_image_to_rgba_png_and_fits_wide_diagrams() {
+        // BGRA pixel (B=10, G=20, R=200, A=255) must decode back as RGBA (R=200, G=20, B=10, A=255).
+        let frame = image::Frame::from_parts(
+            image::RgbaImage::from_pixel(2, 2, image::Rgba([10, 20, 200, 255])),
+            0,
+            0,
+            image::Delay::from_numer_denom_ms(0, 1),
+        );
+        let render_img = RenderImage::new(vec![frame]);
+        let png = encode_render_image_to_png(&render_img, 0).expect("PNG bytes");
+        let decoded = image::load_from_memory(&png).expect("valid PNG").to_rgba8();
+        assert_eq!(decoded.dimensions(), (2, 2));
+        assert_eq!(decoded.get_pixel(0, 0).0, [200, 20, 10, 255]);
+
+        // Ultra-wide 8000×800 diagram on default 820×540 stage fits below MIN_IMAGE_SCALE (~0.10)
+        // without popping upward when starting to pan.
+        let stage = ImageStageState::default();
+        let fit = stage.fit_scale(8000, 800);
+        assert!(fit < MIN_IMAGE_SCALE);
+        assert!((stage.effective_scale(8000, 800) - fit).abs() < 1e-4);
     }
 }

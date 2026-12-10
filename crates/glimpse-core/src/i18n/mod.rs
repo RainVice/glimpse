@@ -425,6 +425,12 @@ pub struct Strings {
     pub tip_expand_table: &'static str,
     pub table_modal_title: &'static str,
     pub table_modal_hint: &'static str,
+    pub tip_expand_media: &'static str,
+    pub tip_rotate_cw: &'static str,
+    pub tip_checkerboard: &'static str,
+    pub tip_one_to_one: &'static str,
+    pub tip_save: &'static str,
+    pub lightbox_default_title: &'static str,
     pub toast_max_nested_depth: &'static str,
 }
 

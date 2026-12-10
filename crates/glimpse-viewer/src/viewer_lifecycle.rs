@@ -428,6 +428,12 @@ impl GlimpseViewer {
         }
         let now = Instant::now();
         let mut advanced = false;
+        if let Some(lb) = &mut self.surface.lightbox
+            && let crate::state::LightboxMedia::Animated { anim, .. } = &mut lb.media
+            && anim.advance(now)
+        {
+            advanced = true;
+        }
         for anim in self.surface.animated_rasters.values_mut() {
             if anim.advance(now) {
                 advanced = true;
@@ -448,6 +454,12 @@ impl GlimpseViewer {
     fn next_animation_wait(&self) -> Option<Duration> {
         let now = Instant::now();
         let mut min_wait: Option<Duration> = None;
+        if let Some(lb) = &self.surface.lightbox
+            && let crate::state::LightboxMedia::Animated { anim, .. } = &lb.media
+        {
+            let w = anim.time_until_next_frame(now);
+            min_wait = Some(w);
+        }
         for anim in self.surface.animated_rasters.values() {
             let w = anim.time_until_next_frame(now);
             min_wait = Some(min_wait.map_or(w, |cur| cur.min(w)));

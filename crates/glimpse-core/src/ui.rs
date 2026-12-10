@@ -368,11 +368,9 @@ pub enum HostEffect {
         path: String,
     },
     OpenLightbox {
-        blob_id: String,
-        format: ImageFormatKind,
-        width: u32,
-        height: u32,
-        caption: String,
+        media_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        caption: Option<String>,
     },
     InstallPluginPackage {
         path: String,
@@ -1105,6 +1103,8 @@ pub enum UiNode {
         max_height: Option<f32>,
         caption: Option<String>,
         on_click: Option<EventTarget>,
+        #[serde(default)]
+        expandable: bool,
     },
     /// Centered continuous paged document viewport (PDF, presentations, multi-page scans) with
     /// native host-side 0ms zoom (Ctrl+Wheel / FitWidth / FitPage / Manual), 2D scrolling, and

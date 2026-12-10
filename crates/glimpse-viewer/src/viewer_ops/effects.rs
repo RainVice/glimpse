@@ -6,20 +6,26 @@ use std::{
     time::{Duration, Instant},
 };
 
-use glimpse_core::{EventTarget, HostEffect, SaveSource, UiNode};
+use glimpse_core::{EventTarget, HostEffect, ImageFormatKind, MediaSource, SaveSource, UiNode};
 use glimpse_platform::{PlatformBridge, native_platform};
 use gpui_kit::*;
 
 use crate::{
-    state::{ActiveSliderDrag, ActiveWebFrame, GlimpseViewer, LightboxState, SurfaceTarget},
+    state::{
+        ActiveSliderDrag, ActiveWebFrame, GlimpseViewer, LightboxMedia, LightboxState,
+        SurfaceTarget,
+    },
     ui_runtime::{
         controls::{SelectOpenRequest, SliderDragStart, slider_value_from_pointer},
-        media_stage::{ImageStageState, to_gpui_image_format},
+        media_stage::{
+            AnimatedRasterState, ImageStageState, ImageTransform, encode_render_image_to_png,
+            to_gpui_image_format,
+        },
     },
     webview::decode_base64,
 };
 
-use super::{open_url_or_path, reveal_in_folder};
+use super::{open_url_or_path, reveal_in_folder, surfaces::find_media_caption};
 
 const SLIDER_LIVE_THROTTLE: Duration = Duration::from_millis(50);
 
@@ -63,38 +69,8 @@ impl GlimpseViewer {
             HostEffect::RevealPath { path } => {
                 reveal_in_folder(Path::new(&path));
             }
-            HostEffect::OpenLightbox {
-                blob_id,
-                format,
-                width,
-                height,
-                caption,
-            } => {
-                let img_opt = self
-                    .surface_opt(target)
-                    .and_then(|sf| sf.blob_images.get(&blob_id))
-                    .cloned()
-                    .or_else(|| {
-                        self.view_for(target)
-                            .and_then(|v| v.blobs.get(&blob_id))
-                            .map(|bytes| {
-                                Arc::new(Image::from_bytes(
-                                    to_gpui_image_format(format),
-                                    bytes.clone(),
-                                ))
-                            })
-                    });
-                if let Some(image) = img_opt {
-                    self.webview.hide_soft();
-                    self.surface.lightbox = Some(LightboxState {
-                        image,
-                        caption,
-                        width: width.max(1),
-                        height: height.max(1),
-                        stage: ImageStageState::default(),
-                    });
-                    cx.notify();
-                }
+            HostEffect::OpenLightbox { media_id, caption } => {
+                self.open_lightbox_for_media(target, &media_id, caption, window, cx);
             }
             HostEffect::InstallPluginPackage { path } => {
                 self.install_plugin_package(PathBuf::from(path), cx);
@@ -355,6 +331,247 @@ impl GlimpseViewer {
             });
         })
         .detach();
+    }
+
+    /// Opens the full-window interactive Lightbox for any prepared `UiNode::MediaStage`
+    /// (`SvgMarkup`, `Blob`, `FilePath`, `RemoteUrl`, or animated GIF/APNG/WebP).
+    pub fn open_lightbox_for_media(
+        &mut self,
+        target: SurfaceTarget,
+        media_id: &str,
+        caption_override: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(sf) = self.surface_opt(target) else {
+            return;
+        };
+        let source = sf.media_sources.get(media_id).cloned();
+        let (mut width, mut height) = self.media_dims_for(target, media_id);
+
+        let media = if let Some(svg_bytes) =
+            sf.svg_sources
+                .get(media_id)
+                .cloned()
+                .or_else(|| match source.as_ref() {
+                    Some(MediaSource::RemoteUrl { url }) => sf.svg_sources.get(url).cloned(),
+                    Some(MediaSource::SvgMarkup { xml }) => Some(xml.as_bytes().to_vec()),
+                    _ => None,
+                }) {
+            if let (Some(w), Some(h)) = glimpse_core::parse_svg_dimensions(&svg_bytes) {
+                width = w.max(1);
+                height = h.max(1);
+            }
+            let parsed = sf
+                .parsed_svgs
+                .get(media_id)
+                .filter(|(_, code)| *code == 0)
+                .cloned();
+            Some(LightboxMedia::Svg {
+                raw_bytes: svg_bytes,
+                parsed,
+                rendered: None,
+            })
+        } else if let Some(anim) =
+            sf.animated_rasters
+                .get(media_id)
+                .or_else(|| match source.as_ref() {
+                    Some(MediaSource::Blob { blob_id, .. }) => sf.animated_rasters.get(blob_id),
+                    Some(MediaSource::FilePath { path }) => sf.animated_rasters.get(path),
+                    Some(MediaSource::RemoteUrl { url }) => sf.animated_rasters.get(url),
+                    _ => None,
+                })
+        {
+            let (raw_bytes, fmt) = match source.as_ref() {
+                Some(MediaSource::Blob { blob_id, format }) => (
+                    self.view_for(target)
+                        .and_then(|v| v.blobs.get(blob_id))
+                        .cloned(),
+                    *format,
+                ),
+                Some(MediaSource::FilePath { path }) => (
+                    sf.file_images
+                        .get(path)
+                        .map(|(img, _, _)| img.bytes().to_vec()),
+                    ImageFormatKind::Gif,
+                ),
+                Some(MediaSource::RemoteUrl { url }) => (
+                    sf.remote_images
+                        .get(url)
+                        .map(|(img, _, _)| img.bytes().to_vec()),
+                    ImageFormatKind::Gif,
+                ),
+                _ => (None, ImageFormatKind::Gif),
+            };
+            Some(LightboxMedia::Animated {
+                anim: AnimatedRasterState::new(Arc::clone(&anim.base)),
+                raw_bytes,
+                format: fmt,
+            })
+        } else {
+            let img_opt = match source.as_ref() {
+                Some(MediaSource::Blob { blob_id, format }) => {
+                    sf.blob_images.get(blob_id).cloned().or_else(|| {
+                        self.view_for(target)
+                            .and_then(|v| v.blobs.get(blob_id))
+                            .map(|bytes| {
+                                Arc::new(Image::from_bytes(
+                                    to_gpui_image_format(*format),
+                                    bytes.clone(),
+                                ))
+                            })
+                    })
+                }
+                Some(MediaSource::FilePath { path }) => {
+                    sf.file_images.get(path).map(|(img, w, h)| {
+                        width = (*w).max(1);
+                        height = (*h).max(1);
+                        Arc::clone(img)
+                    })
+                }
+                Some(MediaSource::RemoteUrl { url }) => {
+                    sf.remote_images.get(url).map(|(img, w, h)| {
+                        width = (*w).max(1);
+                        height = (*h).max(1);
+                        Arc::clone(img)
+                    })
+                }
+                _ => None,
+            };
+            img_opt.map(|image| LightboxMedia::Raster {
+                image,
+                transformed: None,
+            })
+        };
+
+        let Some(media) = media else {
+            return;
+        };
+
+        let caption = caption_override
+            .filter(|c| !c.trim().is_empty())
+            .or_else(|| {
+                self.view_for(target)
+                    .and_then(|v| find_media_caption(&v.body, media_id))
+                    .filter(|c| !c.trim().is_empty())
+            })
+            .unwrap_or_default();
+
+        if let Some(old) = self.surface.lightbox.take() {
+            Self::drop_lightbox_images(old, window);
+        }
+        self.webview.hide_soft();
+        self.surface.lightbox = Some(LightboxState {
+            media,
+            caption,
+            width: width.max(1),
+            height: height.max(1),
+            stage: ImageStageState::default(),
+            transform: ImageTransform::default(),
+            checkerboard: false,
+        });
+        cx.notify();
+    }
+
+    /// Copies the currently displayed Lightbox image or vector diagram (encoded as crisp PNG)
+    /// to the OS clipboard.
+    pub fn copy_lightbox_media(&mut self, cx: &mut Context<Self>) {
+        let Some(lb) = &self.surface.lightbox else {
+            return;
+        };
+        let encoded_png = match &lb.media {
+            LightboxMedia::Raster { image, transformed } => {
+                if let Some((render_img, _)) = transformed {
+                    encode_render_image_to_png(render_img, 0)
+                } else {
+                    cx.write_to_clipboard(ClipboardItem::new_image(image.as_ref()));
+                    self.status_notice = Some(self.locale.strings().toast_image_copied.into());
+                    cx.notify();
+                    return;
+                }
+            }
+            LightboxMedia::Svg { rendered, .. } => rendered
+                .as_ref()
+                .and_then(|(render_img, _)| encode_render_image_to_png(render_img, 0)),
+            LightboxMedia::Animated { anim, .. } => {
+                encode_render_image_to_png(&anim.active, anim.frame_index)
+            }
+        };
+        if let Some(png) = encoded_png {
+            let img = Image::from_bytes(ImageFormat::Png, png);
+            cx.write_to_clipboard(ClipboardItem::new_image(&img));
+            self.status_notice = Some(self.locale.strings().toast_image_copied.into());
+            cx.notify();
+        }
+    }
+
+    /// Opens the OS Save File dialog for the currently displayed Lightbox media (`.svg` for vector
+    /// diagrams, original raster format for images).
+    pub fn save_lightbox_media(&mut self, cx: &mut Context<Self>) {
+        let Some(lb) = &self.surface.lightbox else {
+            return;
+        };
+        let raw_stem = if lb.caption.trim().is_empty() {
+            "preview"
+        } else {
+            lb.caption.trim()
+        };
+        let stem: String = raw_stem
+            .chars()
+            .map(|c| {
+                if matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+                    '_'
+                } else {
+                    c
+                }
+            })
+            .take(64)
+            .collect();
+        let stem = stem.trim().trim_matches('.');
+        let stem = if stem.is_empty() { "preview" } else { stem };
+
+        let (ext, bytes) = match &lb.media {
+            LightboxMedia::Svg { raw_bytes, .. } => ("svg", raw_bytes.clone()),
+            LightboxMedia::Raster { image, .. } => {
+                let ext = match image.format() {
+                    ImageFormat::Png => "png",
+                    ImageFormat::Jpeg => "jpg",
+                    ImageFormat::Webp => "webp",
+                    ImageFormat::Gif => "gif",
+                    ImageFormat::Svg => "svg",
+                    ImageFormat::Bmp => "bmp",
+                    ImageFormat::Tiff => "tiff",
+                    ImageFormat::Ico => "ico",
+                    ImageFormat::Pnm => "pnm",
+                };
+                (ext, image.bytes().to_vec())
+            }
+            LightboxMedia::Animated {
+                anim,
+                raw_bytes,
+                format,
+            } => {
+                if let Some(raw) = raw_bytes {
+                    let ext = match format {
+                        ImageFormatKind::Png => "png",
+                        ImageFormatKind::Webp => "webp",
+                        _ => "gif",
+                    };
+                    (ext, raw.clone())
+                } else if let Some(png) = encode_render_image_to_png(&anim.active, anim.frame_index)
+                {
+                    ("png", png)
+                } else {
+                    return;
+                }
+            }
+        };
+        let suggested = if stem.to_ascii_lowercase().ends_with(&format!(".{ext}")) {
+            stem.to_string()
+        } else {
+            format!("{stem}.{ext}")
+        };
+        self.save_raw_bytes(suggested, bytes, cx);
     }
 
     pub fn save_raw_bytes(

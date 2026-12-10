@@ -250,5 +250,11 @@ pub(super) const JA: Strings = Strings {
     tip_expand_table: "テーブルを拡大表示",
     table_modal_title: "テーブル拡大プレビュー",
     table_modal_hint: "縦横スクロール対応 · Esc で閉じる",
+    tip_expand_media: "拡大プレビュー",
+    tip_rotate_cw: "右に 90° 回転",
+    tip_checkerboard: "透過グリッド切替",
+    tip_one_to_one: "原寸表示 (1:1)",
+    tip_save: "名前を付けて保存…",
+    lightbox_default_title: "画像・図表プレビュー",
     toast_max_nested_depth: "ネストプレビューの最大階層に達しました",
 };

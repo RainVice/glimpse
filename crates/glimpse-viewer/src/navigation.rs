@@ -67,8 +67,12 @@ impl GlimpseViewer {
             if direction == 0 {
                 lb.stage.reset();
             } else {
-                lb.stage
-                    .zoom_at(lb.width, lb.height, direction as isize, None);
+                let (ew, eh) = if lb.transform.swaps_axes() {
+                    (lb.height, lb.width)
+                } else {
+                    (lb.width, lb.height)
+                };
+                lb.stage.zoom_at(ew, eh, direction as isize, None);
             }
             cx.notify();
             return;
@@ -82,9 +86,11 @@ impl GlimpseViewer {
             return;
         }
 
-        // If an interactive MediaStage exists in the active surface, zoom it.
-        let first_media_id = self.active_surface().media_stages.keys().next().cloned();
-        if let Some(media_id) = first_media_id {
+        // If a primary full-window interactive MediaStage exists, zoom it (skipping inline figures).
+        let primary_media_id = self
+            .view_for(target)
+            .and_then(|v| crate::viewer_ops::find_primary_interactive_media(&v.body));
+        if let Some(media_id) = primary_media_id {
             let (w, h) = self.media_dims_for(target, &media_id);
             let surf = self.active_surface_mut();
             if let Some(stage) = surf.media_stages.get_mut(&media_id) {
@@ -219,11 +225,9 @@ impl GlimpseViewer {
             return;
         }
 
-        // 3. If Lightbox is open, copy lightbox image.
-        if let Some(lb) = &self.surface.lightbox {
-            cx.write_to_clipboard(ClipboardItem::new_image(lb.image.as_ref()));
-            self.status_notice = Some(self.locale.strings().toast_image_copied.into());
-            cx.notify();
+        // 3. If Lightbox is open, copy lightbox image/diagram.
+        if self.surface.lightbox.is_some() {
+            self.copy_lightbox_media(cx);
             return;
         }
 
@@ -613,8 +617,7 @@ impl GlimpseViewer {
             self.surface.table_modal = None;
             cx.notify();
         } else if self.surface.lightbox.is_some() {
-            self.surface.lightbox = None;
-            cx.notify();
+            self.close_lightbox(window, cx);
         } else if self.goto_line.show {
             self.close_goto_line_bar(window, cx);
         } else if self.search.show {
@@ -641,8 +644,7 @@ impl GlimpseViewer {
             return;
         }
         if self.surface.lightbox.is_some() {
-            self.surface.lightbox = None;
-            cx.notify();
+            self.close_lightbox(window, cx);
             return;
         }
         self.dismiss_or_hide(window, cx);
@@ -966,6 +968,7 @@ mod tests {
             max_height: None,
             caption: None,
             on_click: None,
+            expandable: false,
         };
         assert!(!node_is_searchable(&media_node));
     }

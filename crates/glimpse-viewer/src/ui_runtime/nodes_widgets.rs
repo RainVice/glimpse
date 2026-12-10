@@ -197,6 +197,7 @@ pub(super) fn render_media_stage_node(
         max_height,
         caption,
         on_click,
+        expandable,
     } = node
     else {
         unreachable!();
@@ -243,6 +244,7 @@ pub(super) fn render_media_stage_node(
                 stage: &stage,
                 transform,
                 checkerboard,
+                embedded_max_height: *max_height,
             },
             MediaStageCallbacks {
                 on_wheel_zoom: Box::new(move |dir, pos, w, cx| {
@@ -268,6 +270,16 @@ pub(super) fn render_media_stage_node(
                 dispatch(target.clone(), w, cx);
             }) as Box<dyn Fn(&mut Window, &mut App) + 'static>
         });
+        let expand_cb = (*expandable).then(|| {
+            let dispatch = Rc::clone(&env.callbacks.on_dispatch);
+            let target = glimpse_core::EventTarget::host(glimpse_core::HostEffect::OpenLightbox {
+                media_id: id.clone(),
+                caption: caption.clone(),
+            });
+            Box::new(move |w: &mut Window, cx: &mut App| {
+                dispatch(target.clone(), w, cx);
+            }) as Box<dyn Fn(&mut Window, &mut App) + 'static>
+        });
         render_inline_media(
             InlineMediaProps {
                 id,
@@ -276,8 +288,11 @@ pub(super) fn render_media_stage_node(
                 height: height.or(inferred_h),
                 max_height: *max_height,
                 caption: caption.as_deref(),
+                expandable: *expandable,
+                strings: env.strings,
             },
             click_cb,
+            expand_cb,
             cx,
         )
     }
@@ -377,11 +392,23 @@ pub(super) fn render_button_node(node: &UiNode, env: &UiRenderEnv<'_>, cx: &App)
     } else {
         btn.compact()
     };
+    let live_label = match action {
+        glimpse_core::EventTarget::Host {
+            effect: glimpse_core::HostEffect::MediaReset { media_id },
+        } => env
+            .surface
+            .media_stages
+            .get(media_id)
+            .and_then(|st| st.zoom_percent())
+            .map(|p| format!("{p}%"))
+            .or_else(|| label.clone()),
+        _ => label.clone(),
+    };
     if let Some(tok) = live_icon {
         btn = btn.icon(map_icon(tok));
     }
-    if let Some(lbl) = label {
-        btn = btn.label(lbl.clone());
+    if let Some(lbl) = live_label {
+        btn = btn.label(lbl);
     }
     if let Some(tip) = tooltip {
         btn = btn.tooltip(tip.clone());
@@ -545,6 +572,25 @@ fn resolve_media_surface<'a>(
     source: &MediaSource,
     env: &'a UiRenderEnv<'a>,
 ) -> (Option<PreparedMediaSurface<'a>>, Option<u32>, Option<u32>) {
+    let known_dims = env
+        .surface
+        .media_dims
+        .get(media_id)
+        .copied()
+        .or_else(|| match source {
+            MediaSource::FilePath { path } => {
+                env.surface.file_images.get(path).map(|(_, w, h)| (*w, *h))
+            }
+            MediaSource::RemoteUrl { url } => env
+                .surface
+                .remote_images
+                .get(url)
+                .map(|(_, w, h)| (*w, *h))
+                .or_else(|| env.surface.media_dims.get(url).copied()),
+            _ => None,
+        });
+    let (kw, kh) = known_dims.map_or((None, None), |(w, h)| (Some(w), Some(h)));
+
     // 1. Native multi-frame animated GIF/APNG/WebP (already carries any active D4 transform).
     if let Some(anim) = env.surface.animated_rasters.get(media_id) {
         return (
@@ -552,27 +598,19 @@ fn resolve_media_surface<'a>(
                 &anim.active,
                 anim.frame_index,
             )),
-            None,
-            None,
+            kw,
+            kh,
         );
     }
 
     // 2. Transformed static raster GPU RenderImage takes precedence when rotated/flipped.
     if let Some((render_img, _)) = env.surface.transformed_rasters.get(media_id) {
-        return (
-            Some(PreparedMediaSurface::Rendered(render_img, 0)),
-            None,
-            None,
-        );
+        return (Some(PreparedMediaSurface::Rendered(render_img, 0)), kw, kh);
     }
 
     // 3. Dynamically rasterized pure-Rust SVG takes precedence when present for this node/blob.
     if let Some((render_img, _)) = env.surface.rendered_svgs.get(media_id) {
-        return (
-            Some(PreparedMediaSurface::Rendered(render_img, 0)),
-            None,
-            None,
-        );
+        return (Some(PreparedMediaSurface::Rendered(render_img, 0)), kw, kh);
     }
 
     match source {
@@ -583,65 +621,55 @@ fn resolve_media_surface<'a>(
                         &anim.active,
                         anim.frame_index,
                     )),
-                    None,
-                    None,
+                    kw,
+                    kh,
                 );
             }
             if let Some((render_img, _)) = env.surface.rendered_svgs.get(blob_id) {
-                return (
-                    Some(PreparedMediaSurface::Rendered(render_img, 0)),
-                    None,
-                    None,
-                );
+                return (Some(PreparedMediaSurface::Rendered(render_img, 0)), kw, kh);
             }
             if let Some(img) = env.surface.blob_images.get(blob_id) {
-                return (Some(PreparedMediaSurface::Raster(img)), None, None);
+                return (Some(PreparedMediaSurface::Raster(img)), kw, kh);
             }
-            (None, None, None)
+            (None, kw, kh)
         }
         MediaSource::FilePath { path } => {
             if let Some(anim) = env.surface.animated_rasters.get(path) {
-                let dims = env.surface.file_images.get(path).map(|(_, w, h)| (*w, *h));
                 return (
                     Some(PreparedMediaSurface::Rendered(
                         &anim.active,
                         anim.frame_index,
                     )),
-                    dims.map(|d| d.0),
-                    dims.map(|d| d.1),
+                    kw,
+                    kh,
                 );
             }
             if let Some((img, w, h)) = env.surface.file_images.get(path) {
                 (Some(PreparedMediaSurface::Raster(img)), Some(*w), Some(*h))
             } else {
-                (None, None, None)
+                (None, kw, kh)
             }
         }
         MediaSource::RemoteUrl { url } => {
             if let Some(anim) = env.surface.animated_rasters.get(url) {
-                let dims = env.surface.remote_images.get(url).map(|(_, w, h)| (*w, *h));
                 return (
                     Some(PreparedMediaSurface::Rendered(
                         &anim.active,
                         anim.frame_index,
                     )),
-                    dims.map(|d| d.0),
-                    dims.map(|d| d.1),
+                    kw,
+                    kh,
                 );
             }
             if let Some((render_img, _)) = env.surface.rendered_svgs.get(url) {
-                return (
-                    Some(PreparedMediaSurface::Rendered(render_img, 0)),
-                    None,
-                    None,
-                );
+                return (Some(PreparedMediaSurface::Rendered(render_img, 0)), kw, kh);
             }
             if let Some((img, w, h)) = env.surface.remote_images.get(url) {
                 (Some(PreparedMediaSurface::Raster(img)), Some(*w), Some(*h))
             } else {
-                (None, None, None)
+                (None, kw, kh)
             }
         }
-        MediaSource::SvgMarkup { .. } => (None, None, None),
+        MediaSource::SvgMarkup { .. } => (None, kw, kh),
     }
 }

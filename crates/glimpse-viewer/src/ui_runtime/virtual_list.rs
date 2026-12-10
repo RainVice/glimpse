@@ -143,7 +143,7 @@ where
             .track_scroll(scroll_handle)
             .child(rows)
     } else {
-        let flush_doc = layout.max_content_width.is_some();
+        let flush_doc = synced_active_idx.is_none();
         let mut vp = div()
             .id(ElementId::Name(format!("vlist-{id}").into()))
             .flex()

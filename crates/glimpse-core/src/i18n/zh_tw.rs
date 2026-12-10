@@ -250,5 +250,11 @@ pub(super) const ZH_TW: Strings = Strings {
     tip_expand_table: "全視窗預覽表格",
     table_modal_title: "表格全視窗預覽",
     table_modal_hint: "支援橫向與縱向捲動 · Esc 關閉",
+    tip_expand_media: "全視窗預覽",
+    tip_rotate_cw: "順時針旋轉 90°",
+    tip_checkerboard: "切換透明背景格線",
+    tip_one_to_one: "原始尺寸 (1:1)",
+    tip_save: "另存新檔…",
+    lightbox_default_title: "圖片與圖表預覽",
     toast_max_nested_depth: "已達最大巢狀預覽層級",
 };

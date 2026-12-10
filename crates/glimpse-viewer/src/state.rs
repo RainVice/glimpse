@@ -142,12 +142,35 @@ pub struct ActiveWebFrame {
     pub wait_ipc_ready: bool,
 }
 
+/// Cached rasterized SVG paired with its `(device_w, device_h, canonical_transform_code)` key.
+pub type RenderedSvgEntry = (Arc<RenderImage>, (u32, u32, u8));
+
+/// Multi-format visual media rendered inside the host full-window Lightbox modal.
+pub enum LightboxMedia {
+    Raster {
+        image: Arc<Image>,
+        transformed: Option<(Arc<RenderImage>, u8)>,
+    },
+    Svg {
+        raw_bytes: Vec<u8>,
+        parsed: Option<(Arc<ParsedSvg>, u8)>,
+        rendered: Option<RenderedSvgEntry>,
+    },
+    Animated {
+        anim: AnimatedRasterState,
+        raw_bytes: Option<Vec<u8>>,
+        format: glimpse_core::ImageFormatKind,
+    },
+}
+
 pub struct LightboxState {
-    pub image: Arc<Image>,
+    pub media: LightboxMedia,
     pub caption: String,
     pub width: u32,
     pub height: u32,
     pub stage: ImageStageState,
+    pub transform: ImageTransform,
+    pub checkerboard: bool,
 }
 
 /// Host-native full-window preview modal for expanded `UiNode::RichTable` cards.
@@ -161,8 +184,6 @@ pub struct TableModalState {
 
 /// A single viewport-highlighted slice paired with its GPUI style runs.
 pub type ViewportHighlightEntry = (ViewportSliceKey, Vec<(Range<usize>, HighlightStyle)>);
-/// Cached rasterized SVG paired with its `(device_w, device_h, canonical_transform_code)` key.
-pub type RenderedSvgEntry = (Arc<RenderImage>, (u32, u32, u8));
 
 /// Async viewport highlight result returned from `glimpse-worker`'s highlight capability provider.
 pub struct ViewportHighlightResult {
@@ -186,8 +207,10 @@ pub struct ViewSurfaceState {
     pub parsed_svgs: HashMap<String, (Arc<ParsedSvg>, u8)>,
     /// Rasterized GPU `RenderImage` cache keyed by media_id + `(device_w, device_h, canonical_transform_code)`.
     pub rendered_svgs: HashMap<String, RenderedSvgEntry>,
-    /// Source descriptors of interactive `MediaStage` nodes for on-demand raster rotation/flip.
+    /// Source descriptors of all `MediaStage` nodes for raster transforms and Lightbox expansion.
     pub media_sources: HashMap<String, MediaSource>,
+    /// Sniffed/parsed natural pixel dimensions `(w, h)` keyed by media_id for accurate fit/zoom math.
+    pub media_dims: HashMap<String, (u32, u32)>,
     /// Transformed raster GPU `RenderImage` cache keyed by `(media_id -> (RenderImage, canonical_code))`.
     pub transformed_rasters: HashMap<String, (Arc<RenderImage>, u8)>,
     /// Native multi-frame animated GIF/APNG/WebP playback states keyed by media_id (or blob_id/path/url).

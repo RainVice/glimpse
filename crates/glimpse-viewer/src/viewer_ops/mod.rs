@@ -21,9 +21,13 @@ use gpui_kit::*;
 
 use crate::{
     ipc_queue::open_via_worker_cached_cancellable,
-    state::{EmbeddedSlotState, GlimpseViewer, SurfaceTarget, TableModalState, ViewSurfaceState},
+    state::{
+        EmbeddedSlotState, GlimpseViewer, LightboxMedia, LightboxState, SurfaceTarget,
+        TableModalState, ViewSurfaceState,
+    },
 };
 
+pub(crate) use surfaces::find_primary_interactive_media;
 use surfaces::{find_media_dims, rebuild_vt_caches_for};
 
 impl GlimpseViewer {
@@ -140,6 +144,35 @@ impl GlimpseViewer {
         cx.notify();
     }
 
+    /// Releases GPU textures owned exclusively by `lb` (never evicting shared surface `Arc<Image>`s).
+    pub fn drop_lightbox_images(lb: LightboxState, window: &mut Window) {
+        match lb.media {
+            LightboxMedia::Raster { transformed, .. } => {
+                if let Some((render_img, _)) = transformed {
+                    let _ = window.drop_image(render_img);
+                }
+            }
+            LightboxMedia::Svg { rendered, .. } => {
+                if let Some((render_img, _)) = rendered {
+                    let _ = window.drop_image(render_img);
+                }
+            }
+            LightboxMedia::Animated { anim, .. } => {
+                if !Arc::ptr_eq(&anim.active, &anim.base) {
+                    let _ = window.drop_image(anim.active);
+                }
+            }
+        }
+    }
+
+    /// Closes the full-window Lightbox modal and immediately frees any Lightbox-owned GPU textures.
+    pub fn close_lightbox(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(lb) = self.surface.lightbox.take() {
+            Self::drop_lightbox_images(lb, window);
+            cx.notify();
+        }
+    }
+
     /// Releases all GPU image textures & SVG `RenderImage`s owned by `surface` immediately via
     /// `window.drop_image` + `remove_asset` so switching files or hiding never accumulates VRAM/RAM.
     pub fn release_surface_images_for(
@@ -159,6 +192,9 @@ impl GlimpseViewer {
             }
             let _ = window.drop_image(anim.base);
         }
+        if let Some(lb) = surface.lightbox.take() {
+            Self::drop_lightbox_images(lb, window);
+        }
         let mut drop_img = |img: Arc<Image>| {
             if let Some(render_img) = img.clone().get_render_image(window, cx) {
                 let _ = window.drop_image(render_img);
@@ -174,13 +210,11 @@ impl GlimpseViewer {
         for (_, (img, _, _)) in surface.remote_images.drain() {
             drop_img(img);
         }
-        if let Some(lb) = surface.lightbox.take() {
-            drop_img(lb.image);
-        }
         surface.table_modal = None;
         surface.svg_sources.clear();
         surface.parsed_svgs.clear();
         surface.media_sources.clear();
+        surface.media_dims.clear();
     }
 
     pub fn release_surface_images(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -241,12 +275,88 @@ impl GlimpseViewer {
     }
 
     pub fn media_dims_for(&self, target: SurfaceTarget, media_id: &str) -> (u32, u32) {
+        if let Some(sf) = self.surface_opt(target) {
+            if let Some(&(w, h)) = sf.media_dims.get(media_id) {
+                return (w.max(1), h.max(1));
+            }
+            if let Some(src) = sf.media_sources.get(media_id) {
+                match src {
+                    glimpse_core::MediaSource::FilePath { path } => {
+                        if let Some((_, w, h)) = sf.file_images.get(path) {
+                            return ((*w).max(1), (*h).max(1));
+                        }
+                    }
+                    glimpse_core::MediaSource::RemoteUrl { url } => {
+                        if let Some((_, w, h)) = sf.remote_images.get(url) {
+                            return ((*w).max(1), (*h).max(1));
+                        }
+                        if let Some(&(w, h)) = sf.media_dims.get(url) {
+                            return (w.max(1), h.max(1));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
         if let Some(v) = self.view_for(target)
             && let Some((w, h)) = find_media_dims(&v.body, media_id)
         {
             return (w.unwrap_or(800).max(1), h.unwrap_or(600).max(1));
         }
         (800, 600)
+    }
+
+    /// Continues any active Lightbox or `MediaStage` pan drag at window level so pointer motion
+    /// stays smooth even when crossing outside the stage container.
+    pub fn update_active_media_drags(
+        &mut self,
+        pos: Point<Pixels>,
+        left_pressed: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let mut changed = false;
+        let mut step = |st: &mut crate::ui_runtime::media_stage::ImageStageState| {
+            if st.drag_origin.is_some() {
+                changed |= if left_pressed {
+                    st.update_drag(pos)
+                } else {
+                    st.end_drag()
+                };
+            }
+        };
+        if let Some(lb) = &mut self.surface.lightbox {
+            step(&mut lb.stage);
+        }
+        for st in self.surface.media_stages.values_mut() {
+            step(st);
+        }
+        for emb in &mut self.embedded_stack {
+            for st in emb.surface.media_stages.values_mut() {
+                step(st);
+            }
+        }
+        if changed {
+            cx.notify();
+        }
+    }
+
+    /// Terminates any active Lightbox or `MediaStage` pan drag on mouse release (including out-of-window).
+    pub fn end_all_media_drags(&mut self, cx: &mut Context<Self>) {
+        let mut changed = false;
+        if let Some(lb) = &mut self.surface.lightbox {
+            changed |= lb.stage.end_drag();
+        }
+        for st in self.surface.media_stages.values_mut() {
+            changed |= st.end_drag();
+        }
+        for emb in &mut self.embedded_stack {
+            for st in emb.surface.media_stages.values_mut() {
+                changed |= st.end_drag();
+            }
+        }
+        if changed {
+            cx.notify();
+        }
     }
 
     pub fn rebuild_prepared_text_caches(&mut self) {
