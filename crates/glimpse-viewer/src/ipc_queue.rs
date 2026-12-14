@@ -7,7 +7,7 @@ use std::{
 };
 
 use glimpse_core::{CacheKey, FileProbe, PluginView, PreviewCache};
-use glimpse_ipc::{DaemonCommand, IpcServer, read_message};
+use glimpse_ipc::{DaemonCommand, IpcServer, read_daemon_command};
 use glimpse_ui::Window;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use tracing::{debug, warn};
@@ -158,7 +158,7 @@ pub fn spawn_viewer_ipc_listener(server: IpcServer) -> Arc<AsyncIpcQueue> {
                     }
                 };
 
-                match read_message::<DaemonCommand>(&mut stream) {
+                match read_daemon_command(&mut stream) {
                     Ok(cmd) => {
                         let is_quit = matches!(cmd, DaemonCommand::Quit);
                         tx.push(cmd);

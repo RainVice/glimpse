@@ -150,6 +150,15 @@ impl PlatformBridge for WindowsPlatform {
         hooks::set_mouse_follow_enabled(enabled);
     }
 
+    fn set_overlay_escape_watcher(
+        &self,
+        viewer_hwnd: isize,
+        enabled: bool,
+        on_escape: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
+    ) {
+        hooks::set_overlay_escape_watcher(viewer_hwnd, enabled, on_escape);
+    }
+
     fn run_tray_loop(&self, on_command: Box<dyn Fn(TrayCommand) + Send + 'static>) -> Result<bool> {
         tray::run_tray_loop(on_command)
     }

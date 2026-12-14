@@ -139,6 +139,16 @@ pub trait PlatformBridge: Send + Sync {
     /// Dynamically attaches or detaches the OS low-level mouse hook so mouse movement incurs
     /// 0 callbacks whenever the preview overlay is hidden.
     fn set_mouse_follow_enabled(&self, _enabled: bool) {}
+    /// Dynamically attaches or detaches a lightweight, non-swallowing Escape key watcher on
+    /// Windows strictly while the floating preview overlay is visible (`SWP_NOACTIVATE`), invoking
+    /// `on_escape` only when another window (e.g. Arke / Explorer) holds foreground focus.
+    fn set_overlay_escape_watcher(
+        &self,
+        _viewer_hwnd: isize,
+        _enabled: bool,
+        _on_escape: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
+    ) {
+    }
     fn run_tray_loop(&self, on_command: Box<dyn Fn(TrayCommand) + Send + 'static>) -> Result<bool>;
     /// Updates the system tray icon badge (red dot), tooltip, and dynamic menu state.
     fn update_tray_state(&self, _state: TrayBadgeState) {}

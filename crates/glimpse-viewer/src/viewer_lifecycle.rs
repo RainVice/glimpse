@@ -251,6 +251,16 @@ impl GlimpseViewer {
             viewer.prewarm_worker_async(cx);
         }
 
+        let queue = ipc_queue.unwrap_or_else(AsyncIpcQueue::new);
+        let esc_queue = Arc::clone(&queue);
+        native_platform().set_overlay_escape_watcher(
+            raw_hwnd,
+            !hidden_mode,
+            Some(Arc::new(move || {
+                esc_queue.push(DaemonCommand::Close);
+            })),
+        );
+
         if !hidden_mode {
             viewer.reveal_generation = 1;
             if !viewer.paths.is_empty() {
@@ -260,22 +270,20 @@ impl GlimpseViewer {
             notify_daemon_viewer_visibility(true);
         }
 
-        // 1. Zero-latency IPC receiver: wakes GPUI in <0.1ms on trigger hotkey with 0% idle CPU.
-        if let Some(queue) = ipc_queue {
-            cx.spawn_in(window, async move |weak_self, cx| {
-                while let Some(cmd) = queue.recv().await {
-                    let keep_running = weak_self
-                        .update_in(cx, |this, window, cx| {
-                            this.handle_daemon_command(cmd, window, cx)
-                        })
-                        .unwrap_or(false);
-                    if !keep_running {
-                        break;
-                    }
+        // 1. Zero-latency IPC & Escape command receiver: wakes GPUI in <0.1ms with 0% idle CPU.
+        cx.spawn_in(window, async move |weak_self, cx| {
+            while let Some(cmd) = queue.recv().await {
+                let keep_running = weak_self
+                    .update_in(cx, |this, window, cx| {
+                        this.handle_daemon_command(cmd, window, cx)
+                    })
+                    .unwrap_or(false);
+                if !keep_running {
+                    break;
                 }
-            })
-            .detach();
-        }
+            }
+        })
+        .detach();
 
         // 2. Event-driven UI maintenance loop:
         //    - Wakes immediately via `maintenance_wake` on IPC, async image/highlight completion,
@@ -894,6 +902,7 @@ impl GlimpseViewer {
             | DaemonCommand::Notify { .. }
             | DaemonCommand::ViewerVisibilityChanged { .. } => true,
             DaemonCommand::Quit => {
+                native_platform().set_overlay_escape_watcher(self.raw_hwnd, false, None);
                 self.native_surface.destroy_all();
                 self.worker.shutdown();
                 self.webview.destroy();
@@ -924,6 +933,7 @@ impl GlimpseViewer {
                 idle_secs = self.idle_exit_secs,
                 "warm viewer idle timeout reached outside file manager; releasing GPU/UI memory"
             );
+            native_platform().set_overlay_escape_watcher(self.raw_hwnd, false, None);
             self.native_surface.destroy_all();
             self.worker.shutdown();
             self.webview.destroy();
@@ -985,6 +995,7 @@ impl GlimpseViewer {
         self.visible = true;
         if was_hidden {
             self.reveal_window_shown = false;
+            native_platform().set_overlay_escape_watcher(self.raw_hwnd, true, None);
             notify_daemon_viewer_visibility(true);
         }
         self.idle_since = None;
@@ -1076,6 +1087,7 @@ impl GlimpseViewer {
         window.focus(&self.focus_handle, cx);
 
         self.active_slider = None;
+        native_platform().set_overlay_escape_watcher(self.raw_hwnd, false, None);
         self.native_surface.destroy_all();
         self.webview.hide_and_clear();
         self.loading_target = None;

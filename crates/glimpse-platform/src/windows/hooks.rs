@@ -18,10 +18,10 @@ use windows::Win32::{
         },
         WindowsAndMessaging::{
             CallNextHookEx, DispatchMessageW, EVENT_SYSTEM_FOREGROUND, GetForegroundWindow,
-            GetMessageW, HHOOK, KBDLLHOOKSTRUCT, MSG, PostThreadMessageW, SetWindowsHookExW,
-            TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL,
-            WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_KEYDOWN, WM_LBUTTONUP,
-            WM_SYSKEYDOWN,
+            GetMessageW, HHOOK, KBDLLHOOKSTRUCT, MSG, PM_NOREMOVE, PeekMessageW,
+            PostThreadMessageW, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx,
+            WH_KEYBOARD_LL, WH_MOUSE_LL, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP,
+            WM_KEYDOWN, WM_LBUTTONUP, WM_SYSKEYDOWN,
         },
     },
 };
@@ -255,6 +255,134 @@ unsafe extern "system" fn ll_mouse_proc(code: i32, wparam: WPARAM, lparam: LPARA
         && let Some(tx) = HOOK_SENDER.get()
     {
         let _ = tx.try_send(HookKey::MouseClick);
+    }
+
+    // SAFETY: Always chain to the next hook immediately.
+    unsafe { CallNextHookEx(None, code, wparam, lparam) }
+}
+
+const WM_TOGGLE_ESC_HOOK: u32 = WM_APP + 2;
+const WM_ESC_FIRED: u32 = WM_APP + 3;
+
+static ESC_THREAD_ONCE: std::sync::Once = std::sync::Once::new();
+static ESC_HOOK_THREAD_ID: AtomicU32 = AtomicU32::new(0);
+static ESC_HOOK_WANTED: AtomicBool = AtomicBool::new(false);
+static ESC_VIEWER_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+static ESC_CALLBACK: OnceLock<std::sync::Arc<dyn Fn() + Send + Sync>> = OnceLock::new();
+
+fn sync_escape_hook(esc_hook: &mut Option<HHOOK>) {
+    let want = ESC_HOOK_WANTED.load(Ordering::Acquire);
+    if want && esc_hook.is_none() {
+        // SAFETY: Installed on our dedicated message-loop thread only while overlay is visible.
+        match unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_escape_proc), None, 0) } {
+            Ok(h) => *esc_hook = Some(h),
+            Err(err) => warn!(error = %err, "failed to install visibility-scoped Escape hook"),
+        }
+    } else if !want && let Some(h) = esc_hook.take() {
+        // SAFETY: Unhooks the Escape hook owned by this thread immediately when overlay hides.
+        let _ = unsafe { UnhookWindowsHookEx(h) };
+    }
+}
+
+/// Attaches or detaches a non-swallowing `VK_ESCAPE` hook strictly while the floating preview
+/// overlay is visible so pressing `Esc` in Arke, Explorer, or any other foreground app dismisses
+/// the unpinned overlay without needing to click the preview window first.
+pub(super) fn set_overlay_escape_watcher(
+    viewer_hwnd: isize,
+    enabled: bool,
+    on_escape: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
+) {
+    if viewer_hwnd != 0 {
+        ESC_VIEWER_HWND.store(viewer_hwnd, Ordering::Release);
+    }
+    if let Some(cb) = on_escape {
+        let _ = ESC_CALLBACK.set(cb);
+    }
+    let prev = ESC_HOOK_WANTED.swap(enabled, Ordering::AcqRel);
+    if !enabled && !prev {
+        return;
+    }
+
+    if enabled {
+        ESC_THREAD_ONCE.call_once(|| {
+            let _ = std::thread::Builder::new()
+                .name("glimpse-esc-hook".to_string())
+                .spawn(|| {
+                    let mut msg = MSG::default();
+                    // SAFETY: Force-creates this thread's Win32 message queue before publishing
+                    // its thread ID so `PostThreadMessageW` can never race with queue creation.
+                    unsafe {
+                        let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
+                    }
+                    let tid = unsafe { GetCurrentThreadId() };
+                    ESC_HOOK_THREAD_ID.store(tid, Ordering::Release);
+
+                    let mut esc_hook: Option<HHOOK> = None;
+                    sync_escape_hook(&mut esc_hook);
+
+                    while unsafe { GetMessageW(&mut msg, None, 0, 0) }.as_bool() {
+                        if msg.hwnd.0.is_null() {
+                            if msg.message == WM_TOGGLE_ESC_HOOK {
+                                sync_escape_hook(&mut esc_hook);
+                                continue;
+                            }
+                            if msg.message == WM_ESC_FIRED {
+                                if let Some(cb) = ESC_CALLBACK.get() {
+                                    cb();
+                                }
+                                continue;
+                            }
+                        }
+                        unsafe {
+                            let _ = TranslateMessage(&msg);
+                            DispatchMessageW(&msg);
+                        }
+                    }
+
+                    ESC_HOOK_THREAD_ID.store(0, Ordering::Release);
+                    if let Some(h) = esc_hook {
+                        let _ = unsafe { UnhookWindowsHookEx(h) };
+                    }
+                });
+        });
+    }
+
+    let tid = ESC_HOOK_THREAD_ID.load(Ordering::Acquire);
+    if tid != 0 {
+        // SAFETY: Posts a thread message to our own `glimpse-esc-hook` loop so hook attachment and
+        // detachment always happen on the hook-owning thread.
+        let _ = unsafe { PostThreadMessageW(tid, WM_TOGGLE_ESC_HOOK, WPARAM(0), LPARAM(0)) };
+    }
+}
+
+/// Lock-free, zero-allocation low-level Escape hook (<10µs, never swallows the keystroke).
+unsafe extern "system" fn ll_escape_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    let msg = wparam.0 as u32;
+    if code >= 0 && (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) {
+        // SAFETY: `lparam` points to `KBDLLHOOKSTRUCT` for WH_KEYBOARD_LL.
+        let kb = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
+        if (kb.vkCode & 0xFFFF) == VK_ESCAPE.0 as u32 {
+            let no_mods = unsafe {
+                GetAsyncKeyState(VK_CONTROL.0 as i32) >= 0
+                    && GetAsyncKeyState(VK_MENU.0 as i32) >= 0
+                    && GetAsyncKeyState(VK_SHIFT.0 as i32) >= 0
+                    && GetAsyncKeyState(VK_LWIN.0 as i32) >= 0
+                    && GetAsyncKeyState(VK_RWIN.0 as i32) >= 0
+            };
+            let viewer_hwnd = ESC_VIEWER_HWND.load(Ordering::Acquire);
+            if no_mods && viewer_hwnd != 0 {
+                let fg = unsafe { GetForegroundWindow() };
+                // Only dismiss via hook when another window (e.g. Arke / Explorer) holds focus;
+                // when Glimpse itself is focused, GPUI's own `Dismiss` handles Search/Lightbox/Esc.
+                if fg.0 as isize != viewer_hwnd {
+                    let tid = ESC_HOOK_THREAD_ID.load(Ordering::Acquire);
+                    if tid != 0 {
+                        let _ =
+                            unsafe { PostThreadMessageW(tid, WM_ESC_FIRED, WPARAM(0), LPARAM(0)) };
+                    }
+                }
+            }
+        }
     }
 
     // SAFETY: Always chain to the next hook immediately.

@@ -261,6 +261,7 @@ pub fn run_viewer(args: &[OsString]) {
 
     let mut serve_mode = false;
     let mut hidden_mode = false;
+    let mut toggle_mode = false;
     let mut plugins_mode = false;
     let mut manager_tab = PluginManagerTab::Installed;
     let mut manager_query: Option<String> = None;
@@ -271,6 +272,8 @@ pub fn run_viewer(args: &[OsString]) {
             serve_mode = true;
         } else if s == "--hidden" {
             hidden_mode = true;
+        } else if s == "--toggle" {
+            toggle_mode = true;
         } else if s == "--plugins" {
             plugins_mode = true;
         } else if let Some(tab_val) = s.strip_prefix("--tab=") {
@@ -308,11 +311,18 @@ pub fn run_viewer(args: &[OsString]) {
             }
             Err(IpcError::Io(err)) if err.kind() == ErrorKind::AddrInUse => {
                 if !initial_paths.is_empty() {
-                    let cmd = DaemonCommand::Preview {
-                        req_id: RequestId(1),
-                        paths: initial_paths,
-                        only_if_visible: false,
-                        respect_pin: false,
+                    let cmd = if toggle_mode {
+                        DaemonCommand::Toggle {
+                            req_id: RequestId(1),
+                            paths: initial_paths,
+                        }
+                    } else {
+                        DaemonCommand::Preview {
+                            req_id: RequestId(1),
+                            paths: initial_paths,
+                            only_if_visible: false,
+                            respect_pin: false,
+                        }
                     };
                     let _ = send_message(&ep, &cmd);
                 }

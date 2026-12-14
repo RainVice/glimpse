@@ -20,7 +20,7 @@ use glimpse_core::{
 };
 use glimpse_ipc::{
     DaemonCommand, IpcError, IpcServer, daemon_endpoint, is_endpoint_alive, manager_endpoint,
-    read_message, send_message, viewer_endpoint,
+    read_daemon_command, send_message, viewer_endpoint,
 };
 use glimpse_platform::{HookKey, PlatformBridge, TrayCommand, native_platform};
 use tracing::{debug, info, warn};
@@ -202,7 +202,7 @@ fn spawn_ipc_server(
                     }
                 };
 
-                let cmd = match read_message::<DaemonCommand>(&mut stream) {
+                let cmd = match read_daemon_command(&mut stream) {
                     Ok(cmd) => cmd,
                     Err(err) => {
                         debug!(error = %err, "ignoring empty/invalid daemon IPC connection");
@@ -435,13 +435,20 @@ fn spawn_foreground_worker(
     Ok(())
 }
 
-fn dispatch_direct_files(paths: Vec<PathBuf>) -> Result<()> {
+fn dispatch_direct_files(paths: Vec<PathBuf>, toggle_mode: bool) -> Result<()> {
     let abs_paths: Vec<PathBuf> = paths.into_iter().map(absolutize_path).collect();
-    let cmd = DaemonCommand::Preview {
-        req_id: RequestId(1),
-        paths: abs_paths.clone(),
-        only_if_visible: false,
-        respect_pin: false,
+    let cmd = if toggle_mode {
+        DaemonCommand::Toggle {
+            req_id: RequestId(1),
+            paths: abs_paths.clone(),
+        }
+    } else {
+        DaemonCommand::Preview {
+            req_id: RequestId(1),
+            paths: abs_paths.clone(),
+            only_if_visible: false,
+            respect_pin: false,
+        }
     };
 
     if send_message(&viewer_endpoint(), &cmd).is_ok() {
@@ -452,8 +459,12 @@ fn dispatch_direct_files(paths: Vec<PathBuf>) -> Result<()> {
     }
 
     let bin = current_glimpse_exe();
-    Command::new(&bin)
-        .args(["--viewer", "--serve"])
+    let mut spawn = Command::new(&bin);
+    spawn.args(["--viewer", "--serve"]);
+    if toggle_mode {
+        spawn.arg("--toggle");
+    }
+    spawn
         .args(&abs_paths)
         .spawn()
         .with_context(|| format!("failed to launch Glimpse --viewer: {}", bin.display()))?;
@@ -475,15 +486,16 @@ pub fn run_daemon(args: &[OsString]) -> Result<()> {
         return Ok(());
     }
 
-    // Support direct file invocation (drag-and-drop onto Glimpse.exe, "Open with Glimpse",
-    // or double-clicking a `.glimpseplugin` package) without spawning a console window.
+    // Support direct file invocation (Arke / external launchers, drag-and-drop onto Glimpse.exe,
+    // "Open with Glimpse", or double-clicking a `.glimpseplugin` package).
+    let toggle_mode = args.iter().any(|a| a.to_string_lossy() == "--toggle");
     let direct_paths: Vec<PathBuf> = args
         .iter()
         .filter(|arg| !arg.to_string_lossy().starts_with("--"))
         .map(PathBuf::from)
         .collect();
     if !direct_paths.is_empty() {
-        return dispatch_direct_files(direct_paths);
+        return dispatch_direct_files(direct_paths, toggle_mode);
     }
 
     let config = AppConfig::load();

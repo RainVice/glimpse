@@ -86,7 +86,8 @@ mod imp {
 
     use windows::Win32::{
         Foundation::{
-            CloseHandle, ERROR_ACCESS_DENIED, ERROR_PIPE_CONNECTED, HANDLE, INVALID_HANDLE_VALUE,
+            CloseHandle, ERROR_ACCESS_DENIED, ERROR_BROKEN_PIPE, ERROR_PIPE_CONNECTED, HANDLE,
+            INVALID_HANDLE_VALUE,
         },
         Storage::FileSystem::{
             FILE_FLAG_FIRST_PIPE_INSTANCE, FlushFileBuffers, PIPE_ACCESS_DUPLEX, ReadFile,
@@ -143,11 +144,11 @@ mod imp {
                     let max_len = buf.len().min(u32::MAX as usize);
                     let chunk = &mut buf[..max_len];
                     // SAFETY: `handle` is a valid connected named pipe owned by `self`.
-                    unsafe {
-                        ReadFile(*handle, Some(chunk), Some(&mut read_bytes), None)
-                            .map_err(|e| std::io::Error::from_raw_os_error(e.code().0))?;
+                    match unsafe { ReadFile(*handle, Some(chunk), Some(&mut read_bytes), None) } {
+                        Ok(()) => Ok(read_bytes as usize),
+                        Err(e) if e.code() == ERROR_BROKEN_PIPE.to_hresult() => Ok(0),
+                        Err(e) => Err(std::io::Error::from_raw_os_error(e.code().0)),
                     }
-                    Ok(read_bytes as usize)
                 }
             }
         }
