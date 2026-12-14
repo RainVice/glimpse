@@ -17,7 +17,7 @@ use glimpse_core::{
     build_hex_fallback_view, format_bytes, format_epoch_utc,
 };
 use glimpse_platform::{PlatformBridge, native_platform};
-use gpui_kit::*;
+use glimpse_ui::*;
 
 use crate::{
     ipc_queue::open_via_worker_cached_cancellable,

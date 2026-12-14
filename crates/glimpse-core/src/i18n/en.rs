@@ -138,6 +138,12 @@ pub(super) const EN: Strings = Strings {
     tray_theme_system: "Follow System",
     tray_theme_light: "Light",
     tray_theme_dark: "Dark",
+    tray_theme_gray: "Gray",
+    settings_density_title: "Interface Density",
+    settings_density_desc: "Adjust padding, corner radius, and bar height across preview and manager windows.",
+    settings_density_compact: "Compact",
+    settings_density_standard: "Standard",
+    settings_density_comfortable: "Comfortable",
     tray_lang_system: "System Default",
     tray_quit: "Quit Glimpse",
 

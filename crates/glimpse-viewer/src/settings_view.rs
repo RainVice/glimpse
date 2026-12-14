@@ -1,22 +1,13 @@
 use glimpse_core::{
     AppConfig, AppUpdateManifest, CURRENT_APP_VERSION, DEFAULT_IDLE_EXIT_SECS, HotkeyConfig,
     HotkeyModifiers, HotkeySlot, HotkeySpec, HotkeyValidationError, Locale, Strings,
-    ThemePreference, normalize_key_name, validate_for_slot,
+    ThemePreference, UiDensity, normalize_key_name, validate_for_slot,
 };
 use glimpse_ipc::{DaemonCommand, daemon_endpoint, send_message, viewer_endpoint};
 use glimpse_platform::{PlatformBridge, native_platform};
-use gpui_kit::{
-    assets::IconName as LucideIcon,
-    base::{Disableable as _, Scrollbar},
-    component::{
-        ActiveTheme, Icon,
-        button::{Button, ButtonVariant, ButtonVariants},
-    },
-    prelude::FluentBuilder as _,
-    *,
-};
+use glimpse_ui::{IconName as LucideIcon, prelude::FluentBuilder as _, *};
 
-use crate::ui_runtime::{active_accent_colors, islands_primary_variant};
+use crate::ui_runtime::{active_accent_colors, primary_accent_variant};
 
 /// Live state of manual Glimpse core update checks & installs inside the Settings tab.
 #[derive(Debug, Clone, Default)]
@@ -39,6 +30,7 @@ pub struct SettingsState {
     pub app_update: AppUpdateUiState,
     pub hotkeys: HotkeyConfig,
     pub language_override: Option<String>,
+    pub ui_density: UiDensity,
     pub recording_slot: Option<HotkeySlot>,
     pub validation_error: Option<String>,
     pub scroll_handle: ScrollHandle,
@@ -82,6 +74,7 @@ impl SettingsState {
             app_update: AppUpdateUiState::Idle,
             hotkeys: cfg.hotkeys,
             language_override: cfg.language,
+            ui_density: cfg.density,
             recording_slot: None,
             validation_error: None,
             scroll_handle: ScrollHandle::new(),
@@ -95,6 +88,7 @@ impl SettingsState {
         self.auto_check_updates = cfg.auto_check_updates;
         self.hotkeys = cfg.hotkeys;
         self.language_override = cfg.language;
+        self.ui_density = cfg.density;
         self.recording_slot = None;
         self.validation_error = None;
     }
@@ -248,6 +242,7 @@ pub fn slot_label(s: &Strings, slot: HotkeySlot) -> &'static str {
 
 pub type WindowActionCb = Box<dyn Fn(&mut Window, &mut App) + 'static>;
 pub type ThemeChangeCb = Box<dyn Fn(ThemePreference, &mut Window, &mut App) + 'static>;
+pub type DensityChangeCb = Box<dyn Fn(UiDensity, &mut Window, &mut App) + 'static>;
 pub type LanguageChangeCb = Box<dyn Fn(Option<String>, &mut Window, &mut App) + 'static>;
 pub type HotkeySlotCb = Box<dyn Fn(HotkeySlot, &mut Window, &mut App) + 'static>;
 
@@ -258,6 +253,7 @@ pub struct SettingsCallbacks {
     pub on_check_app_update: WindowActionCb,
     pub on_install_app_update: WindowActionCb,
     pub on_set_theme: ThemeChangeCb,
+    pub on_set_density: DensityChangeCb,
     pub on_set_language: LanguageChangeCb,
     pub on_start_record: HotkeySlotCb,
     pub on_clear_global: WindowActionCb,
@@ -275,18 +271,17 @@ pub fn render_settings_panel(
     cx: &App,
 ) -> AnyElement {
     let s = locale.strings();
-    let fg = cx.theme().foreground;
-    let muted = cx.theme().muted_foreground;
-    let border = cx.theme().border.opacity(0.35);
-    let card_bg = cx
-        .theme()
-        .secondary
-        .opacity(if dark_mode { 0.24 } else { 0.30 });
-    let hover_bg = cx.theme().secondary.opacity(0.55);
+    let t = cx.theme();
+    let fg = t.ink;
+    let muted = t.subtle;
+    let border = t.line;
+    let card_bg = t.wash;
+    let hover_bg = t.wash_strong;
     let (accent_base, accent_fg, accent_bg) = active_accent_colors(cx);
-    let ok_fg = Hsla::from(rgb(if dark_mode { 0x4ADE80 } else { 0x15803D }));
-    let warn_bg = Hsla::from(rgb(0xEF4444)).opacity(if dark_mode { 0.20 } else { 0.12 });
-    let warn_fg = Hsla::from(rgb(if dark_mode { 0xFCA5A5 } else { 0xDC2626 }));
+    let ok_fg = t.ok;
+    let warn_bg = t.danger_surface;
+    let warn_fg = t.danger;
+    let _ = dark_mode;
 
     let on_toggle_autostart = std::rc::Rc::new(cbs.on_toggle_autostart);
     let on_toggle_idle_exit = std::rc::Rc::new(cbs.on_toggle_idle_exit);
@@ -294,16 +289,14 @@ pub fn render_settings_panel(
     let on_check_app_update = std::rc::Rc::new(cbs.on_check_app_update);
     let on_install_app_update = std::rc::Rc::new(cbs.on_install_app_update);
     let on_set_theme = std::rc::Rc::new(cbs.on_set_theme);
+    let on_set_density = std::rc::Rc::new(cbs.on_set_density);
     let on_set_language = std::rc::Rc::new(cbs.on_set_language);
     let on_start_record = std::rc::Rc::new(cbs.on_start_record);
     let on_clear_global = std::rc::Rc::new(cbs.on_clear_global);
     let on_reset_slot = std::rc::Rc::new(cbs.on_reset_slot);
     let on_reset_all = std::rc::Rc::new(cbs.on_reset_all);
 
-    let toggle_off_bg = cx
-        .theme()
-        .secondary
-        .opacity(if dark_mode { 0.9 } else { 0.85 });
+    let toggle_off_bg = t.wash_strong;
     let render_toggle = |id: &'static str, enabled: bool, cb: std::rc::Rc<WindowActionCb>| {
         div()
             .id(id)
@@ -324,7 +317,7 @@ pub fn render_settings_panel(
                     .w(px(18.0))
                     .h(px(18.0))
                     .rounded_full()
-                    .bg(Hsla::from(rgb(0xFFFFFF)))
+                    .bg(if enabled { t.on_signal } else { t.overlay })
                     .shadow_sm(),
             )
     };
@@ -349,6 +342,7 @@ pub fn render_settings_panel(
         ),
         (ThemePreference::Light, s.tray_theme_light, LucideIcon::Sun),
         (ThemePreference::Dark, s.tray_theme_dark, LucideIcon::Moon),
+        (ThemePreference::Gray, s.tray_theme_gray, LucideIcon::Eye),
     ];
     let mut theme_seg = div()
         .flex()
@@ -357,7 +351,7 @@ pub fn render_settings_panel(
         .gap(px(2.0))
         .p(px(2.0))
         .rounded(px(8.0))
-        .bg(cx.theme().secondary.opacity(0.55))
+        .bg(t.wash)
         .border_1()
         .border_color(border);
     for (pref, lbl, icon) in theme_options {
@@ -370,7 +364,7 @@ pub fn render_settings_panel(
                 .flex_row()
                 .items_center()
                 .gap(px(5.0))
-                .px(px(10.0))
+                .px(px(9.0))
                 .py(px(4.0))
                 .rounded(px(6.0))
                 .cursor_pointer()
@@ -386,6 +380,42 @@ pub fn render_settings_panel(
                 } else {
                     muted
                 }))
+                .child(lbl),
+        );
+    }
+
+    let density_options = [
+        (UiDensity::Compact, s.settings_density_compact),
+        (UiDensity::Standard, s.settings_density_standard),
+        (UiDensity::Comfortable, s.settings_density_comfortable),
+    ];
+    let mut density_seg = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(2.0))
+        .p(px(2.0))
+        .rounded(px(8.0))
+        .bg(t.wash)
+        .border_1()
+        .border_color(border);
+    for (dens, lbl) in density_options {
+        let active = state.ui_density == dens;
+        let cb = on_set_density.clone();
+        density_seg = density_seg.child(
+            div()
+                .id(ElementId::Name(format!("settings-density-{dens:?}").into()))
+                .px(px(9.0))
+                .py(px(4.0))
+                .rounded(px(6.0))
+                .cursor_pointer()
+                .text_xs()
+                .text_color(if active { accent_fg } else { fg })
+                .when(active, |d| {
+                    d.bg(accent_bg).font_weight(FontWeight::SEMIBOLD)
+                })
+                .when(!active, |d| d.hover(move |st| st.bg(hover_bg)))
+                .on_click(move |_, window, cx| cb(dens, window, cx))
                 .child(lbl),
         );
     }
@@ -467,7 +497,7 @@ pub fn render_settings_panel(
         .w_full()
         .px_4()
         .py_3()
-        .rounded(px(10.0))
+        .rounded(px(8.0))
         .bg(card_bg)
         .border_1()
         .border_color(border)
@@ -509,6 +539,12 @@ pub fn render_settings_panel(
             s.settings_theme_title,
             s.settings_theme_desc,
             theme_seg.into_any_element(),
+        ))
+        .child(div().w_full().h(px(1.0)).bg(border))
+        .child(setting_row(
+            s.settings_density_title,
+            s.settings_density_desc,
+            density_seg.into_any_element(),
         ))
         .child(div().w_full().h(px(1.0)).bg(border))
         .child(
@@ -586,7 +622,7 @@ pub fn render_settings_panel(
             let inst_cb = on_install_app_update.clone();
             update_actions = update_actions.child(
                 Button::new("settings-update-now")
-                    .with_variant(islands_primary_variant(cx))
+                    .with_variant(primary_accent_variant(cx))
                     .compact()
                     .icon(LucideIcon::Download)
                     .label(format!(
@@ -599,7 +635,7 @@ pub fn render_settings_panel(
         AppUpdateUiState::Downloading(_) | AppUpdateUiState::Launching => {
             update_actions = update_actions.child(
                 Button::new("settings-update-now")
-                    .with_variant(islands_primary_variant(cx))
+                    .with_variant(primary_accent_variant(cx))
                     .compact()
                     .icon(LucideIcon::Download)
                     .label(s.settings_btn_updating)

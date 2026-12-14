@@ -1,0 +1,24 @@
+[package]
+name = "glimpse-app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Unified multi-call desktop executable for Glimpse (daemon, viewer, plugin manager, and isolated worker)."
+
+[[bin]]
+name = "Glimpse"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+glimpse-daemon.workspace = true
+glimpse-viewer.workspace = true
+glimpse-worker.workspace = true
+
+[dev-dependencies]
+glimpse-core.workspace = true
+glimpse-ipc.workspace = true
+
+[target.'cfg(windows)'.build-dependencies]
+embed-resource = "3.0"

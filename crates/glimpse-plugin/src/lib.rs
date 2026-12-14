@@ -89,6 +89,16 @@ pub enum DispatchOutcome {
     },
 }
 
+/// Result returned from [`PluginRegistry::open_with_fallback_raw`].
+#[cfg(feature = "runtime")]
+#[derive(Debug)]
+pub enum OpenRawOutcome {
+    /// Raw C-ABI v2 wire payload ready for direct `GW02` passthrough without deserialization.
+    RawNativeView(Vec<u8>),
+    /// Structured [`PluginView`] produced after redirect/surface/contributor processing or fallback.
+    View(Box<PluginView>),
+}
+
 /// Parameters for [`PluginRegistry::dispatch`].
 #[cfg(feature = "runtime")]
 pub struct DispatchArgs<'a> {
@@ -109,12 +119,29 @@ struct CachedPluginPrefs {
     store: glimpse_core::PluginPrefsStore,
 }
 
+/// Optional host-supplied built-in capability fallback invoked when no external plugin provides a
+/// capability (e.g. built-in 30-language `text.highlight` fallback when `dev.glimpse.highlight`
+/// is not installed).
+#[cfg(feature = "runtime")]
+pub type BuiltinCapabilityFallback =
+    std::sync::Arc<dyn Fn(&str, &serde_json::Value) -> Option<serde_json::Value> + Send + Sync>;
+
 /// Discovers and routes installed Glimpse v2 plugins purely by declarative `[[capabilities]]`.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct PluginRegistry {
     plugins: Vec<InstalledPlugin>,
     #[cfg(feature = "runtime")]
     prefs_cache: std::sync::Mutex<CachedPluginPrefs>,
+    #[cfg(feature = "runtime")]
+    builtin_cap_fallback: Option<BuiltinCapabilityFallback>,
+}
+
+impl std::fmt::Debug for PluginRegistry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PluginRegistry")
+            .field("plugins", &self.plugins)
+            .finish()
+    }
 }
 
 impl PluginRegistry {
@@ -127,6 +154,13 @@ impl PluginRegistry {
         let mut registry = Self::new();
         let _ = registry.scan_dir(default_plugins_dir());
         registry
+    }
+
+    /// Installs an optional built-in capability fallback used strictly when no external plugin
+    /// declares the requested capability.
+    #[cfg(feature = "runtime")]
+    pub fn set_builtin_capability_fallback(&mut self, cb: BuiltinCapabilityFallback) {
+        self.builtin_cap_fallback = Some(cb);
     }
 
     /// Returns the isolated host-managed preferences belonging strictly to `plugin_id`.
@@ -274,7 +308,10 @@ impl PluginRegistry {
                 Err(err) => Err(format!("{err:#}")),
             }
         };
-        let has_cb = |cap_name: &str| -> bool { self.has_capability(cap_name) };
+        let has_cb = |cap_name: &str| -> bool {
+            self.has_capability(cap_name)
+                || (self.builtin_cap_fallback.is_some() && cap_name == cap::TEXT_HIGHLIGHT)
+        };
         let bus = CapabilityBusCallbacks {
             call_capability: &call_cb,
             has_capability: &has_cb,
@@ -311,6 +348,12 @@ impl PluginRegistry {
         };
 
         if candidates.is_empty() {
+            if explicit_plugin_id.is_none()
+                && let Some(fallback) = &self.builtin_cap_fallback
+                && let Some(out) = fallback(capability, &payload)
+            {
+                return Ok(Some(out));
+            }
             return Ok(None);
         }
 
@@ -575,6 +618,83 @@ impl PluginRegistry {
         let probe = FileProbe::from_path(&current)?;
         let view = glimpse_core::build_hex_fallback_view(&probe, cancel)?;
         Ok((probe, view))
+    }
+
+    /// Returns whether any installed plugin may mutate a returned [`PluginView`] via
+    /// `inspector.extract` or `chrome.contribute` for `probe`.
+    #[cfg(feature = "runtime")]
+    fn has_view_contributors(&self, probe: &FileProbe) -> bool {
+        !self
+            .match_for_probe(probe, cap::INSPECTOR_EXTRACT)
+            .is_empty()
+            || !self.providers_for(cap::CHROME_CONTRIBUTE).is_empty()
+    }
+
+    /// Raw zero-copy variant of [`Self::open_with_fallback`] used by `glimpse-worker`.
+    ///
+    /// When a native `preview.open` plugin returns a plain `PluginResponse::View` that requires no
+    /// host mutation (`redirect_path`, `native_surface` path rewrite, or inspector/chrome
+    /// contributors), returns the raw C-ABI v2 wire bytes directly so `glimpse-worker` forwards
+    /// them to `glimpse-viewer` with zero `PluginView` deserialization or re-serialization.
+    #[cfg(feature = "runtime")]
+    pub fn open_with_fallback_raw(
+        &self,
+        host: &PluginHost,
+        path: &Path,
+        max_redirects: u8,
+        ctx: &RenderContext,
+        cancel: &CancelToken,
+        can_passthrough: impl Fn(&[u8]) -> bool,
+    ) -> Result<OpenRawOutcome> {
+        let probe = FileProbe::from_path(path)?;
+        let is_plugin_pkg = !probe.is_dir && probe.extension.as_deref() == Some("glimpseplugin");
+        if !is_plugin_pkg && !self.has_view_contributors(&probe) {
+            let candidates = self.match_for_probe(&probe, cap::PREVIEW_OPEN);
+            if let Some((plugin, _)) = candidates.first() {
+                let req = glimpse_plugin_sdk::PluginRequest::Open {
+                    path: probe.path.clone(),
+                    extension: probe.extension.clone(),
+                    mime: probe.mime.clone(),
+                    is_dir: probe.is_dir,
+                    context: ctx
+                        .clone()
+                        .with_plugin_dir(plugin.root_dir.to_string_lossy())
+                        .with_plugin_prefs(self.prefs_for_plugin(&plugin.manifest.id)),
+                };
+                let call_cb =
+                    |cap_name: &str, req_bytes: &[u8]| -> Result<Option<Vec<u8>>, String> {
+                        let payload: serde_json::Value = if req_bytes.is_empty() {
+                            serde_json::Value::Null
+                        } else {
+                            serde_json::from_slice(req_bytes).map_err(|e| {
+                                format!("invalid capability JSON payload for `{cap_name}`: {e}")
+                            })?
+                        };
+                        match self.call_capability(host, cap_name, None, payload, ctx, cancel) {
+                            Ok(Some(val)) => serde_json::to_vec(&val)
+                                .map(Some)
+                                .map_err(|e| e.to_string()),
+                            Ok(None) => Ok(None),
+                            Err(err) => Err(format!("{err:#}")),
+                        }
+                    };
+                let has_cb = |cap_name: &str| -> bool {
+                    self.has_capability(cap_name)
+                        || (self.builtin_cap_fallback.is_some() && cap_name == cap::TEXT_HIGHLIGHT)
+                };
+                let bus = CapabilityBusCallbacks {
+                    call_capability: &call_cb,
+                    has_capability: &has_cb,
+                };
+                if let Ok(wire) = host.invoke_native_raw_with_bus(plugin, &req, Some(&bus), cancel)
+                    && can_passthrough(&wire)
+                {
+                    return Ok(OpenRawOutcome::RawNativeView(wire));
+                }
+            }
+        }
+        let (_, view) = self.open_with_fallback(host, path, max_redirects, ctx, cancel)?;
+        Ok(OpenRawOutcome::View(Box::new(view)))
     }
 
     /// Queries all matching `inspector.extract` and `chrome.contribute` plugins and merges their

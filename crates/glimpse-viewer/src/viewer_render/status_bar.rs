@@ -1,8 +1,5 @@
 use glimpse_core::{EventTarget, StatusAlign, StatusItem, UiTone};
-use gpui_kit::{
-    component::{ActiveTheme, Icon},
-    *,
-};
+use glimpse_ui::*;
 
 use crate::{
     state::{GlimpseViewer, SurfaceTarget},
@@ -17,9 +14,10 @@ impl GlimpseViewer {
         let view = self.view_for(active_target)?;
         let surface = self.surface_for(active_target);
         let s = self.locale.strings();
-        let muted = cx.theme().muted_foreground;
-        let border = cx.theme().border.opacity(0.45);
-        let hover_bg = cx.theme().accent.opacity(0.16);
+        let t = cx.theme();
+        let muted = t.subtle;
+        let border = t.line;
+        let hover_bg = t.wash_strong;
         let (_, accent_fg, accent_bg) = active_accent_colors(cx);
 
         let vt_info = view.body.find_virtual_text().map(|(vt_id, _, _, _)| {
@@ -307,8 +305,9 @@ impl GlimpseViewer {
                 .justify_between()
                 .gap_2()
                 .px_3()
-                .py(px(4.0))
+                .py(px(5.0))
                 .flex_shrink_0()
+                .bg(cx.theme().wash.opacity(0.65))
                 .border_t_1()
                 .border_color(border)
                 .text_xs()

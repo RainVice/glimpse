@@ -23,16 +23,14 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
 
-      - name: Build microkernel binaries (daemon + viewer + disposable worker)
-        run: cargo build --release -p glimpse-daemon -p glimpse-viewer -p glimpse-worker
+      - name: Build unified Glimpse executable (daemon + viewer + worker)
+        run: cargo build --release -p glimpse-app
 
-      - name: Stage Windows app layout (Glimpse core microkernel)
+      - name: Stage Windows app layout (single multi-call Glimpse.exe)
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force -Path dist/app/bin, dist/app/assets, dist/app/plugins | Out-Null
-          Copy-Item target/release/glimpse-daemon.exe dist/app/Glimpse.exe
-          Copy-Item target/release/glimpse-viewer.exe dist/app/bin/glimpse-viewer.exe
-          Copy-Item target/release/glimpse-worker.exe dist/app/bin/glimpse-worker.exe
+          New-Item -ItemType Directory -Force -Path dist/app/assets, dist/app/plugins | Out-Null
+          Copy-Item target/release/Glimpse.exe dist/app/Glimpse.exe
           Copy-Item assets/glimpse.ico dist/app/assets/glimpse.ico
           Copy-Item README.md, LICENSE-MIT, LICENSE-APACHE dist/app/
 
@@ -43,7 +41,7 @@ jobs:
           if (-not (Test-Path $iscc)) {
             choco install innosetup -y --no-progress
           }
-          $ver = if ($env:GITHUB_REF_NAME -match '^v(.+)$') { $Matches[1] } else { "1.0.0-alpha.12" }
+          $ver = if ($env:GITHUB_REF_NAME -match '^v(.+)$') { $Matches[1] } else { "1.0.0-alpha.16" }
           & $iscc "/DAppVersion=$ver" installer\windows\glimpse.iss
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           (Get-FileHash dist/Glimpse-Setup-x64.exe -Algorithm SHA256).Hash.ToLowerInvariant() + "  Glimpse-Setup-x64.exe" | Out-File -Encoding ascii dist/Glimpse-Setup-x64.exe.sha256
@@ -52,7 +50,7 @@ jobs:
         shell: pwsh
         run: |
           Set-Content -Path dist/app/portable.mode -Value "Presence of this file keeps Glimpse plugins self-contained in ./plugins." -Encoding ascii
-          Compress-Archive -Path dist/app/* -DestinationPath dist/Glimpse-Portable-x64.zip -Force
+          Compress-Archive -Path dist/app/* -DestinationPath dist/Glimpse-Portable-x64.zip -CompressionLevel Optimal -Force
           (Get-FileHash dist/Glimpse-Portable-x64.zip -Algorithm SHA256).Hash.ToLowerInvariant() + "  Glimpse-Portable-x64.zip" | Out-File -Encoding ascii dist/Glimpse-Portable-x64.zip.sha256
 
       # Upload installer and portable packages as separate artifacts (never bundled together!)
@@ -81,22 +79,20 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
 
-      - name: Build microkernel binaries (daemon + viewer + disposable worker)
-        run: cargo build --release -p glimpse-daemon -p glimpse-viewer -p glimpse-worker
+      - name: Build unified Glimpse executable (daemon + viewer + worker)
+        run: cargo build --release -p glimpse-app
 
       - name: Bundle Glimpse.app and create DMG
         run: |
           VER="${GITHUB_REF_NAME#v}"
           if [[ "$GITHUB_REF_NAME" != v* ]]; then
-            VER="1.0.0-alpha.12"
+            VER="1.0.0-alpha.16"
           fi
           CORE_VER="${VER%%-*}"
 
           APP_DIR="dist/dmg_root/Glimpse.app"
           mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
-          cp target/release/glimpse-viewer "$APP_DIR/Contents/MacOS/glimpse-viewer"
-          cp target/release/glimpse-daemon "$APP_DIR/Contents/MacOS/glimpse-daemon"
-          cp target/release/glimpse-worker "$APP_DIR/Contents/MacOS/glimpse-worker"
+          cp target/release/Glimpse "$APP_DIR/Contents/MacOS/Glimpse"
 
           # Generate native macOS .icns from assets/glimpse-256.png
           ICONSET="dist/Glimpse.iconset"
@@ -126,7 +122,7 @@ jobs:
             <key>CFBundleShortVersionString</key>
             <string>${VER}</string>
             <key>CFBundleExecutable</key>
-            <string>glimpse-viewer</string>
+            <string>Glimpse</string>
             <key>CFBundleIconFile</key>
             <string>Glimpse</string>
             <key>CFBundlePackageType</key>
@@ -140,7 +136,7 @@ jobs:
           EOF
 
           ln -s /Applications dist/dmg_root/Applications
-          hdiutil create -volname "Glimpse" -srcfolder dist/dmg_root -ov -format UDZO dist/Glimpse-macos-arm64.dmg
+          hdiutil create -volname "Glimpse" -srcfolder dist/dmg_root -ov -format ULMO dist/Glimpse-macos-arm64.dmg
           (cd dist && shasum -a 256 Glimpse-macos-arm64.dmg > Glimpse-macos-arm64.dmg.sha256)
 
       - uses: actions/upload-artifact@v4

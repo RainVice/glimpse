@@ -1,3 +1,0 @@
-#define RT_MANIFEST 24
-1 RT_MANIFEST "glimpse-daemon.manifest.xml"
-1 ICON "glimpse.ico"

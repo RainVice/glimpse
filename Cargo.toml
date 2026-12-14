@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/glimpse-core",
+    "crates/glimpse-builtin",
     "crates/glimpse-ipc",
     "crates/glimpse-plugin",
     "crates/glimpse-plugin-sdk",
@@ -10,11 +11,13 @@ members = [
     "crates/glimpse-worker",
     "crates/glimpse-daemon",
     "crates/glimpse-cli",
+    "crates/glimpse-ui",
     "crates/glimpse-viewer",
+    "crates/glimpse-app",
 ]
 
 [workspace.package]
-version = "1.0.0-alpha.15"
+version = "1.0.0-alpha.16"
 edition = "2024"
 rust-version = "1.92"
 license = "MIT OR Apache-2.0"
@@ -27,25 +30,27 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 toml = "0.8"
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "smallvec"] }
 infer = "0.19"
 clap = { version = "4.5", features = ["derive"] }
-regex = "1"
+regex = { version = "1", default-features = false, features = ["std", "perf", "unicode-case", "unicode-perl"] }
 sha2 = "0.10"
-ureq = { version = "3", default-features = false, features = ["rustls", "gzip", "socks-proxy", "win-system-proxy"] }
-gpui-kit = { version = "0.12.0", default-features = false, features = ["gpui-fast", "component", "assets", "x11", "web-threads"] }
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
+gpui = { package = "gpui-fast", version = "0.1.20", default-features = false, features = ["windows-manifest-provided-by-host"] }
+gpui_platform = { package = "gpui-fast-platform", version = "0.1.20", default-features = false, features = ["font-kit", "wayland", "x11", "runtime_shaders"] }
 
 # Microkernel plugin host & packaging
 libloading = "0.8"
-zip = { version = "9.9", default-features = false, features = ["deflate"] }
+zip = { version = "9.9", default-features = false, features = ["deflate-flate2"] }
 
 # Native windowing & embedded WebView
 raw-window-handle = "0.6"
 wry = { version = "0.55", default-features = false, features = ["protocol"] }
-windows = { version = "0.61", features = [
+windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
+    "Win32_Networking_WinHttp",
     "Win32_Security",
     "Win32_Storage_FileSystem",
     "Win32_System_Com",
@@ -64,28 +69,71 @@ windows = { version = "0.61", features = [
     "Win32_UI_Shell_Common",
     "Win32_UI_WindowsAndMessaging",
 ] }
-windows-core = "0.61"
+windows-core = "0.62"
 
 # Internal crates
+glimpse-builtin = { path = "crates/glimpse-builtin" }
 glimpse-core = { path = "crates/glimpse-core" }
+glimpse-daemon = { path = "crates/glimpse-daemon" }
 glimpse-ipc = { path = "crates/glimpse-ipc" }
 glimpse-plugin = { path = "crates/glimpse-plugin" }
 glimpse-plugin-sdk = { path = "crates/glimpse-plugin-sdk" }
 glimpse-platform = { path = "crates/glimpse-platform" }
+glimpse-ui = { path = "crates/glimpse-ui" }
 glimpse-updater = { path = "crates/glimpse-updater" }
+glimpse-viewer = { path = "crates/glimpse-viewer" }
+glimpse-worker = { path = "crates/glimpse-worker" }
 
 # Optimize heavy GPUI layout/text dependencies in dev builds for 120fps debugging
 # while keeping proc-macros unoptimized to preserve fast compile times.
 [profile.dev.package]
 gpui-fast = { opt-level = 3 }
 gpui-fast-platform = { opt-level = 3 }
-gpui-component = { opt-level = 3 }
-gpui-kit = { opt-level = 3 }
-gpui-kit-assets = { opt-level = 3 }
 taffy = { opt-level = 3 }
 
+# Graded release optimization (Winc-proven split):
+# - Root `opt-level = 2` + `lto = "fat"` preserves rendering/search throughput during cross-crate LTO
+#   while cutting aggressive level-3 loop-unroll bloat.
+# - Cold third-party crates default to `opt-level = "s"` for compact code size.
+# - Hot rendering/text/codec crates explicitly stay at `opt-level = 2`.
 [profile.release]
-opt-level = 3
-lto = "thin"
+opt-level = 2
+lto = "fat"
 codegen-units = 1
 strip = true
+
+[profile.release.package."*"]
+opt-level = "s"
+
+[profile.release.package.gpui-fast]
+opt-level = 2
+
+[profile.release.package.gpui-fast-windows]
+opt-level = 2
+
+[profile.release.package.gpui-fast-macos]
+opt-level = 2
+
+[profile.release.package.taffy]
+opt-level = 2
+
+[profile.release.package.memchr]
+opt-level = 2
+
+[profile.release.package.regex]
+opt-level = 2
+
+[profile.release.package.regex-automata]
+opt-level = 2
+
+[profile.release.package.png]
+opt-level = 2
+
+[profile.release.package.fdeflate]
+opt-level = 2
+
+[profile.release.package.zune-jpeg]
+opt-level = 2
+
+[profile.release.package.flate2]
+opt-level = 2

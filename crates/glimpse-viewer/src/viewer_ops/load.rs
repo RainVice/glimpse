@@ -8,7 +8,7 @@ use std::{
 };
 
 use glimpse_core::{CacheKey, EmbeddedTarget, EventTarget, PluginView, PreviewErrorInfo, UiNode};
-use gpui_kit::{base::TextSelection, *};
+use glimpse_ui::*;
 
 use crate::{
     ipc_queue::{open_via_worker_cached, open_via_worker_cached_cancellable},
@@ -18,8 +18,8 @@ use crate::{
     worker_client::extract_worker_error,
 };
 
-const RAPID_NAV_BURST_WINDOW: Duration = Duration::from_millis(260);
-const RAPID_NAV_DEBOUNCE: Duration = Duration::from_millis(55);
+const RAPID_NAV_BURST_WINDOW: Duration = Duration::from_millis(220);
+const RAPID_NAV_DEBOUNCE: Duration = Duration::from_millis(15);
 
 static EMBEDDED_SLOT_GEN: AtomicU64 = AtomicU64::new(1);
 

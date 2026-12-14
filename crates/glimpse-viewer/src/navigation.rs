@@ -2,7 +2,7 @@ use std::{path::Path, time::Duration};
 
 use glimpse_core::{DefaultCopy, GridCell, UiNode, spans_plain_text};
 use glimpse_platform::{PlatformBridge, native_platform};
-use gpui_kit::{base::TextSelection, component::input::Escape as InputEscape, *};
+use glimpse_ui::*;
 
 use crate::{
     CopyCurrent, Dismiss, GoToLine, NextFile, OpenCurrent, PrevFile, SelectAllText, SpaceDismiss,

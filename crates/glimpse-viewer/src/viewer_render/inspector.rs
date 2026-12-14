@@ -1,15 +1,7 @@
 use glimpse_core::{InspectorField, InspectorSection};
-use gpui_kit::{
-    base::{Disableable as _, Scrollbar},
-    component::{
-        ActiveTheme, Icon, IconName,
-        button::{Button, ButtonVariant, ButtonVariants},
-    },
-    *,
-};
+use glimpse_ui::*;
 
 use crate::{
-    islands::island_panel_header,
     state::GlimpseViewer,
     ui_runtime::map_tone,
     viewer_ops::{build_host_basic_fields, open_url_or_path},
@@ -20,11 +12,12 @@ impl GlimpseViewer {
     /// Every field, badge, section, and the entire panel can be copied in one click.
     pub(super) fn render_inspector(&self, cx: &mut Context<Self>) -> AnyElement {
         let s = self.locale.strings();
-        let fg = cx.theme().foreground;
-        let muted = cx.theme().muted_foreground;
-        let border = cx.theme().border.opacity(0.45);
-        let hover_bg = cx.theme().secondary.opacity(0.6);
-        let link_fg = Hsla::from(rgb(if self.dark_mode { 0x60A5FA } else { 0x2563EB }));
+        let t = cx.theme();
+        let fg = t.ink;
+        let muted = t.subtle;
+        let border = t.line;
+        let hover_bg = t.wash_strong;
+        let link_fg = t.signal;
 
         let mut sections: Vec<InspectorSection> = Vec::new();
 
@@ -90,7 +83,7 @@ impl GlimpseViewer {
             .collect::<Vec<_>>()
             .join("\n\n");
 
-        let panel_header = island_panel_header(cx)
+        let panel_header = panel_header(cx)
             .child(
                 div()
                     .text_size(px(11.5))

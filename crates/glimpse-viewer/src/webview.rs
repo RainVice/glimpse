@@ -3,9 +3,9 @@ pub const CHECKERBOARD_BG_RGBA: (u8, u8, u8, u8) = (0xF5, 0xF6, 0xF8, 255);
 /// Opaque RGB surface color matching the GPUI checkerboard dark tile (`#1E2025`).
 pub const CHECKERBOARD_BG_DARK_RGBA: (u8, u8, u8, u8) = (0x1E, 0x20, 0x25, 255);
 
-/// Converts a GPUI [`gpui_kit::Hsla`] theme surface color into an opaque `(r, g, b, 255)` tuple
+/// Converts a GPUI [`glimpse_ui::Hsla`] theme surface color into an opaque `(r, g, b, 255)` tuple
 /// for WebView2/WKWebView `with_background_color` and a matching CSS `#rrggbb` hex string.
-pub fn hsla_to_bg_rgba_and_hex(color: gpui_kit::Hsla) -> ((u8, u8, u8, u8), String) {
+pub fn hsla_to_bg_rgba_and_hex(color: glimpse_ui::Hsla) -> ((u8, u8, u8, u8), String) {
     let rgb = color.to_rgb();
     let r = (rgb.r.clamp(0.0, 1.0) * 255.0).round() as u8;
     let g = (rgb.g.clamp(0.0, 1.0) * 255.0).round() as u8;
@@ -363,7 +363,7 @@ mod native {
         time::{Duration, Instant},
     };
 
-    use gpui_kit::{Bounds, Pixels, Window};
+    use glimpse_ui::{Bounds, Pixels, Window};
     use tracing::warn;
     use wry::{
         PageLoadEvent, Rect, WebContext, WebView, WebViewBuilder,
@@ -828,7 +828,7 @@ mod native {
 mod native {
     use std::{path::Path, sync::Arc, time::Duration};
 
-    use gpui_kit::{Bounds, Pixels, Window};
+    use glimpse_ui::{Bounds, Pixels, Window};
 
     use super::WebViewTarget;
     use crate::ipc_queue::AsyncWakeSignal;
@@ -956,7 +956,7 @@ pub use native::NativeWebViewHost;
 mod tests {
     use std::fs;
 
-    use gpui_kit::{Hsla, rgb};
+    use glimpse_ui::{Hsla, rgb};
 
     use super::{
         decode_base64, encode_path_to_file_url, hsla_to_bg_rgba_and_hex,

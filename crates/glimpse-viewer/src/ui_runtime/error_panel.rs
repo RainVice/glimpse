@@ -1,13 +1,5 @@
 use glimpse_core::{ErrorSource, IssueTarget, PreviewErrorInfo, Strings, format_bytes};
-use gpui_kit::{
-    base::Scrollbar,
-    component::{
-        ActiveTheme, Icon, IconName,
-        button::{Button, ButtonVariant, ButtonVariants},
-    },
-    prelude::FluentBuilder as _,
-    *,
-};
+use glimpse_ui::{prelude::FluentBuilder as _, *};
 
 type ActionCb = Box<dyn Fn(&mut Window, &mut App) + 'static>;
 

@@ -1,10 +1,10 @@
 use std::{
     collections::VecDeque,
     io::{BufRead, BufReader, BufWriter},
-    path::Path,
+    path::{Path, PathBuf},
     process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio},
     sync::{
-        Arc, Condvar, Mutex,
+        Arc, Condvar, Mutex, RwLock,
         atomic::{AtomicU64, Ordering},
     },
     thread::JoinHandle,
@@ -12,12 +12,16 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
-use glimpse_core::{ErrorSource, HostEffect, PluginView, PreviewErrorInfo, RenderContext};
+use glimpse_core::{
+    CancelToken, ErrorSource, FileProbe, HighlightRequest, HighlightResponse, HostEffect,
+    PluginView, PreviewErrorInfo, RenderContext, build_hex_fallback_view, cap,
+};
 use glimpse_ipc::{
     IpcError, WORKER_PLUGIN_ENTER_MARKER, WORKER_PLUGIN_EXIT_MARKER, WorkerRequest, WorkerResponse,
     read_worker_response, write_worker_request,
 };
 use glimpse_platform::{PlatformBridge, native_platform};
+use glimpse_plugin::PluginRegistry;
 use tracing::{debug, info, warn};
 
 const MAX_STDERR_LINES: usize = 80;
@@ -255,13 +259,17 @@ impl Drop for WorkerProcess {
     }
 }
 
-/// Thread-safe v2 client for the out-of-process `glimpse-worker` subprocess.
+/// Thread-safe hybrid preview client routing requests across two tiers:
+/// 1. **Tier 1 (In-Process Built-in)**: Zero-IPC, zero-worker-spawn handling via `glimpse-builtin`
+///    for everyday formats (~90% of daily previews) and the built-in 30-language syntax lexer.
+/// 2. **Tier 2 (External Plugin Worker)**: Disposable `Glimpse --worker` subprocess for installed
+///    specialized plugins (which ALWAYS take priority over built-ins when matching a file or
+///    capability).
 ///
-/// The worker is prewarmed when entering the OS file manager so plugin manifests stay ready for
-/// instant previews, cooperatively cancelled / preempted on rapid navigation, recycled if bloated
-/// after heavy documents, and gracefully reaped after prolonged idle so background RAM drops to 0.
+/// When zero external plugins are installed, `Glimpse --worker` is NEVER spawned or prewarmed.
 pub struct WorkerClient {
     state: Mutex<Option<Arc<WorkerProcess>>>,
+    registry: RwLock<PluginRegistry>,
 }
 
 impl Default for WorkerClient {
@@ -274,7 +282,46 @@ impl WorkerClient {
     pub fn new() -> Self {
         Self {
             state: Mutex::new(None),
+            registry: RwLock::new(PluginRegistry::load_default()),
         }
+    }
+
+    /// Re-scans `default_plugins_dir()` manifests (without loading any DLL/dylib code) after
+    /// plugins are installed, uninstalled, or updated.
+    pub fn refresh_registry(&self) {
+        let fresh = PluginRegistry::load_default();
+        if let Ok(mut guard) = self.registry.write() {
+            *guard = fresh;
+        }
+    }
+
+    /// Returns `true` when at least one external plugin manifest is installed.
+    pub fn has_external_plugins(&self) -> bool {
+        self.registry
+            .read()
+            .map(|r| !r.list().is_empty())
+            .unwrap_or(false)
+    }
+
+    /// Returns `true` if any installed external plugin handles `preview.open` for `probe`
+    /// (strictly exceeding `min_priority`), or contributes `inspector.extract`/`chrome.contribute`
+    /// metadata that requires worker aggregation.
+    fn external_handles_preview(&self, probe: &FileProbe, min_priority: i32) -> bool {
+        let Ok(reg) = self.registry.read() else {
+            return false;
+        };
+        reg.match_for_probe(probe, cap::PREVIEW_OPEN)
+            .into_iter()
+            .any(|(_, decl)| decl.priority > min_priority)
+    }
+
+    /// Returns `true` if an installed external plugin provides `capability_name` (e.g.
+    /// `text.highlight` via `dev.glimpse.highlight`).
+    pub fn has_external_capability(&self, capability_name: &str) -> bool {
+        self.registry
+            .read()
+            .map(|r| r.has_capability(capability_name))
+            .unwrap_or(false)
     }
 
     pub fn is_busy(&self) -> bool {
@@ -285,9 +332,12 @@ impl WorkerClient {
             .is_some_and(|p| p.is_busy())
     }
 
-    /// Ensures a live `glimpse-worker` subprocess is running so plugin manifests are already parsed
-    /// in memory before the user triggers a preview.
+    /// Ensures a live `Glimpse --worker` subprocess is running ONLY when at least one external
+    /// plugin is installed; with 0 external plugins this is a 0-ms no-op.
     pub fn prewarm(&self) {
+        if !self.has_external_plugins() {
+            return;
+        }
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(proc) = guard.as_ref()
             && !proc.is_exited()
@@ -401,24 +451,133 @@ impl WorkerClient {
         true
     }
 
+    fn call_external_highlight(
+        &self,
+        req: &HighlightRequest,
+        context: &RenderContext,
+    ) -> Option<HighlightResponse> {
+        let payload = serde_json::to_string(req).ok()?;
+        let resp_json = self
+            .call_worker_capability(cap::TEXT_HIGHLIGHT, None, &payload, context)
+            .ok()??;
+        serde_json::from_str::<HighlightResponse>(&resp_json).ok()
+    }
+
+    fn open_in_process_or_worker(
+        &self,
+        path: &Path,
+        max_redirects: u8,
+        context: &RenderContext,
+        cancel_guard: Option<(u64, &AtomicU64)>,
+    ) -> Result<Option<PluginView>> {
+        let mut current: PathBuf = path.to_path_buf();
+        let has_ext_hl = self.has_external_capability(cap::TEXT_HIGHLIGHT);
+
+        for _ in 0..=max_redirects {
+            if let Some((expected, latest)) = cancel_guard
+                && latest.load(Ordering::SeqCst) != expected
+            {
+                return Ok(None);
+            }
+
+            let probe = match FileProbe::from_path(&current) {
+                Ok(p) => p,
+                Err(err) => {
+                    let info = PreviewErrorInfo::core(
+                        "glimpse-builtin",
+                        err.to_string(),
+                        format!("{err:#}"),
+                    )
+                    .with_path(&current);
+                    return Err(WorkerClientError {
+                        info: Box::new(info),
+                    }
+                    .into());
+                }
+            };
+
+            let is_plugin_pkg =
+                !probe.is_dir && probe.extension.as_deref() == Some("glimpseplugin");
+            let min_priority = if is_plugin_pkg { 95 } else { i32::MIN };
+
+            // Tier 2: Installed external plugins ALWAYS override built-in handlers.
+            if self.external_handles_preview(&probe, min_priority) {
+                let req = WorkerRequest::Open {
+                    path: current.clone(),
+                    max_redirects,
+                    context: context.clone(),
+                };
+                return match self.request(&req, Some(&current), cancel_guard)? {
+                    None | Some(WorkerResponse::Cancelled) => Ok(None),
+                    Some(WorkerResponse::View { view }) => {
+                        if cancel_guard
+                            .is_some_and(|(exp, latest)| latest.load(Ordering::SeqCst) != exp)
+                        {
+                            Ok(None)
+                        } else {
+                            Ok(Some(*view))
+                        }
+                    }
+                    Some(WorkerResponse::Error { message, detail }) => {
+                        if cancel_guard
+                            .is_some_and(|(exp, latest)| latest.load(Ordering::SeqCst) != exp)
+                        {
+                            Ok(None)
+                        } else {
+                            Err(worker_response_to_error(message, detail, Some(&current)))
+                        }
+                    }
+                    Some(other) => bail!("unexpected worker response for open: {other:?}"),
+                };
+            }
+
+            // Tier 1: Zero-IPC in-process handling (`.glimpseplugin`, built-in formats, or Hex fallback).
+            let cancel = CancelToken::new();
+            let view_res = if is_plugin_pkg {
+                glimpse_plugin::build_plugin_package_view(&probe, &cancel)
+            } else if glimpse_builtin::can_handle(&probe) {
+                let ext_hl_cb = |req: &HighlightRequest| self.call_external_highlight(req, context);
+                let ext_hl =
+                    has_ext_hl.then_some(&ext_hl_cb as glimpse_builtin::ExternalHighlightFn<'_>);
+                glimpse_builtin::open(&current, context, &cancel, ext_hl)
+            } else {
+                build_hex_fallback_view(&probe, &cancel)
+            };
+
+            let mut view = view_res.map_err(|err| {
+                let info =
+                    PreviewErrorInfo::core("glimpse-builtin", err.to_string(), format!("{err:#}"))
+                        .with_path(&current);
+                anyhow::Error::new(WorkerClientError {
+                    info: Box::new(info),
+                })
+            })?;
+
+            if let Some(target) = view.redirect_path.take() {
+                current = target;
+                continue;
+            }
+
+            if cancel_guard.is_some_and(|(exp, latest)| latest.load(Ordering::SeqCst) != exp) {
+                return Ok(None);
+            }
+            return Ok(Some(view));
+        }
+
+        let probe = FileProbe::from_path(&current)?;
+        let cancel = CancelToken::new();
+        Ok(Some(build_hex_fallback_view(&probe, &cancel)?))
+    }
+
     pub fn open(
         &self,
         path: &Path,
         max_redirects: u8,
         context: &RenderContext,
     ) -> Result<PluginView> {
-        let req = WorkerRequest::Open {
-            path: path.to_path_buf(),
-            max_redirects,
-            context: context.clone(),
-        };
-        match self.request(&req, Some(path), None)? {
-            Some(WorkerResponse::View { view }) => Ok(*view),
-            Some(WorkerResponse::Error { message, detail }) => {
-                Err(worker_response_to_error(message, detail, Some(path)))
-            }
-            Some(WorkerResponse::Cancelled) | None => bail!("preview decode cancelled"),
-            Some(other) => bail!("unexpected worker response for open: {other:?}"),
+        match self.open_in_process_or_worker(path, max_redirects, context, None)? {
+            Some(view) => Ok(view),
+            None => bail!("preview decode cancelled"),
         }
     }
 
@@ -434,32 +593,12 @@ impl WorkerClient {
         expected_gen: u64,
         latest_gen: &AtomicU64,
     ) -> Result<Option<PluginView>> {
-        if latest_gen.load(Ordering::SeqCst) != expected_gen {
-            return Ok(None);
-        }
-        let req = WorkerRequest::Open {
-            path: path.to_path_buf(),
+        self.open_in_process_or_worker(
+            path,
             max_redirects,
-            context: context.clone(),
-        };
-        match self.request(&req, Some(path), Some((expected_gen, latest_gen)))? {
-            None | Some(WorkerResponse::Cancelled) => Ok(None),
-            Some(WorkerResponse::View { view }) => {
-                if latest_gen.load(Ordering::SeqCst) != expected_gen {
-                    Ok(None)
-                } else {
-                    Ok(Some(*view))
-                }
-            }
-            Some(WorkerResponse::Error { message, detail }) => {
-                if latest_gen.load(Ordering::SeqCst) != expected_gen {
-                    Ok(None)
-                } else {
-                    Err(worker_response_to_error(message, detail, Some(path)))
-                }
-            }
-            Some(other) => bail!("unexpected worker response for open: {other:?}"),
-        }
+            context,
+            Some((expected_gen, latest_gen)),
+        )
     }
 
     /// Sends a cooperative cancel signal to any currently executing request without blocking.
@@ -473,6 +612,47 @@ impl WorkerClient {
     }
 
     pub fn dispatch(&self, req: WorkerDispatchRequest<'_>) -> Result<WorkerDispatchResult> {
+        // Tier 1: Zero-IPC in-process dispatch for all `builtin.*` handlers.
+        if glimpse_builtin::is_builtin_plugin_id(req.plugin_id) {
+            let cancel = CancelToken::new();
+            let has_ext_hl = self.has_external_capability(cap::TEXT_HIGHLIGHT);
+            let ext_hl_cb =
+                |hreq: &HighlightRequest| self.call_external_highlight(hreq, req.context);
+            let ext_hl =
+                has_ext_hl.then_some(&ext_hl_cb as glimpse_builtin::ExternalHighlightFn<'_>);
+            return match glimpse_builtin::dispatch(
+                req.plugin_id,
+                req.path,
+                req.session_state,
+                req.event_id,
+                req.payload,
+                req.context,
+                &cancel,
+                ext_hl,
+            ) {
+                Ok(glimpse_builtin::BuiltinDispatchOutcome::View(view)) => {
+                    Ok(WorkerDispatchResult::View(view))
+                }
+                Ok(glimpse_builtin::BuiltinDispatchOutcome::Effects {
+                    effects,
+                    session_state,
+                }) => Ok(WorkerDispatchResult::Effects {
+                    effects,
+                    session_state,
+                }),
+                Err(err) => {
+                    let info =
+                        PreviewErrorInfo::core(req.plugin_id, err.to_string(), format!("{err:#}"))
+                            .with_path(req.path);
+                    Err(WorkerClientError {
+                        info: Box::new(info),
+                    }
+                    .into())
+                }
+            };
+        }
+
+        // Tier 2: External plugin dispatch via worker subprocess.
         let path = req.path;
         let wire_req = WorkerRequest::Dispatch {
             plugin_id: req.plugin_id.to_string(),
@@ -500,6 +680,29 @@ impl WorkerClient {
     }
 
     pub fn call_capability(
+        &self,
+        capability: &str,
+        plugin_id: Option<&str>,
+        payload_json: &str,
+        context: &RenderContext,
+    ) -> Result<Option<String>> {
+        // Tier 1: In-process built-in syntax highlighter when no external `text.highlight`
+        // plugin (such as `dev.glimpse.highlight`) is installed.
+        if plugin_id.is_none()
+            && capability == cap::TEXT_HIGHLIGHT
+            && !self.has_external_capability(cap::TEXT_HIGHLIGHT)
+        {
+            if let Ok(req) = serde_json::from_str::<HighlightRequest>(payload_json) {
+                let resp = glimpse_builtin::highlight_request(&req);
+                return Ok(serde_json::to_string(&resp).ok());
+            }
+            return Ok(None);
+        }
+
+        self.call_worker_capability(capability, plugin_id, payload_json, context)
+    }
+
+    fn call_worker_capability(
         &self,
         capability: &str,
         plugin_id: Option<&str>,
@@ -737,18 +940,19 @@ fn build_worker_crash_error(
 }
 
 fn spawn_worker_process() -> Result<WorkerProcess> {
-    let bin = glimpse_core::resolve_sibling_binary("glimpse-worker");
-    debug!(worker = %bin.display(), "spawning resident glimpse-worker");
+    let bin = glimpse_core::current_glimpse_exe();
+    debug!(worker = %bin.display(), "spawning resident Glimpse --worker");
 
     let mut cmd = Command::new(&bin);
-    cmd.stdin(Stdio::piped())
+    cmd.arg("--worker")
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     glimpse_core::configure_no_window(&mut cmd);
 
     let mut child = cmd
         .spawn()
-        .with_context(|| format!("failed to spawn glimpse-worker binary: {}", bin.display()))?;
+        .with_context(|| format!("failed to spawn Glimpse --worker: {}", bin.display()))?;
 
     let stdin = child
         .stdin

@@ -13,20 +13,10 @@ pub mod virtual_text;
 use std::{ops::Range, rc::Rc};
 
 use glimpse_core::{EmbeddedTarget, EventTarget, IconToken, UiNode, UiTone};
-use gpui_kit::{
-    assets::IconName as LucideIcon,
-    base::TextSelectionHandle,
-    component::{
-        ActiveTheme, Icon, Sizable,
-        button::{ButtonCustomVariant, ButtonVariant},
-        input::Input,
-    },
-    *,
-};
+use glimpse_ui::{IconName as LucideIcon, *};
 use regex::{Regex, RegexBuilder};
 
 use crate::{
-    islands::{ActivePaneResize, ResizeSide},
     state::ViewSurfaceState,
     ui_runtime::{
         controls::{SelectOpenFn, SliderDragStartFn},
@@ -104,61 +94,55 @@ pub const fn map_icon(token: IconToken) -> LucideIcon {
     }
 }
 
-/// Maps a semantic [`UiTone`] to an adaptive Light/Dark GPUI color.
+/// Maps a semantic [`UiTone`] to the active Arke theme color.
 pub fn map_tone(tone: UiTone, cx: &App) -> Hsla {
-    let is_dark = cx.theme().background.l < 0.5;
+    let t = cx.theme();
     match tone {
-        UiTone::Default => cx.theme().foreground,
-        UiTone::Muted => cx.theme().muted_foreground,
-        UiTone::Accent => active_accent_colors(cx).1,
-        UiTone::Warning => Hsla::from(rgb(if is_dark { 0xFBBF24 } else { 0xD97706 })),
-        UiTone::Danger => Hsla::from(rgb(if is_dark { 0xF87171 } else { 0xDC2626 })),
+        UiTone::Default => t.ink,
+        UiTone::Muted => t.subtle,
+        UiTone::Accent => t.signal,
+        UiTone::Warning => t.warning,
+        UiTone::Danger => t.danger,
     }
 }
 
-/// Adaptive vibrant accent palette `(base, foreground, soft_bg)` with crisp contrast in both
-/// Light & Dark themes (avoiding near-black `theme().primary` monochrome tint in Light mode).
+/// Returns `(base_signal, foreground_signal, soft_wash)` derived strictly from the active Arke
+/// [`Theme`] so Light/Dark/Gray and user custom accent colors propagate uniformly everywhere.
 pub fn active_accent_colors(cx: &App) -> (Hsla, Hsla, Hsla) {
-    let is_dark = cx.theme().background.l < 0.5;
-    if is_dark {
-        let base = Hsla::from(rgb(0x3B82F6));
-        (base, Hsla::from(rgb(0x93C5FD)), base.opacity(0.24))
-    } else {
-        let base = Hsla::from(rgb(0x2563EB));
-        (base, Hsla::from(rgb(0x1D4ED8)), base.opacity(0.14))
-    }
+    let t = cx.theme();
+    (t.signal, t.signal, t.signal_wash)
 }
 
-/// JetBrains Islands active toggle button variant: soft tinted blue pill (`~20%` opacity with
-/// vibrant accent icon/text) instead of harsh solid white blocks in Dark mode.
+/// Arke active toggle button variant: restrained `signal_wash` pill with `signal` icon/text.
 pub fn active_toggle_variant(active: bool, cx: &App) -> ButtonVariant {
     if active {
-        let (base, fg, _) = active_accent_colors(cx);
-        let is_dark = cx.theme().background.l < 0.5;
+        let t = cx.theme();
+        let base = t.signal_wash;
+        let fg = t.signal;
         ButtonVariant::Custom(
             ButtonCustomVariant::new(cx)
                 .color(base)
                 .foreground(fg)
                 .hover_foreground(fg)
-                .hover(base.opacity(if is_dark { 0.32 } else { 0.22 }))
-                .active(base.opacity(if is_dark { 0.42 } else { 0.30 })),
+                .hover(t.signal.opacity(if t.is_dark() { 0.24 } else { 0.18 }))
+                .active(t.signal.opacity(if t.is_dark() { 0.32 } else { 0.24 })),
         )
     } else {
         ButtonVariant::Ghost
     }
 }
 
-/// JetBrains Islands primary CTA variant (used for prominent actions like installing a plugin).
-pub fn islands_primary_variant(cx: &App) -> ButtonVariant {
-    let (base, fg, _) = active_accent_colors(cx);
-    let is_dark = cx.theme().background.l < 0.5;
+/// Arke primary CTA button variant (`signal` accent wash / emphasized tint).
+pub fn primary_accent_variant(cx: &App) -> ButtonVariant {
+    let t = cx.theme();
     ButtonVariant::Custom(
         ButtonCustomVariant::new(cx)
-            .color(base)
-            .foreground(fg)
-            .hover_foreground(fg)
-            .hover(base.opacity(if is_dark { 0.36 } else { 0.24 }))
-            .active(base.opacity(if is_dark { 0.46 } else { 0.34 })),
+            .color(t.signal_wash)
+            .foreground(t.signal)
+            .hover_foreground(t.signal)
+            .hover(t.signal.opacity(if t.is_dark() { 0.28 } else { 0.20 }))
+            .active(t.signal.opacity(if t.is_dark() { 0.36 } else { 0.28 }))
+            .border(t.signal.opacity(0.32)),
     )
 }
 

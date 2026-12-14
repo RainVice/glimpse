@@ -13,7 +13,7 @@ use std::{
 };
 
 use glimpse_core::{EventTarget, SurfaceStateSnapshot};
-use gpui_kit::{Bounds, Pixels, Window};
+use glimpse_ui::{Bounds, Pixels, Window};
 use tracing::{debug, warn};
 
 const EXPECTED_SURFACE_ABI_VERSION: u32 = 1;

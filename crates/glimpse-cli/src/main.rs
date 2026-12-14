@@ -2,13 +2,24 @@ use std::{path::PathBuf, process::Command};
 
 use anyhow::{Context, Result, bail};
 use clap::Parser;
-use glimpse_core::{
-    CancelToken, PluginManagerTab, RequestId, absolutize_path, format_bytes, resolve_sibling_binary,
-};
+use glimpse_core::{CancelToken, PluginManagerTab, RequestId, absolutize_path, format_bytes};
 use glimpse_ipc::{
     DaemonCommand, daemon_endpoint, manager_endpoint, send_message, viewer_endpoint,
 };
 use glimpse_plugin::{PluginHost, PluginRegistry, default_plugins_dir, install_package};
+
+fn resolve_glimpse_exe() -> PathBuf {
+    let name = format!("Glimpse{}", std::env::consts::EXE_SUFFIX);
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let sibling = dir.join(&name);
+        if sibling.is_file() {
+            return sibling;
+        }
+    }
+    PathBuf::from(name)
+}
 
 /// Glimpse — ultra-lightweight Quick Look file previewer CLI.
 #[derive(Debug, Parser)]
@@ -41,7 +52,7 @@ struct Cli {
     #[arg(long)]
     close: bool,
 
-    /// Shut down the resident `glimpse-daemon` background service.
+    /// Shut down the resident `Glimpse` background service.
     #[arg(long)]
     quit_daemon: bool,
 }
@@ -57,11 +68,11 @@ fn main() -> Result<()> {
         if send_message(&manager_endpoint(), &cmd).is_ok() {
             return Ok(());
         }
-        let viewer = resolve_sibling_binary("glimpse-viewer");
-        Command::new(&viewer)
+        let bin = resolve_glimpse_exe();
+        Command::new(&bin)
             .arg("--plugins")
             .spawn()
-            .with_context(|| format!("failed to launch Plugin Manager: {}", viewer.display()))?;
+            .with_context(|| format!("failed to launch Plugin Manager: {}", bin.display()))?;
         return Ok(());
     }
 
@@ -172,10 +183,11 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
-    let viewer = resolve_sibling_binary("glimpse-viewer");
-    Command::new(&viewer)
+    let bin = resolve_glimpse_exe();
+    Command::new(&bin)
+        .arg("--viewer")
         .args(&abs_paths)
         .spawn()
-        .with_context(|| format!("failed to launch viewer binary: {}", viewer.display()))?;
+        .with_context(|| format!("failed to launch Glimpse viewer: {}", bin.display()))?;
     Ok(())
 }

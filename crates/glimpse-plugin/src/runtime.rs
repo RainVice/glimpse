@@ -199,13 +199,27 @@ impl PluginHost {
         bus: Option<&CapabilityBusCallbacks<'_>>,
         cancel: &CancelToken,
     ) -> Result<PluginResponse> {
+        let wire = self.invoke_native_raw_with_bus(plugin, request, bus, cancel)?;
+        decode_native_response(&wire)
+            .map_err(|msg| anyhow::anyhow!("native plugin `{}`: {msg}", plugin.manifest.id))
+    }
+
+    /// Invokes a native plugin and returns its raw C-ABI v2 wire buffer without deserializing
+    /// `PluginView`, enabling zero-copy worker passthrough when no host mutation is required.
+    pub fn invoke_native_raw_with_bus(
+        &self,
+        plugin: &InstalledPlugin,
+        request: &PluginRequest,
+        bus: Option<&CapabilityBusCallbacks<'_>>,
+        cancel: &CancelToken,
+    ) -> Result<Vec<u8>> {
         if cancel.is_cancelled() {
             bail!("plugin invocation cancelled");
         }
         let _active_guard =
             PluginInvocationGuard::enter(self.lifecycle_hook.as_ref(), &plugin.manifest);
         match plugin.manifest.runtime {
-            PluginRuntime::Native => self.run_native(plugin, request, bus, cancel),
+            PluginRuntime::Native => self.run_native_wire(plugin, request, bus, cancel),
         }
     }
 
@@ -258,13 +272,13 @@ impl PluginHost {
         Ok(loaded)
     }
 
-    fn run_native(
+    fn run_native_wire(
         &self,
         plugin: &InstalledPlugin,
         request: &PluginRequest,
         bus: Option<&CapabilityBusCallbacks<'_>>,
         cancel: &CancelToken,
-    ) -> Result<PluginResponse> {
+    ) -> Result<Vec<u8>> {
         if cancel.is_cancelled() {
             bail!("native plugin cancelled");
         }
@@ -315,8 +329,7 @@ impl PluginHost {
         }
 
         let wire_slice = unsafe { slice::from_raw_parts(out_ptr, out_len) };
-        decode_native_response(wire_slice)
-            .map_err(|msg| anyhow::anyhow!("native plugin `{}`: {msg}", plugin.manifest.id))
+        Ok(wire_slice.to_vec())
     }
 }
 

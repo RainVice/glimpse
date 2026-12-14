@@ -1,32 +1,40 @@
-# Glimpse UI Design Contract (JetBrains Islands UI)
+# Glimpse UI Design Contract (Arke Frame + Surface/Paper)
 
-> This document is the permanent visual and architectural contract for all Glimpse native GPUI interfaces (preview overlay, split views, sidebars, inspector, error panels, and standalone tool windows such as Plugin Manager).
+> This document is the permanent visual and architectural contract for all Glimpse native GPUI interfaces (preview overlay, split views, sidebars, inspector, error panels, Plugin Manager, and Settings), built directly on `glimpse-ui` (`gpui-fast` — zero `gpui-kit` / `gpui-component`).
 
-## 1. Core Aesthetic: JetBrains Islands UI
+## 1. Core Aesthetic: Native Restraint, Content First
 
-Every logical region of a Glimpse window MUST be rendered as an **independent floating island card** resting on a softer backdrop canvas — never a flat WinForms/VS Code single box sliced by 1px hairline lines, and never a rounded card nested inside another rounded card.
+Glimpse replaces heavy floating-island chrome with an **Arke-inspired native desktop grammar**: calm neutral surfaces, hairline `1px` borders derived from ink opacity, warm ember accents (`signal`), and edge-to-edge content presentation.
 
-### Surface Hierarchy
-- **Canvas Backdrop** (window root): Soft neutral tint (`Light: #EAECEF` / `Dark: #121417`) with uniform `8px` (`p_2`) outer padding and `8px` (`gap_2`) gaps between rows/columns.
-- **Floating Island Card** (`islands::island_card`):
-  - Border radius: `12px` (`rounded(px(12.0))`)
-  - Surface: Crisp elevated card (`Light: #FFFFFF` / `Dark: #1C1F26`), `1px` subtle hairline border, soft micro-shadow (`shadow_xs`), `overflow_hidden()`.
-- **Inter-Island Splitter**: `8px` canvas gap with a centered vertical pill handle (`3px × 26px`, expanding smoothly to `40px` in accent tint on hover/drag).
+### Two Layout Archetypes
+1. **Quick Look Overlay (`FrameStyle::Unified`)** — Preview Window (`Glimpse --viewer`)
+   - Single unified flush `surface` container (`quick_look_shell`), **zero** outer canvas padding and **zero** inter-card gaps.
+   - Top bar (`bar_height`, default `42px`), optional docked search/goto strip, edge-to-edge workspace panes, and thin bottom status bar separated strictly by `1px` `line` hairlines.
+   - Multi-pane layouts (TOC/Thumbnails sidebar, Split Tree, EmbeddedPreview, Inspector) sit flush inside `render_framed_workspace(FrameStyle::Unified, ...)` separated by `1px` `line` dividers with a `5px` invisible drag-resize hit zone that illuminates in `signal` on hover/drag.
+   - Sidebars carry a subtle `wash` ground tint so hierarchy reads immediately without heavy borders.
+2. **Frame + Paper Tool Windows (`FrameStyle::FramePaper`)** — Plugin Manager & Settings (`Glimpse --plugins`)
+   - Translucent `ground` outer Frame (`frame_root`) letting OS Mica (Windows) / Vibrancy (macOS) breathe behind the top bar and left navigation rail (`WorkspacePane::frame_rail`).
+   - Primary workspace rests inside a single rounded elevated `surface` Paper sheet (`paper_surface`, radius `paper_radius`: `6px` / `8px` / `10px`, outer inset `paper_gap`: `2px` / `4px` / `8px` controlled by `UiDensity`).
 
-### Layout Invariants (Strictly Enforced)
-1. **Top-Level Island Flattening**: Multi-pane layouts (e.g. Folder/Archive `UiNode::Split` + `EmbeddedPreview` + embedded `left_sidebar` such as Markdown TOC or PDF Thumbnails + right `Inspector`) MUST be flattened into sibling top-level `IslandPane` entries inside a single `render_island_workspace()` call.
-   - ❌ Never render flat 1px internal dividers (`render_internal_split_pane` is permanently removed).
-   - ❌ Never nest an `island_card` inside another `island_card`.
-2. **Unified Panel Header Height (`34px`)**: Every sub-panel header (DataGrid table header, Sidebar title bar like TOC/Thumbnails, Split tree header, Right Inspector header) MUST share a uniform `34px` height, translucent surface blended with the island card, and a delicate `1px` bottom separator (`border.opacity(0.35)`).
-3. **Restrained Controls & Typography**:
-   - Column/panel headers use muted secondary text (`11.5px`, `Medium`) — never heavy solid grey strips or glaring bright-blue full labels.
-   - Sort direction uses crisp `12px` Lucide chevrons (`ChevronUp` / `ChevronDown`) rather than raw Unicode triangles (`▲`/`▼`).
-   - Split-mode file/archive trees (Style A) replace cramped multi-column table headers with a clean `34px` IDE project-tree header (folder/archive icon + root name on the left; minimal icon-only sort & collapse actions on the right).
-4. **Window Interaction Boundaries**:
-   - In custom frameless header islands, ONLY the dedicated non-interactive title/spacer strip carries `WindowControlArea::Drag`.
-   - All clickable button groups isolate left mouse-down via `cx.stop_propagation()` so rapid clicks never trigger window drag or double-click fullscreen.
+## 2. Calibrated 3-Tier Theme & Semantic Token System (`crates/glimpse-ui/src/theme.rs`)
 
-## 2. Window Separation Contract
+All UI surfaces and controls MUST read semantic tokens from `cx.theme()` (no literal hex colors scattered across view code):
 
-- **Preview Overlay (`glimpse-viewer --serve`)**: QuickLook-style borderless floating overlay — hidden from taskbar, optional topmost, instant Space/Esc dismiss, zero-CPU standby.
-- **Tool Windows (e.g. Plugin Manager & Marketplace via `glimpse-viewer --plugins`)**: Independent normal OS windows (separate process, single-instance guarded) — visible in taskbar, minimizable, non-topmost, unaffected by Explorer Space/Arrow keys, and exits completely on close to return 100% memory to the OS.
+| Token | Light | Dark | Gray | Purpose |
+| :--- | :--- | :--- | :--- | :--- |
+| `ground` | `#F3F3F3` (92%) | `#101012` (92%) | `#1C1C1C` (94%) | Translucent window Frame & sidebar rail |
+| `surface` | `#FBFBFB` | `#18191B` | `#272727` | Primary Paper & Quick Look preview stage |
+| `overlay` | `#FFFFFF` | `#222326` | `#323234` | Tooltips, modals, popovers |
+| `ink` | `#1B1B1B` | `#CDD0D5` | `#F0F0F0` | Primary text ink |
+| `muted` / `subtle` / `disabled` | `ink` @ 77% / 58% / 34% | `ink` @ 78% / 62% / 36% | `ink` @ 78% / 62% / 36% | Typographic hierarchy |
+| `line` / `line_strong` | `ink` @ 8.5% / 16% | `ink` @ 9% / 20% | `ink` @ 9% / 20% | Hairline dividers & control borders |
+| `wash` / `wash_strong` | `ink` @ 4.5% / 8.5% | `ink` @ 5.5% / 10% | `ink` @ 5.5% / 10% | Hover/active fills & subtle headers |
+| `signal` / `signal_wash` | `#C2410C` / 12% | `#FB923C` / 16% | `#FB923C` / 16% | Primary accent (user-overridable via `accent_color`) |
+
+## 3. Typography, Controls & Interaction Rules
+
+- **Native Platform Fonts**: Windows `Segoe UI Variable Text` / `Cascadia Mono`; macOS `.AppleSystemUIFont` / `SF Mono`; Linux `Inter` / `JetBrains Mono`. Numeric badges, line numbers, sizes, and tables use OpenType tabular figures (`tnum`).
+- **Unified Sub-Panel Header (`panel_header`, `30–34px`)**: DataGrid headers, TOC sidebars, split trees, and the right Inspector share a single restrained `wash` header with `1px` `line` bottom hairline.
+- **Native OS Menus**: Right-click context menus and header overflow menus use native OS popup menus (`native_platform().show_popup_menu`) rather than heavy custom GPUI menu stacks.
+- **Window Drag Isolation**: Only the dedicated non-interactive header title/spacer strip carries `WindowControlArea::Drag`; interactive control groups stop `MouseDown` propagation so rapid clicks never trigger drags or fullscreen toggles.
+- **Window Separation**: The Quick Look overlay (`--viewer`) stays borderless, taskbar-hidden, and zero-CPU on standby; Plugin Manager & Settings (`--plugins`) runs as an independent normal OS window visible in the taskbar and frees 100% RAM on close.

@@ -1,0 +1,34 @@
+[package]
+name = "glimpse-builtin"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Zero-IPC in-process built-in preview engine and lightweight pure-Rust syntax lexer for Glimpse."
+
+[dependencies]
+anyhow.workspace = true
+chardetng = "0.1"
+encoding_rs = "0.8"
+flate2.workspace = true
+glimpse-core.workspace = true
+pulldown-cmark = { version = "0.13", default-features = false }
+serde.workspace = true
+serde_json.workspace = true
+tar = { version = "0.4", default-features = false }
+toml.workspace = true
+ttf-parser = "0.25"
+zip.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+image = { version = "0.25", default-features = false, features = ["png"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { version = "0.62", features = [
+    "Data_Pdf",
+    "Foundation",
+    "Storage",
+    "Storage_Streams",
+    "Win32_System_WinRT",
+] }
+windows-core = "0.62"

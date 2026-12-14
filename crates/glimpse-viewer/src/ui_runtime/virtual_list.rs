@@ -1,7 +1,7 @@
 use std::rc::Rc;
 
 use glimpse_core::{EventTarget, ListItem};
-use gpui_kit::{base::Scrollbar, component::ActiveTheme, *};
+use glimpse_ui::*;
 
 use super::{SearchMatcher, active_accent_colors};
 

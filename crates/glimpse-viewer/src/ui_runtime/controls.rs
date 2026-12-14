@@ -4,11 +4,7 @@
 use std::{cell::Cell, collections::HashMap, rc::Rc};
 
 use glimpse_core::{EventTarget, IconToken, SelectOption, SurfaceBinding, SurfaceStateSnapshot};
-use gpui_kit::{
-    component::{ActiveTheme, Icon},
-    prelude::FluentBuilder as _,
-    *,
-};
+use glimpse_ui::{prelude::FluentBuilder as _, *};
 
 use super::{active_accent_colors, map_icon};
 

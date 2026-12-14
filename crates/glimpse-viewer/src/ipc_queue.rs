@@ -8,7 +8,7 @@ use std::{
 
 use glimpse_core::{CacheKey, FileProbe, PluginView, PreviewCache};
 use glimpse_ipc::{DaemonCommand, IpcServer, read_message};
-use gpui_kit::Window;
+use glimpse_ui::Window;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use tracing::{debug, warn};
 

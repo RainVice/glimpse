@@ -1,7 +1,7 @@
 use std::{ops::Range, rc::Rc};
 
 use glimpse_core::{InlineSpan, TextSize, VectorShape};
-use gpui_kit::{base::TextSelectionHandle, component::ActiveTheme, *};
+use glimpse_ui::*;
 
 use super::{SearchMatcher, map_tone, merge_search_highlights};
 use crate::selectable_text::SelectableText;
@@ -232,7 +232,7 @@ pub fn render_rich_text(
                 .text_color(if is_dark {
                     Hsla::from(rgb(0x0F172A))
                 } else {
-                    gpui_kit::white()
+                    white()
                 })
                 .child(if is_checked { "✓" } else { "" }),
         );

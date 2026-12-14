@@ -14,11 +14,7 @@ use glimpse_core::{
     EventTarget, HighlightRequest, HighlightResponse, ImageFormatKind, MediaSource, PluginView,
     UiNode,
 };
-use gpui_kit::{
-    base::TextSelectionHandle,
-    component::input::{InputEvent, InputState},
-    *,
-};
+use glimpse_ui::*;
 
 use crate::{
     native_surface::ActiveNativeSurface,

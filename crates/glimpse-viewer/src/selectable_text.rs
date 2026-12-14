@@ -1,15 +1,11 @@
 use std::{ops::Range, rc::Rc};
 
-use gpui_kit::{
-    base::{TextSelectionHandle, TextSelectionRegistration, TextSelectionRun},
-    component::ActiveTheme,
-    *,
-};
+use glimpse_ui::*;
 
 type LinkClickFn = Rc<dyn Fn(usize, &mut Window, &mut App) + 'static>;
 
-/// Selectable styled text element participating in GPUI-Kit's window-wide
-/// [`gpui_kit::base::TextSelection`] system.
+/// Selectable styled text element participating in Glimpse's window-wide
+/// [`glimpse_ui::TextSelection`] system.
 ///
 /// Supports:
 /// - Native I-beam cursor and cross-block / cross-line mouse drag selection
@@ -129,11 +125,12 @@ impl Element for SelectableText {
         window.set_cursor_style(CursorStyle::IBeam, &prepaint.hitbox);
 
         let layout = self.styled_text.layout().clone();
-        let projection = self.selection.update_runs(
+        let projection = self.selection.update_runs_in_window(
             &[
                 TextSelectionRun::new(self.text.clone(), layout.clone(), bounds)
                     .with_document_order(self.document_order),
             ],
+            window,
             cx,
         );
 
@@ -165,7 +162,7 @@ impl Element for SelectableText {
                     return;
                 }
                 // If user actively dragged a text selection, do not trigger navigation.
-                if gpui_kit::base::TextSelection::has_selection(window, cx) {
+                if TextSelection::has_selection(window, cx) {
                     return;
                 }
                 let Ok(byte_idx) = layout_for_click.index_for_position(event.position) else {

@@ -14,15 +14,7 @@ use glimpse_core::{
 };
 use glimpse_ipc::{DaemonCommand, daemon_endpoint, send_message};
 use glimpse_platform::{PlatformBridge, native_platform};
-use gpui_kit::{
-    base::TextSelection,
-    component::{
-        ActiveTheme,
-        input::{InputEvent, InputState},
-        theme::{Theme, ThemeMode},
-    },
-    *,
-};
+use glimpse_ui::*;
 use tracing::info;
 
 use crate::{
@@ -44,14 +36,10 @@ use crate::{
 
 const WEBVIEW_IDLE_REAP_SECS: u64 = 60;
 const WORKER_IDLE_REAP_SECS: u64 = 30;
-const DELAYED_TRIM_SECS: u64 = 3;
+const DELAYED_TRIM_SECS: u64 = 30;
 
 pub(crate) fn resolve_theme_mode(pref: ThemePreference, appearance: WindowAppearance) -> ThemeMode {
-    match pref {
-        ThemePreference::System => ThemeMode::from(appearance),
-        ThemePreference::Light => ThemeMode::Light,
-        ThemePreference::Dark => ThemeMode::Dark,
-    }
+    ThemeMode::from_preference(pref, appearance)
 }
 
 fn notify_daemon_viewer_visibility(visible: bool) {
@@ -79,7 +67,7 @@ impl GlimpseViewer {
         let hotkeys = config.hotkeys.clone();
         let plugin_prefs = PluginPrefsStore::load();
         let resolved_mode = resolve_theme_mode(theme_pref, window.appearance());
-        Theme::change(resolved_mode, Some(window), cx);
+        Theme::apply_config(&config, window.appearance(), cx);
         let dark_mode = resolved_mode.is_dark();
 
         let s = locale.strings();
@@ -319,15 +307,13 @@ impl GlimpseViewer {
                         this.sync_native_surface(window, cx);
                         this.sync_native_webview(window, cx);
                         this.poll_webview_events(window, cx);
-                        if !this.visible {
+                        if !this.visible && !this.in_file_manager {
                             if this
                                 .pending_delayed_trim_at
                                 .is_some_and(|at| Instant::now() >= at)
                             {
                                 this.pending_delayed_trim_at = None;
-                                if !this.in_file_manager {
-                                    this.cache.clear();
-                                }
+                                this.cache.clear();
                                 native_platform().trim_working_set();
                             }
                             if this
@@ -501,26 +487,24 @@ impl GlimpseViewer {
             let mut request = |d: Duration| {
                 min_wait = Some(min_wait.map_or(d, |cur| cur.min(d)));
             };
-            if let Some(at) = self.pending_delayed_trim_at {
-                let rem = at.saturating_duration_since(Instant::now());
-                request(rem.max(Duration::from_millis(50)));
-            }
-            if let Some(worker_wait) = self
-                .worker
-                .reap_remaining(Duration::from_secs(WORKER_IDLE_REAP_SECS))
-            {
-                request(worker_wait.max(Duration::from_millis(50)));
-            }
-            if self.serve_mode
-                && self.idle_exit_secs > 0
-                && !self.prefs.pinned
-                && !self.in_file_manager
-            {
-                let limit = Duration::from_secs(self.idle_exit_secs);
-                let rem = self
-                    .idle_since
-                    .map_or(limit, |since| limit.saturating_sub(since.elapsed()));
-                request(rem.max(Duration::from_millis(250)));
+            if !self.in_file_manager {
+                if let Some(at) = self.pending_delayed_trim_at {
+                    let rem = at.saturating_duration_since(Instant::now());
+                    request(rem.max(Duration::from_millis(50)));
+                }
+                if let Some(worker_wait) = self
+                    .worker
+                    .reap_remaining(Duration::from_secs(WORKER_IDLE_REAP_SECS))
+                {
+                    request(worker_wait.max(Duration::from_millis(50)));
+                }
+                if self.serve_mode && self.idle_exit_secs > 0 && !self.prefs.pinned {
+                    let limit = Duration::from_secs(self.idle_exit_secs);
+                    let rem = self
+                        .idle_since
+                        .map_or(limit, |since| limit.saturating_sub(since.elapsed()));
+                    request(rem.max(Duration::from_millis(250)));
+                }
             }
             return min_wait;
         }
@@ -676,7 +660,7 @@ impl GlimpseViewer {
         reload_views: bool,
     ) {
         self.dark_mode = mode.is_dark();
-        Theme::change(mode, Some(window), cx);
+        Theme::set_mode(mode, cx);
         native_platform().set_overlay_dark_mode(self.raw_hwnd, self.dark_mode);
         self.cache.clear();
         for vt in self.surface.virtual_texts.values_mut() {
@@ -806,6 +790,7 @@ impl GlimpseViewer {
                     ThemePreference::System => s.tray_theme_system,
                     ThemePreference::Light => s.tray_theme_light,
                     ThemePreference::Dark => s.tray_theme_dark,
+                    ThemePreference::Gray => s.tray_theme_gray,
                 };
                 self.apply_theme_mode(resolved, window, cx, mode_changed);
                 self.status_notice = Some(format!("{} {}", s.toast_theme_switched, label));
@@ -838,6 +823,7 @@ impl GlimpseViewer {
                 let resolved = resolve_theme_mode(next_theme, window.appearance());
                 let mode_changed = self.dark_mode != resolved.is_dark();
                 self.theme_pref = next_theme;
+                Theme::apply_config(&cfg, window.appearance(), cx);
                 if mode_changed {
                     self.apply_theme_mode(resolved, window, cx, true);
                 } else if locale_changed {
@@ -868,10 +854,9 @@ impl GlimpseViewer {
                         // Spacebar previews stay instant once the user returns to File Explorer.
                         self.prewarm_worker_async(cx);
                     } else {
-                        // Release decoded file buffers from previous folders, trim immediately,
-                        // and schedule a follow-up trim after DWM/GPU surfaces settle.
-                        self.cache.clear();
-                        native_platform().trim_working_set();
+                        // Schedule a deferred trim + cache release once the user stays away from
+                        // the file manager for `DELAYED_TRIM_SECS` (30s) so quick Alt-Tabs never
+                        // trigger page-fault stalls when reopening.
                         if self.idle_since.is_none() {
                             self.idle_since = Some(Instant::now());
                         }
@@ -889,6 +874,7 @@ impl GlimpseViewer {
             DaemonCommand::ReloadPlugins => {
                 self.native_surface.destroy_all();
                 self.worker.shutdown();
+                self.worker.refresh_registry();
                 self.plugin_prefs = PluginPrefsStore::load();
                 self.cache.clear();
                 if self.visible {
@@ -1126,7 +1112,6 @@ impl GlimpseViewer {
             // Hide synchronously (NEVER inside `on_next_frame` / `WM_PAINT`) and do NOT trigger
             // `cx.notify()` on a hidden HWND so Windows leaves zero dirty update region (0.0% CPU).
             native_platform().hide_overlay(self.raw_hwnd);
-            native_platform().trim_working_set();
 
             let worker = Arc::clone(&self.worker);
             let in_file_manager = self.in_file_manager;
@@ -1141,7 +1126,9 @@ impl GlimpseViewer {
                 }
             });
 
-            self.schedule_delayed_trim();
+            if !self.in_file_manager {
+                self.schedule_delayed_trim();
+            }
         } else {
             self.worker.shutdown();
             self.webview.destroy();

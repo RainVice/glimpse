@@ -14,21 +14,10 @@ use glimpse_core::{
 use glimpse_ipc::{DaemonCommand, daemon_endpoint, send_message};
 use glimpse_platform::{PlatformBridge, native_platform};
 use glimpse_plugin::{InstalledPlugin, PluginRegistry};
-use gpui_kit::{
-    assets::IconName as LucideIcon,
-    base::Disableable as _,
-    component::{
-        ActiveTheme, Icon, Sizable,
-        button::{Button, ButtonVariant, ButtonVariants},
-        input::{Input, InputEvent, InputState},
-        theme::Theme,
-    },
-    *,
-};
+use glimpse_ui::{IconName as LucideIcon, *};
 
 use crate::{
     ipc_queue::{AsyncIpcQueue, AsyncWakeSignal, extract_raw_window_handle},
-    islands::{IslandPane, island_canvas_bg, island_card, render_island_workspace},
     settings_view::{KeyRecordOutcome, SettingsState},
     ui_runtime::active_accent_colors,
     viewer_lifecycle::resolve_theme_mode,
@@ -177,7 +166,7 @@ impl PluginManagerWindow {
         let locale = Locale::from_config_or_system(&config);
         let theme_pref = config.theme;
         let resolved_mode = resolve_theme_mode(theme_pref, window.appearance());
-        Theme::change(resolved_mode, Some(window), cx);
+        Theme::apply_config(&config, window.appearance(), cx);
         let dark_mode = resolved_mode.is_dark();
 
         let focus_handle = cx.focus_handle();
@@ -214,7 +203,7 @@ impl PluginManagerWindow {
                 let mode = resolve_theme_mode(ThemePreference::System, window.appearance());
                 if this.dark_mode != mode.is_dark() {
                     this.dark_mode = mode.is_dark();
-                    Theme::change(mode, Some(window), cx);
+                    Theme::set_mode(mode, cx);
                     native_platform().set_overlay_dark_mode(this.raw_hwnd, this.dark_mode);
                     cx.notify();
                 }
@@ -385,7 +374,7 @@ impl PluginManagerWindow {
                 self.theme_pref = mode;
                 let resolved = resolve_theme_mode(mode, window.appearance());
                 self.dark_mode = resolved.is_dark();
-                Theme::change(resolved, Some(window), cx);
+                Theme::set_mode(resolved, cx);
                 native_platform().set_overlay_dark_mode(self.raw_hwnd, self.dark_mode);
                 cx.notify();
                 true
@@ -685,18 +674,19 @@ impl PluginManagerWindow {
                     })),
             );
 
-        let mut header_card = island_card(cx)
+        let mut header_bar = div()
+            .flex()
             .flex_row()
             .items_center()
             .gap_2()
             .px_2()
-            .h(px(48.0))
+            .h(cx.theme().bar_height())
             .flex_shrink_0()
             .child(drag_strip);
         if let Some(bar) = toolbar {
-            header_card = header_card.child(bar);
+            header_bar = header_bar.child(bar);
         }
-        header_card.child(window_controls).into_any_element()
+        header_bar.child(window_controls).into_any_element()
     }
 }
 
@@ -711,17 +701,19 @@ impl Render for PluginManagerWindow {
             self.render_plugin_list(&all_rows, cx)
         };
 
-        let workspace = render_island_workspace(
+        let workspace = render_framed_workspace(
+            FrameStyle::FramePaper,
             vec![
-                IslandPane::left_sidebar("pm-nav", 204.0, 180.0, 260.0, sidebar),
-                IslandPane::center("pm-content", content),
+                WorkspacePane::frame_rail("pm-nav", 204.0, sidebar),
+                WorkspacePane::center("pm-content", content),
             ],
             None,
             |_, _, _, _, _, _, _, _| {},
             cx,
         );
 
-        let mut root = div()
+        let gap = cx.theme().paper_gap();
+        let mut root = frame_root(cx)
             .id("glimpse-plugin-manager-root")
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
@@ -741,12 +733,9 @@ impl Render for PluginManagerWindow {
                 }
             }))
             .relative()
-            .flex()
-            .flex_col()
-            .size_full()
-            .p_2()
-            .gap_2()
-            .bg(island_canvas_bg(cx))
+            .px(gap)
+            .pb(gap)
+            .gap(gap)
             .child(header)
             .child(workspace);
 

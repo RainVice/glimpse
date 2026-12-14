@@ -8,7 +8,7 @@ use std::{
 
 use glimpse_core::{EventTarget, HostEffect, ImageFormatKind, MediaSource, SaveSource, UiNode};
 use glimpse_platform::{PlatformBridge, native_platform};
-use gpui_kit::*;
+use glimpse_ui::*;
 
 use crate::{
     state::{

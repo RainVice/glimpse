@@ -310,6 +310,12 @@ pub struct Strings {
     pub tray_theme_system: &'static str,
     pub tray_theme_light: &'static str,
     pub tray_theme_dark: &'static str,
+    pub tray_theme_gray: &'static str,
+    pub settings_density_title: &'static str,
+    pub settings_density_desc: &'static str,
+    pub settings_density_compact: &'static str,
+    pub settings_density_standard: &'static str,
+    pub settings_density_comfortable: &'static str,
     pub tray_lang_system: &'static str,
     pub tray_quit: &'static str,
 

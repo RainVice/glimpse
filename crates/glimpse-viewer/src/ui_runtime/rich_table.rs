@@ -1,16 +1,7 @@
 use std::rc::Rc;
 
 use glimpse_core::{InlineSpan, Strings, TableAlignment, TextSize, spans_plain_text};
-use gpui_kit::{
-    assets::IconName as LucideIcon,
-    base::Scrollbar,
-    component::{
-        ActiveTheme,
-        button::{Button, ButtonVariant, ButtonVariants},
-    },
-    prelude::FluentBuilder as _,
-    *,
-};
+use glimpse_ui::{IconName as LucideIcon, prelude::FluentBuilder as _, *};
 
 use super::{
     SearchMatcher,

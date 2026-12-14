@@ -2,22 +2,13 @@ use std::rc::Rc;
 
 use glimpse_core::{EventTarget, HeaderItem, HostEffect, HotkeySlot, format_bytes};
 use glimpse_platform::{NativeMenuItem, PlatformBridge, native_platform};
-use gpui_kit::{
-    assets::IconName as LucideIcon,
-    base::Disableable as _,
-    component::{
-        ActiveTheme, Icon, IconName,
-        button::{Button, ButtonVariant, ButtonVariants},
-    },
-    *,
-};
+use glimpse_ui::{IconName as LucideIcon, *};
 
 use crate::{
     header_layout::{
         HeaderLayoutPlan, HostHeaderAction, OverflowAction, OverflowMenuEntry,
         compute_header_layout, push_clean_separator,
     },
-    islands::island_card,
     state::{GlimpseViewer, SurfaceTarget},
     ui_runtime::{
         active_accent_colors, active_toggle_variant,
@@ -25,7 +16,7 @@ use crate::{
             SelectProps, render_select, resolve_bound_bool, resolve_bound_icon,
             resolve_bound_options, resolve_bound_string,
         },
-        islands_primary_variant, map_icon, map_tone,
+        map_icon, map_tone, primary_accent_variant,
     },
 };
 
@@ -395,12 +386,16 @@ impl GlimpseViewer {
                 })),
         );
 
-        let mut header = island_card(cx)
+        let mut header = div()
+            .flex()
             .flex_row()
             .items_center()
             .gap_1()
             .px_2()
-            .h(px(44.0))
+            .h(cx.theme().bar_height())
+            .bg(cx.theme().surface)
+            .border_b_1()
+            .border_color(cx.theme().line)
             .overflow_hidden()
             .flex_shrink_0()
             .child(left_controls)
@@ -641,7 +636,7 @@ impl GlimpseViewer {
                 let live_icon = resolve_bound_icon(&surf.surface_states, binding.as_ref(), *icon);
 
                 let variant = if *primary {
-                    islands_primary_variant(cx)
+                    primary_accent_variant(cx)
                 } else {
                     active_toggle_variant(live_active, cx)
                 };

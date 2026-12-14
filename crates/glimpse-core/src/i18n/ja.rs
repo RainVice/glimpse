@@ -138,6 +138,12 @@ pub(super) const JA: Strings = Strings {
     tray_theme_system: "システムに合わせる",
     tray_theme_light: "ライト",
     tray_theme_dark: "ダーク",
+    tray_theme_gray: "グレー",
+    settings_density_title: "UI の密度",
+    settings_density_desc: "プレビューとプラグイン管理ウィンドウの余白・角丸・バーの高さを調整します。",
+    settings_density_compact: "コンパクト",
+    settings_density_standard: "標準",
+    settings_density_comfortable: "ゆったり",
     tray_lang_system: "システム言語に従う",
     tray_quit: "Glimpse を終了",
 

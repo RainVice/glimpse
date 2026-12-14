@@ -19,6 +19,17 @@ pub enum ThemePreference {
     System,
     Light,
     Dark,
+    Gray,
+}
+
+/// Interface spacing & row density (Arke-inspired compact / standard / comfortable).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UiDensity {
+    Compact,
+    #[default]
+    Standard,
+    Comfortable,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -27,9 +38,18 @@ pub struct AppConfig {
     /// `None` follows the host OS display language automatically.
     #[serde(default)]
     pub language: Option<String>,
-    /// Color theme preference (`system`, `light`, or `dark`).
+    /// Color theme preference (`system`, `light`, `dark`, or `gray`).
     #[serde(default)]
     pub theme: ThemePreference,
+    /// Optional custom hex signal accent color (e.g. `"#c2410c"`). `None` uses the default accent.
+    #[serde(default)]
+    pub accent_color: Option<String>,
+    /// Interface spacing density (`compact`, `standard`, `comfortable`).
+    #[serde(default)]
+    pub density: UiDensity,
+    /// Interface scale percentage (`80..=150`, default `100`).
+    #[serde(default = "default_ui_scale")]
+    pub ui_scale: u32,
     /// Seconds to keep the hidden viewer process alive after the user leaves the
     /// OS file manager (Explorer/Desktop) before exiting (`120` by default for low
     /// idle memory with automatic Explorer prewarming; `0` = permanent resident standby).
@@ -52,6 +72,10 @@ pub struct AppConfig {
 /// Default idle timeout (in seconds) before a hidden viewer outside the OS file manager exits.
 pub const DEFAULT_IDLE_EXIT_SECS: u64 = 120;
 
+const fn default_ui_scale() -> u32 {
+    100
+}
+
 const fn default_idle_exit_secs() -> u64 {
     DEFAULT_IDLE_EXIT_SECS
 }
@@ -69,6 +93,9 @@ impl Default for AppConfig {
         Self {
             language: None,
             theme: ThemePreference::System,
+            accent_color: None,
+            density: UiDensity::Standard,
+            ui_scale: default_ui_scale(),
             idle_exit_secs: default_idle_exit_secs(),
             preloader_capacity: default_preloader_capacity(),
             auto_check_updates: default_auto_check_updates(),

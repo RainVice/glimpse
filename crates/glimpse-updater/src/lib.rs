@@ -1,7 +1,9 @@
+mod http_native;
+
 use std::{
     collections::HashMap,
     fs::{self, File},
-    io::{Read, Write},
+    io::Write,
     path::Path,
     time::Duration,
 };
@@ -13,6 +15,7 @@ use glimpse_core::{
     PluginRegistryIndex, PluginUpdateInfo, ReleaseAsset, compare_semver, default_plugins_dir,
     is_prerelease, portable_root_dir,
 };
+use http_native::{HttpGetOptions, http_get_bytes, http_get_to_writer};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
@@ -52,15 +55,6 @@ pub enum RegistryFetchResult {
     },
 }
 
-fn build_agent(timeout: Duration) -> ureq::Agent {
-    ureq::Agent::config_builder()
-        .timeout_global(Some(timeout))
-        .user_agent(USER_AGENT)
-        .http_status_as_error(false)
-        .build()
-        .into()
-}
-
 fn validate_https_url(url: &str) -> Result<()> {
     let trimmed = url.trim();
     if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
@@ -72,22 +66,36 @@ fn validate_https_url(url: &str) -> Result<()> {
 /// Fetches raw bytes over HTTP(S) with a strict upper bound (used for remote Markdown images, etc.).
 pub fn fetch_bytes(url: &str, max_bytes: usize) -> Result<Vec<u8>> {
     validate_https_url(url)?;
-    let agent = build_agent(METADATA_TIMEOUT);
-    let mut resp = agent
-        .get(url)
-        .call()
-        .with_context(|| format!("HTTP GET failed for {url}"))?;
-    let status = resp.status().as_u16();
-    if !(200..300).contains(&status) {
-        bail!("HTTP {status} for {url}");
+    let opts = HttpGetOptions {
+        user_agent: USER_AGENT,
+        timeout: METADATA_TIMEOUT,
+        etag: None,
+        accept: None,
+        max_bytes: max_bytes as u64,
+    };
+    let (meta, body) =
+        http_get_bytes(url, &opts).with_context(|| format!("HTTP GET failed for {url}"))?;
+    if !(200..300).contains(&meta.status) {
+        bail!("HTTP {} for {url}", meta.status);
     }
-    let mut out = Vec::new();
-    let mut limited = resp.body_mut().as_reader().take(max_bytes as u64 + 1);
-    limited.read_to_end(&mut out)?;
-    if out.len() > max_bytes {
-        bail!("remote payload exceeded limit of {max_bytes} bytes");
+    Ok(body)
+}
+
+struct HashingFileWriter {
+    file: File,
+    hasher: Sha256,
+}
+
+impl Write for HashingFileWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let written = self.file.write(buf)?;
+        self.hasher.update(&buf[..written]);
+        Ok(written)
     }
-    Ok(out)
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.file.flush()
+    }
 }
 
 /// Streams a remote file to `dest_path` atomically (via `.part` staging) and computes/verifies
@@ -111,40 +119,37 @@ pub fn download_verified_to_file(
     ));
     let _ = fs::remove_file(&part_path);
 
-    let agent = build_agent(DOWNLOAD_TIMEOUT);
-    let mut resp = agent
-        .get(url)
-        .call()
-        .with_context(|| format!("failed to download {url}"))?;
-    let status = resp.status().as_u16();
-    if !(200..300).contains(&status) {
-        bail!("download failed with HTTP {status} for {url}");
-    }
-
-    let mut hasher = Sha256::new();
-    let mut total: u64 = 0;
-    {
-        let mut out = File::create(&part_path)
+    let actual_hex = {
+        let out = File::create(&part_path)
             .with_context(|| format!("failed to create staging file {}", part_path.display()))?;
-        let mut reader = resp.body_mut().as_reader();
-        let mut buf = [0u8; 64 * 1024];
-        loop {
-            let n = reader.read(&mut buf)?;
-            if n == 0 {
-                break;
-            }
-            total = total.saturating_add(n as u64);
-            if total > MAX_PACKAGE_BYTES {
+        let mut sink = HashingFileWriter {
+            file: out,
+            hasher: Sha256::new(),
+        };
+        let opts = HttpGetOptions {
+            user_agent: USER_AGENT,
+            timeout: DOWNLOAD_TIMEOUT,
+            etag: None,
+            accept: None,
+            max_bytes: MAX_PACKAGE_BYTES,
+        };
+        let meta = match http_get_to_writer(url, &opts, &mut sink) {
+            Ok(meta) => meta,
+            Err(err) => {
+                drop(sink);
                 let _ = fs::remove_file(&part_path);
-                bail!("download exceeded maximum allowed size ({MAX_PACKAGE_BYTES} bytes)");
+                return Err(err.context(format!("failed to download {url}")));
             }
-            hasher.update(&buf[..n]);
-            out.write_all(&buf[..n])?;
+        };
+        if !(200..300).contains(&meta.status) {
+            drop(sink);
+            let _ = fs::remove_file(&part_path);
+            bail!("download failed with HTTP {} for {url}", meta.status);
         }
-        out.flush()?;
-    }
+        sink.flush()?;
+        encode_hex_lower(&sink.hasher.finalize())
+    };
 
-    let actual_hex = encode_hex_lower(&hasher.finalize());
     if let Some(expected) = expected_sha256 {
         let norm_expected = expected.trim().to_ascii_lowercase();
         if !norm_expected.is_empty() && actual_hex != norm_expected {
@@ -225,35 +230,26 @@ fn fetch_manifest_direct(
     current_version: &str,
     etag: Option<&str>,
 ) -> Result<AppUpdateCheck> {
-    let agent = build_agent(METADATA_TIMEOUT);
-    let mut req = agent.get(url);
-    if let Some(tag) = etag {
-        req = req.header("If-None-Match", tag);
-    }
-    let mut resp = req.call()?;
-    let status = resp.status().as_u16();
-    if status == 304 {
+    let opts = HttpGetOptions {
+        user_agent: USER_AGENT,
+        timeout: METADATA_TIMEOUT,
+        etag,
+        accept: None,
+        max_bytes: MAX_METADATA_BYTES,
+    };
+    let (meta, body) = http_get_bytes(url, &opts)?;
+    if meta.status == 304 {
         return Ok(AppUpdateCheck::NotModified);
     }
-    if !(200..300).contains(&status) {
-        bail!("update manifest returned HTTP {status}");
+    if !(200..300).contains(&meta.status) {
+        bail!("update manifest returned HTTP {}", meta.status);
     }
-    let next_etag = resp
-        .headers()
-        .get("etag")
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string);
-    let mut raw = String::new();
-    resp.body_mut()
-        .as_reader()
-        .take(MAX_METADATA_BYTES)
-        .read_to_string(&mut raw)?;
     let manifest: AppUpdateManifest =
-        serde_json::from_str(&raw).context("failed to parse update-manifest.json")?;
+        serde_json::from_slice(&body).context("failed to parse update-manifest.json")?;
     if compare_semver(&manifest.version, current_version).is_gt() {
         Ok(AppUpdateCheck::Available {
             manifest: Box::new(manifest),
-            etag: next_etag,
+            etag: meta.etag,
         })
     } else {
         Ok(AppUpdateCheck::UpToDate)
@@ -290,34 +286,25 @@ fn fetch_app_update_from_github_api(
     allow_prerelease: bool,
     etag: Option<&str>,
 ) -> Result<AppUpdateCheck> {
-    let agent = build_agent(METADATA_TIMEOUT);
-    let mut req = agent
-        .get(DEFAULT_APP_RELEASES_API_URL)
-        .header("Accept", "application/vnd.github+json");
-    if let Some(tag) = etag {
-        req = req.header("If-None-Match", tag);
-    }
-    let mut resp = req.call().context("failed to query GitHub Releases")?;
-    let status = resp.status().as_u16();
-    if status == 304 {
+    let opts = HttpGetOptions {
+        user_agent: USER_AGENT,
+        timeout: METADATA_TIMEOUT,
+        etag,
+        accept: Some("application/vnd.github+json"),
+        max_bytes: MAX_METADATA_BYTES,
+    };
+    let (meta, body) = http_get_bytes(DEFAULT_APP_RELEASES_API_URL, &opts)
+        .context("failed to query GitHub Releases")?;
+    if meta.status == 304 {
         return Ok(AppUpdateCheck::NotModified);
     }
-    if !(200..300).contains(&status) {
-        bail!("GitHub Releases API returned HTTP {status}");
+    if !(200..300).contains(&meta.status) {
+        bail!("GitHub Releases API returned HTTP {}", meta.status);
     }
-    let next_etag = resp
-        .headers()
-        .get("etag")
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string);
+    let next_etag = meta.etag;
 
-    let mut raw = String::new();
-    resp.body_mut()
-        .as_reader()
-        .take(MAX_METADATA_BYTES)
-        .read_to_string(&mut raw)?;
     let releases: Vec<GhRelease> =
-        serde_json::from_str(&raw).context("failed to parse GitHub Releases JSON")?;
+        serde_json::from_slice(&body).context("failed to parse GitHub Releases JSON")?;
 
     let best = releases
         .into_iter()
@@ -409,37 +396,27 @@ pub fn fetch_plugin_registry(
         .unwrap_or(DEFAULT_PLUGIN_INDEX_URL);
     validate_https_url(url)?;
 
-    let agent = build_agent(METADATA_TIMEOUT);
-    let mut req = agent.get(url);
-    if let Some(tag) = etag {
-        req = req.header("If-None-Match", tag);
-    }
-    let mut resp = req
-        .call()
+    let opts = HttpGetOptions {
+        user_agent: USER_AGENT,
+        timeout: METADATA_TIMEOUT,
+        etag,
+        accept: None,
+        max_bytes: MAX_METADATA_BYTES,
+    };
+    let (meta, body) = http_get_bytes(url, &opts)
         .with_context(|| format!("failed to fetch plugin registry from {url}"))?;
-    let status = resp.status().as_u16();
-    if status == 304 {
+    if meta.status == 304 {
         return Ok(RegistryFetchResult::NotModified);
     }
-    if !(200..300).contains(&status) {
-        bail!("plugin registry returned HTTP {status}");
+    if !(200..300).contains(&meta.status) {
+        bail!("plugin registry returned HTTP {}", meta.status);
     }
-    let next_etag = resp
-        .headers()
-        .get("etag")
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string);
 
-    let mut raw = String::new();
-    resp.body_mut()
-        .as_reader()
-        .take(MAX_METADATA_BYTES)
-        .read_to_string(&mut raw)?;
     let index: PluginRegistryIndex =
-        serde_json::from_str(&raw).context("failed to parse plugin marketplace index.json")?;
+        serde_json::from_slice(&body).context("failed to parse plugin marketplace index.json")?;
     Ok(RegistryFetchResult::Updated {
         index,
-        etag: next_etag,
+        etag: meta.etag,
     })
 }
 
@@ -586,5 +563,100 @@ extensions = ["md"]
             encode_hex_lower(&digest),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
+    }
+
+    #[test]
+    fn parses_http_urls_and_headers_cleanly() {
+        assert_eq!(
+            http_native::parse_http_url("https://api.github.com/repos/RainVice/glimpse?a=1#top")
+                .unwrap(),
+            (
+                true,
+                "api.github.com".to_string(),
+                443,
+                "/repos/RainVice/glimpse?a=1".to_string()
+            )
+        );
+        assert_eq!(
+            http_native::parse_http_url("http://127.0.0.1:8080/index.json").unwrap(),
+            (
+                false,
+                "127.0.0.1".to_string(),
+                8080,
+                "/index.json".to_string()
+            )
+        );
+        assert_eq!(
+            http_native::parse_final_http_headers(
+                "HTTP/1.1 302 Found\r\nLocation: /final\r\n\r\nHTTP/2 200\r\netag: \"v42\"\r\n\r\n"
+            ),
+            (200, Some("\"v42\"".to_string()))
+        );
+    }
+
+    #[test]
+    fn native_http_handles_200_304_etag_sha256_and_size_limit() {
+        use std::{
+            io::{Read, Write},
+            net::TcpListener,
+            thread,
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = thread::spawn(move || {
+            for _ in 0..3 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut req_buf = [0u8; 2048];
+                let n = stream.read(&mut req_buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&req_buf[..n]);
+                if req.contains("If-None-Match: \"abc123\"") {
+                    let _ =
+                        stream.write_all(b"HTTP/1.1 304 Not Modified\r\nContent-Length: 0\r\n\r\n");
+                } else {
+                    let body = b"hello-glimpse-native-http";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nETag: \"abc123\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.write_all(body);
+                }
+            }
+        });
+
+        let url = format!("http://{addr}/test.bin");
+        let opts = HttpGetOptions {
+            user_agent: USER_AGENT,
+            timeout: Duration::from_secs(5),
+            etag: None,
+            accept: None,
+            max_bytes: 1024,
+        };
+        let (meta, body) = http_get_bytes(&url, &opts).unwrap();
+        assert_eq!(meta.status, 200);
+        assert_eq!(meta.etag.as_deref(), Some("\"abc123\""));
+        assert_eq!(body, b"hello-glimpse-native-http");
+
+        let opts_304 = HttpGetOptions {
+            etag: Some("\"abc123\""),
+            ..opts
+        };
+        let (meta_304, body_304) = http_get_bytes(&url, &opts_304).unwrap();
+        assert_eq!(meta_304.status, 304);
+        assert!(body_304.is_empty());
+
+        let expected_sha = encode_hex_lower(&Sha256::digest(b"hello-glimpse-native-http"));
+        let tmp =
+            std::env::temp_dir().join(format!("glimpse-http-test-{}.bin", std::process::id()));
+        let got_sha = download_verified_to_file(&url, &tmp, Some(&expected_sha)).unwrap();
+        assert_eq!(got_sha, expected_sha);
+        assert_eq!(fs::read(&tmp).unwrap(), b"hello-glimpse-native-http");
+        let _ = fs::remove_file(&tmp);
+
+        let _ = server.join();
     }
 }

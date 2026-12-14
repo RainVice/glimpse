@@ -6,11 +6,7 @@ use std::{
 };
 
 use glimpse_core::StyledSpan;
-use gpui_kit::{
-    base::{Scrollbar, TextSelectionHandle},
-    component::ActiveTheme,
-    *,
-};
+use glimpse_ui::*;
 
 use super::{SearchMatcher, active_accent_colors, merge_search_highlights};
 use crate::selectable_text::SelectableText;

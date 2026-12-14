@@ -1,14 +1,7 @@
 use std::rc::Rc;
 
 use glimpse_core::{MediaSource, TextWeight, UiNode, UiTone};
-use gpui_kit::{
-    base::Disableable as _,
-    component::{
-        ActiveTheme, Sizable,
-        button::{Button, ButtonVariant, ButtonVariants},
-    },
-    *,
-};
+use glimpse_ui::*;
 
 use crate::selectable_text::SelectableText;
 
@@ -19,12 +12,13 @@ use super::{
         resolve_bound_f64, resolve_bound_icon, resolve_bound_max, resolve_bound_options,
         resolve_bound_string,
     },
-    islands_primary_variant, map_icon, map_tone,
+    map_icon, map_tone,
     media_stage::{
         InlineMediaProps, InteractiveMediaProps, MediaStageCallbacks, PreparedMediaSurface,
         render_inline_media, render_interactive_media_stage,
     },
     page_flow::{PageFlowCallbacks, PageFlowProps, PageFlowState, render_page_flow},
+    primary_accent_variant,
     rich_text::{RichTextStyleOpts, apply_text_size, render_rich_text},
     virtual_text::{VirtualTextProps, render_virtual_text},
 };
@@ -378,7 +372,7 @@ pub(super) fn render_button_node(node: &UiNode, env: &UiRenderEnv<'_>, cx: &App)
     let live_icon = resolve_bound_icon(&env.surface.surface_states, binding.as_ref(), *icon);
 
     let variant = if *primary {
-        islands_primary_variant(cx)
+        primary_accent_variant(cx)
     } else if live_active {
         active_toggle_variant(true, cx)
     } else if *ghost {

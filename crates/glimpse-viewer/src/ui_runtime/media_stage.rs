@@ -7,15 +7,7 @@ use std::{
 };
 
 use glimpse_core::{ImageFormatKind, Strings};
-use gpui_kit::{
-    assets::IconName as LucideIcon,
-    component::{
-        ActiveTheme,
-        button::{Button, ButtonVariant, ButtonVariants},
-    },
-    prelude::FluentBuilder as _,
-    *,
-};
+use glimpse_ui::{IconName as LucideIcon, prelude::FluentBuilder as _, *};
 
 use super::active_toggle_variant;
 

@@ -3,11 +3,11 @@ use std::{fs, sync::Arc, time::Duration};
 use glimpse_core::{AppConfig, PluginRegistryIndex, ReleaseAsset, default_plugins_dir};
 use glimpse_ipc::{DaemonCommand, daemon_endpoint, send_message, viewer_endpoint};
 use glimpse_platform::{PlatformBridge, native_platform};
+use glimpse_ui::Context;
 use glimpse_updater::{
     AppUpdateCheck, AppUpdateLaunch, RegistryFetchResult, check_current_app_update,
     download_verified_to_file, fetch_plugin_registry, launch_app_update_installer,
 };
-use gpui_kit::Context;
 use tracing::{info, warn};
 
 use crate::settings_view::AppUpdateUiState;

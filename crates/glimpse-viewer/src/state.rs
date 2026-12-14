@@ -17,11 +17,10 @@ use glimpse_core::{
     PluginView, PreviewCache, PreviewErrorInfo, StyledSpan, SurfaceStateSnapshot, TableAlignment,
     ThemePreference, WebFrameSource,
 };
-use gpui_kit::{base::TextSelectionHandle, component::input::InputState, *};
+use glimpse_ui::*;
 
 use crate::{
     ipc_queue::AsyncWakeSignal,
-    islands::ActivePaneResize,
     native_surface::{ActiveNativeSurface, NativeSurfaceHost},
     ui_runtime::{
         SearchMatcher, SearchOptions,

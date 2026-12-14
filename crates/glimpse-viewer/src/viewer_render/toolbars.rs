@@ -1,14 +1,6 @@
-use gpui_kit::{
-    component::{
-        ActiveTheme, IconName, Sizable,
-        button::{Button, ButtonVariant, ButtonVariants},
-        input::Input,
-    },
-    prelude::FluentBuilder as _,
-    *,
-};
+use glimpse_ui::{prelude::FluentBuilder as _, *};
 
-use crate::{islands::island_card, state::GlimpseViewer, ui_runtime::active_toggle_variant};
+use crate::{state::GlimpseViewer, ui_runtime::active_toggle_variant};
 
 impl GlimpseViewer {
     fn render_search_bar(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -158,13 +150,18 @@ impl GlimpseViewer {
         show_search: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let mut bar = island_card(cx)
+        let t = cx.theme();
+        let mut bar = div()
+            .flex()
             .flex_row()
             .items_center()
             .justify_between()
             .gap_2()
-            .px_2()
-            .py(px(5.0))
+            .px_3()
+            .py(px(6.0))
+            .bg(t.wash)
+            .border_b_1()
+            .border_color(t.line)
             .flex_shrink_0();
 
         if self.goto_line.show {

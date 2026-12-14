@@ -135,6 +135,91 @@ pub fn write_worker_response<W: Write>(
     Ok(())
 }
 
+/// Checks whether a raw C-ABI v2 native plugin wire buffer
+/// (`[u32 json_len][json][u32 blob_count][blobs...]`) is a plain `PluginResponse::View` that
+/// requires no host mutation (`redirect_path` or `native_surface` path resolution) and can be
+/// streamed directly to `glimpse-viewer` without deserializing or re-serializing `PluginView`.
+pub fn can_passthrough_native_view_wire(wire: &[u8]) -> bool {
+    const PREFIX: &[u8] = br#"{"status":"view","#;
+    if wire.len() < 8 {
+        return false;
+    }
+    let json_len = u32::from_le_bytes([wire[0], wire[1], wire[2], wire[3]]) as usize;
+    if json_len > MAX_WORKER_JSON_BYTES || 4 + json_len + 4 > wire.len() {
+        return false;
+    }
+    let json = &wire[4..4 + json_len];
+    if !json.starts_with(PREFIX) {
+        return false;
+    }
+    // Fall back to structured decode whenever non-null redirect resolution or native-surface
+    // library path rewriting might be needed.
+    !contains_bytes(json, b"\"redirect_path\":\"") && !contains_bytes(json, b"\"native_surface\"")
+}
+
+fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return false;
+    }
+    let first = needle[0];
+    let mut i = 0;
+    let limit = haystack.len() - needle.len();
+    while i <= limit {
+        if let Some(rel) = haystack[i..=limit].iter().position(|&b| b == first) {
+            let pos = i + rel;
+            if &haystack[pos..pos + needle.len()] == needle {
+                return true;
+            }
+            i = pos + 1;
+        } else {
+            break;
+        }
+    }
+    false
+}
+
+/// Streams a raw C-ABI v2 `PluginResponse::View` wire buffer directly as a `GW02`
+/// [`WorkerResponse::View`] frame with zero `PluginView` deserialization or re-serialization.
+pub fn write_worker_raw_native_view_frame<W: Write>(
+    writer: &mut W,
+    native_wire: &[u8],
+) -> Result<(), IpcError> {
+    const OLD_PREFIX: &[u8] = br#"{"status":"view","#;
+    const NEW_PREFIX: &[u8] = br#"{"type":"view","#;
+
+    if native_wire.len() < 8 {
+        return Err(IpcError::Protocol(
+            "truncated native view wire frame".into(),
+        ));
+    }
+    let json_len = u32::from_le_bytes([
+        native_wire[0],
+        native_wire[1],
+        native_wire[2],
+        native_wire[3],
+    ]) as usize;
+    if json_len > MAX_WORKER_JSON_BYTES || 4 + json_len + 4 > native_wire.len() {
+        return Err(IpcError::FrameTooLarge(json_len));
+    }
+    let json = &native_wire[4..4 + json_len];
+    if !json.starts_with(OLD_PREFIX) {
+        return Err(IpcError::Protocol(
+            "native wire frame is not a view payload".into(),
+        ));
+    }
+    let rest_json = &json[OLD_PREFIX.len()..];
+    let patched_len = NEW_PREFIX.len() + rest_json.len();
+    let blobs_tail = &native_wire[4 + json_len..];
+
+    writer.write_all(&WORKER_FRAME_MAGIC)?;
+    writer.write_all(&(patched_len as u32).to_le_bytes())?;
+    writer.write_all(NEW_PREFIX)?;
+    writer.write_all(rest_json)?;
+    writer.write_all(blobs_tail)?;
+    writer.flush()?;
+    Ok(())
+}
+
 /// Reads a binary-sidecar-framed [`WorkerResponse`] (`GW02`) and reattaches raw binary blobs.
 pub fn read_worker_response<R: Read>(reader: &mut R) -> Result<WorkerResponse, IpcError> {
     let mut magic = [0u8; 4];
@@ -286,5 +371,63 @@ mod tests {
             }
             other => panic!("expected error response, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn raw_native_view_passthrough_round_trips_and_rejects_mutations() {
+        let mut view = PluginView::new(
+            "dev.glimpse.image",
+            "photo.png",
+            UiNode::MediaStage {
+                id: "m0".into(),
+                source: MediaSource::Blob {
+                    blob_id: "b0".into(),
+                    format: ImageFormatKind::Png,
+                },
+                width: Some(64),
+                height: Some(64),
+                interactive: true,
+                max_height: None,
+                caption: None,
+                on_click: None,
+                expandable: false,
+            },
+        );
+        view.blobs.insert("b0".into(), vec![9, 8, 7, 6]);
+
+        let blobs = view.detach_blobs();
+        let meta = serde_json::json!({ "status": "view", "view": view });
+        let json = serde_json::to_vec(&meta).unwrap();
+        let mut native_wire = Vec::new();
+        native_wire.extend_from_slice(&(json.len() as u32).to_le_bytes());
+        native_wire.extend_from_slice(&json);
+        native_wire.extend_from_slice(&(blobs.len() as u32).to_le_bytes());
+        for (k, v) in blobs {
+            native_wire.extend_from_slice(&(k.len() as u32).to_le_bytes());
+            native_wire.extend_from_slice(k.as_bytes());
+            native_wire.extend_from_slice(&(v.len() as u32).to_le_bytes());
+            native_wire.extend_from_slice(&v);
+        }
+
+        assert!(can_passthrough_native_view_wire(&native_wire));
+
+        let mut piped = Vec::new();
+        write_worker_raw_native_view_frame(&mut piped, &native_wire).unwrap();
+        let decoded = read_worker_response(&mut Cursor::new(piped)).unwrap();
+        let WorkerResponse::View { view: decoded_view } = decoded else {
+            panic!("expected View");
+        };
+        assert_eq!(decoded_view.title, "photo.png");
+        assert_eq!(
+            decoded_view.blobs.get("b0").map(Vec::as_slice),
+            Some(&[9, 8, 7, 6][..])
+        );
+
+        let mut redirect_json = br#"{"status":"view","view":{"redirect_path":"/tmp/x"}}"#.to_vec();
+        let mut redirect_wire = Vec::new();
+        redirect_wire.extend_from_slice(&(redirect_json.len() as u32).to_le_bytes());
+        redirect_wire.append(&mut redirect_json);
+        redirect_wire.extend_from_slice(&0u32.to_le_bytes());
+        assert!(!can_passthrough_native_view_wire(&redirect_wire));
     }
 }

@@ -20,7 +20,7 @@ pub use capabilities::{
     HighlightResponse, InspectorExtractRequest, InspectorExtractResponse, RenderContext,
     VirtualTextContext, VirtualTextSnapshot, cap,
 };
-pub use config::{AppConfig, DEFAULT_IDLE_EXIT_SECS, ThemePreference};
+pub use config::{AppConfig, DEFAULT_IDLE_EXIT_SECS, ThemePreference, UiDensity};
 pub use error_report::{
     CORE_REPO_URL, ErrorSource, IssueTarget, PreviewErrorInfo, SystemBlockReason,
     normalize_http_url, percent_encode,
@@ -54,7 +54,7 @@ pub use updates::{
     current_plugin_target_key, is_prerelease,
 };
 pub use util::{
-    absolutize_path, configure_no_window, default_plugins_dir, format_bytes, format_epoch_utc,
-    parse_svg_dimensions, parse_svg_viewbox, portable_root_dir, resolve_local_asset_path,
-    resolve_sibling_binary,
+    absolutize_path, configure_no_window, current_glimpse_exe, default_plugins_dir, format_bytes,
+    format_epoch_utc, parse_rust_log_directive, parse_svg_dimensions, parse_svg_viewbox,
+    portable_root_dir, resolve_local_asset_path, resolve_rust_log_level,
 };

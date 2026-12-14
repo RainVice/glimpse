@@ -1,15 +1,7 @@
 use std::rc::Rc;
 
 use glimpse_core::{EventTarget, GridCell, GridColumn, GridRow, TableAlignment};
-use gpui_kit::{
-    assets::IconName as LucideIcon,
-    base::Scrollbar,
-    component::{ActiveTheme, Icon},
-    prelude::FluentBuilder as _,
-    *,
-};
-
-use crate::islands::ISLAND_PANEL_HEADER_HEIGHT;
+use glimpse_ui::{IconName as LucideIcon, prelude::FluentBuilder as _, *};
 
 use super::{SearchMatcher, active_accent_colors, rich_text::build_inline_spans};
 
@@ -34,7 +26,7 @@ pub struct DataGridProps<'a> {
 /// Renders a generic virtualized multi-column `UiNode::DataGrid` natively in GPUI.
 ///
 /// Powers directory browsers, archive trees, CSV/Excel spreadsheets, and Markdown tables
-/// uniformly with refined Islands column headers, vector sort chevrons, tree indentation
+/// uniformly with crisp Arke hairline headers, vector sort chevrons, tree indentation
 /// (`row.depth`), cell selection, search match highlights, and O(1) virtual scrolling.
 pub fn render_data_grid<FRender, FDispatch, FSelectCell>(
     props: DataGridProps<'_>,
@@ -64,15 +56,16 @@ where
         selected_cell,
         active_match_row,
     } = props;
-    let fg = cx.theme().foreground;
-    let muted = cx.theme().muted_foreground;
-    let border = cx.theme().border.opacity(0.35);
-    let header_bg = cx.theme().secondary.opacity(0.12);
-    let stripe_bg = cx.theme().secondary.opacity(0.18);
-    let hover_bg = cx.theme().secondary.opacity(0.5);
+    let t = cx.theme();
+    let fg = t.ink;
+    let muted = t.subtle;
+    let border = t.line;
+    let header_bg = t.wash;
+    let stripe_bg = t.wash.opacity(0.65);
+    let hover_bg = t.wash_strong;
     let (accent_base, accent_fg, accent_bg) = active_accent_colors(cx);
-    let match_bg = Hsla::from(rgb(0xF59E0B)).opacity(0.12);
-    let active_match_bg = Hsla::from(rgb(0xF97316)).opacity(0.22);
+    let match_bg = t.warning.opacity(0.14);
+    let active_match_bg = t.signal.opacity(0.24);
 
     let on_dispatch = Rc::new(on_dispatch);
     let on_select_cell = Rc::new(on_select_cell);
@@ -82,14 +75,13 @@ where
 
     let render_header = show_header && !columns.is_empty();
     let header_row = render_header.then(|| {
-        // Unified 34px translucent Islands header bar (replaces clunky solid grey table strip).
         let mut header = div()
             .flex()
             .flex_row()
             .items_center()
             .w_full()
             .min_w(px(0.0))
-            .h(px(ISLAND_PANEL_HEADER_HEIGHT))
+            .h(px(PANEL_HEADER_HEIGHT))
             .pl_3()
             .pr(px(16.0))
             .gap_2()

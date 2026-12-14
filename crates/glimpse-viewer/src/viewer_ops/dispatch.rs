@@ -4,7 +4,7 @@ use glimpse_core::{
     ContributorActionRequest, ContributorActionResponse, EventTarget, PluginView,
     VirtualTextSnapshot,
 };
-use gpui_kit::*;
+use glimpse_ui::*;
 
 use crate::{
     state::{BusyContributorJob, GlimpseViewer, SurfaceTarget, VirtualTextOverlay},

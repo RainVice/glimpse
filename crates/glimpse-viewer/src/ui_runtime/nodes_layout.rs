@@ -4,13 +4,7 @@ use glimpse_core::{
     Align, Direction, GridColumn, GridRow, InlineSpan, Justify, ListItem, SurfaceStyle, TabItem,
     TableAlignment, UiNode, WebFrameSource,
 };
-use gpui_kit::{
-    base::Scrollbar,
-    component::{ActiveTheme, Icon},
-    *,
-};
-
-use crate::islands::{IslandPane, render_island_workspace};
+use glimpse_ui::*;
 
 use super::{
     UiRenderEnv, active_accent_colors,
@@ -37,8 +31,8 @@ pub(super) fn render_stack_node(node: &UiNode, env: &UiRenderEnv<'_>, cx: &App) 
     else {
         unreachable!();
     };
-    let is_dark = cx.theme().background.l < 0.5;
-    let border = cx.theme().border.opacity(0.55);
+    let t = cx.theme();
+    let border = t.line;
 
     let mut el = div().flex().min_w(px(0.0));
     el = match direction {
@@ -65,32 +59,28 @@ pub(super) fn render_stack_node(node: &UiNode, env: &UiRenderEnv<'_>, cx: &App) 
     };
     el = match surface {
         SurfaceStyle::None => el,
-        SurfaceStyle::Secondary => el.bg(cx.theme().secondary.opacity(0.45)),
-        SurfaceStyle::Card => el.bg(cx.theme().secondary.opacity(0.32)),
-        SurfaceStyle::Code => el.bg(Hsla::from(rgb(if is_dark { 0x16181D } else { 0xF6F8FA }))),
+        SurfaceStyle::Secondary => el.bg(t.wash),
+        SurfaceStyle::Card => el.bg(t.wash),
+        SurfaceStyle::Code => el.bg(t.wash),
         SurfaceStyle::PanelHeader => el
             .w_full()
             .min_w(px(0.0))
-            .h(px(crate::islands::ISLAND_PANEL_HEADER_HEIGHT))
+            .h(t.panel_header_height())
             .pl_3()
             .pr_2()
             .flex_shrink_0()
-            .bg(cx.theme().secondary.opacity(0.12))
+            .bg(t.wash)
             .border_b_1()
-            .border_color(cx.theme().border.opacity(0.35)),
-        SurfaceStyle::AccentSoft => el.bg(active_accent_colors(cx).2),
-        SurfaceStyle::WarningSoft => {
-            el.bg(Hsla::from(rgb(if is_dark { 0xFBBF24 } else { 0xD97706 })).opacity(0.14))
-        }
-        SurfaceStyle::DangerSoft => {
-            el.bg(Hsla::from(rgb(if is_dark { 0xF87171 } else { 0xDC2626 })).opacity(0.14))
-        }
+            .border_color(t.line),
+        SurfaceStyle::AccentSoft => el.bg(t.signal_wash),
+        SurfaceStyle::WarningSoft => el.bg(t.warning.opacity(0.14)),
+        SurfaceStyle::DangerSoft => el.bg(t.danger_surface),
     };
     if *has_border {
         el = el.border_1().border_color(border);
     }
     if *rounded {
-        el = el.rounded_lg();
+        el = el.rounded(px(6.0));
     }
     if *has_border || *rounded {
         el = el.overflow_hidden();
@@ -184,10 +174,17 @@ pub(super) fn render_split_node(node: &UiNode, env: &UiRenderEnv<'_>, cx: &App) 
     let left_el = render_ui_node(left, env, cx);
     let right_el = render_ui_node(right, env, cx);
     let start_resize = Rc::clone(&env.callbacks.on_start_resize);
-    render_island_workspace(
+    render_framed_workspace(
+        FrameStyle::Unified,
         vec![
-            IslandPane::left_sidebar(id.clone(), width, *min_left_width, *max_left_width, left_el),
-            IslandPane::center(format!("{id}-right"), right_el),
+            WorkspacePane::left_sidebar(
+                id.clone(),
+                width,
+                *min_left_width,
+                *max_left_width,
+                left_el,
+            ),
+            WorkspacePane::center(format!("{id}-right"), right_el),
         ],
         env.active_resize.map(|r| r.pane_id.as_str()),
         move |pane_id, w, min_w, max_w, side, sx, window, cx| {
@@ -534,7 +531,7 @@ pub(super) fn render_native_surface_node(
     .size_full();
 
     let backdrop = if dark_backdrop {
-        gpui_kit::black()
+        black()
     } else {
         cx.theme().background
     };

@@ -15,7 +15,8 @@ pub use transport::{
 };
 pub use worker::{
     WORKER_PLUGIN_ENTER_MARKER, WORKER_PLUGIN_EXIT_MARKER, WorkerRequest, WorkerResponse,
-    read_worker_request, read_worker_response, write_worker_request, write_worker_response,
+    can_passthrough_native_view_wire, read_worker_request, read_worker_response,
+    write_worker_raw_native_view_frame, write_worker_request, write_worker_response,
 };
 
 /// Defensive upper bound for a single IPC message frame (16 MiB).

@@ -4,7 +4,7 @@
 ; the built-in Plugin Marketplace on first launch.
 
 #ifndef AppVersion
-  #define AppVersion "1.0.0-alpha.15"
+  #define AppVersion "1.0.0-alpha.16"
 #endif
 
 [Setup]
@@ -51,7 +51,7 @@ english.TaskDesktop=Create a Desktop shortcut
 english.TaskGroupShortcuts=Shortcuts:
 english.IconComment=Instant file previewer — press Space in File Explorer
 english.UninstallShortcut=Uninstall Glimpse
-english.RunLaunch=Launch Glimpse now (install official core plugins on first run, then press Space to preview)
+english.RunLaunch=Launch Glimpse now (press Space on any file in File Explorer to preview)
 
 ; ── 简体中文 ───────────────────────────────────────────────────────────────────────────────────
 chinesesimplified.TaskAutostart=开机自动启动 Glimpse（推荐）
@@ -60,7 +60,7 @@ chinesesimplified.TaskDesktop=创建桌面快捷方式
 chinesesimplified.TaskGroupShortcuts=快捷方式：
 chinesesimplified.IconComment=极速文件预览器 — 在资源管理器选中文件按空格键预览
 chinesesimplified.UninstallShortcut=卸载 Glimpse
-chinesesimplified.RunLaunch=立即启动 Glimpse（首次启动将引导一键安装官方基础插件，随后按空格键即可预览）
+chinesesimplified.RunLaunch=立即启动 Glimpse（在资源管理器选中文件按空格键即可极速预览）
 
 ; ── 繁體中文 ───────────────────────────────────────────────────────────────────────────────────
 chinesetraditional.TaskAutostart=開機自動啟動 Glimpse（建議）
@@ -69,7 +69,7 @@ chinesetraditional.TaskDesktop=建立桌面捷徑
 chinesetraditional.TaskGroupShortcuts=捷徑：
 chinesetraditional.IconComment=極速檔案預覽器 — 在檔案總管選取檔案按空白鍵預覽
 chinesetraditional.UninstallShortcut=解除安裝 Glimpse
-chinesetraditional.RunLaunch=立即啟動 Glimpse（首次啟動將引導一鍵安裝官方基礎外掛，隨後按空白鍵即可預覽）
+chinesetraditional.RunLaunch=立即啟動 Glimpse（在檔案總管選取檔案按空白鍵即可極速預覽）
 
 ; ── 日本語 ─────────────────────────────────────────────────────────────────────────────────────
 japanese.TaskAutostart=Windows 起動時に Glimpse を自動起動する（推奨）
@@ -78,17 +78,15 @@ japanese.TaskDesktop=デスクトップにショートカットを作成
 japanese.TaskGroupShortcuts=ショートカット:
 japanese.IconComment=高速ファイルプレビュー — エクスプローラーでスペースキーを押して表示
 japanese.UninstallShortcut=Glimpse をアンインストール
-japanese.RunLaunch=今すぐ Glimpse を起動（初回起動時に公式コアプラグインを導入できます）
+japanese.RunLaunch=今すぐ Glimpse を起動（エクスプローラーでスペースキーを押してすぐにプレビューできます）
 
 [Tasks]
 Name: "autostart"; Description: "{cm:TaskAutostart}"; GroupDescription: "{cm:TaskGroupStartup}"; Flags: checkedonce
 Name: "desktopicon"; Description: "{cm:TaskDesktop}"; GroupDescription: "{cm:TaskGroupShortcuts}"; Flags: unchecked
 
 [Files]
-; Core microkernel binaries (official plugins install dynamically via Plugin Marketplace)
+; Unified single multi-call Glimpse executable (daemon + viewer + plugin manager + isolated worker)
 Source: "..\..\dist\app\Glimpse.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\..\dist\app\bin\glimpse-viewer.exe"; DestDir: "{app}\bin"; Flags: ignoreversion
-Source: "..\..\dist\app\bin\glimpse-worker.exe"; DestDir: "{app}\bin"; Flags: ignoreversion
 Source: "..\..\dist\app\assets\glimpse.ico"; DestDir: "{app}\assets"; Flags: ignoreversion
 Source: "..\..\dist\app\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\dist\app\LICENSE-MIT"; DestDir: "{app}"; Flags: ignoreversion
@@ -134,11 +132,11 @@ begin
     end;
   end;
 
-  // 2. Hard fallback sweep targeting ONLY Glimpse executables (never /T, which would kill the
+  // 2. Hard fallback sweep targeting ONLY Glimpse executable (never /T, which would kill the
   //    installer itself if launched from an older Glimpse process).
   Exec(
     ExpandConstant('{sys}\taskkill.exe'),
-    '/F /IM Glimpse.exe /IM glimpse-viewer.exe /IM glimpse-worker.exe',
+    '/F /IM Glimpse.exe',
     '',
     SW_HIDE,
     ewWaitUntilTerminated,

@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use glimpse_core::{PageFitMode, PageFlowItem};
-use gpui_kit::{base::Scrollbar, component::ActiveTheme, *};
+use glimpse_ui::*;
 
 use super::{SearchMatcher, media_stage::PreparedMediaSurface};
 
@@ -656,7 +656,7 @@ where
 #[cfg(test)]
 mod tests {
     use glimpse_core::PageFitMode;
-    use gpui_kit::{point, px};
+    use glimpse_ui::{point, px};
 
     use super::{PAGE_FLOW_PAD_Y, PAGE_FLOW_SHEET_BORDER, PageFlowLayoutSnapshot, PageFlowState};
 

@@ -1,20 +1,9 @@
-use glimpse_core::{AppConfig, Locale, PluginManagerTab, format_bytes};
+use glimpse_core::{AppConfig, Locale, PluginManagerTab, UiDensity, format_bytes};
 use glimpse_ipc::{DaemonCommand, send_message, viewer_endpoint};
 use glimpse_platform::{PlatformBridge, native_platform};
-use gpui_kit::{
-    assets::IconName as LucideIcon,
-    base::{Disableable as _, Scrollbar},
-    component::{
-        ActiveTheme, Icon,
-        button::{Button, ButtonVariant, ButtonVariants},
-        theme::Theme,
-    },
-    prelude::FluentBuilder as _,
-    *,
-};
+use glimpse_ui::{IconName as LucideIcon, prelude::FluentBuilder as _, *};
 
 use crate::{
-    islands::island_panel_header,
     settings_view::{SettingsCallbacks, broadcast_reload_config, render_settings_panel},
     ui_runtime::active_accent_colors,
     viewer_lifecycle::resolve_theme_mode,
@@ -388,7 +377,7 @@ impl PluginManagerWindow {
             PluginManagerTab::Settings => s.pm_tab_settings,
         };
 
-        let panel_hdr = island_panel_header(cx).child(
+        let panel_hdr = panel_header(cx).child(
             div()
                 .flex()
                 .flex_row()
@@ -839,7 +828,7 @@ impl PluginManagerWindow {
     pub(super) fn render_settings_tab(&self, cx: &mut Context<Self>) -> AnyElement {
         let s = self.locale.strings();
         let fg = cx.theme().foreground;
-        let panel_hdr = island_panel_header(cx).child(
+        let panel_hdr = panel_header(cx).child(
             div()
                 .text_size(px(12.0))
                 .font_weight(FontWeight::SEMIBOLD)
@@ -853,6 +842,7 @@ impl PluginManagerWindow {
         let e_chk_upd = cx.entity().clone();
         let e_inst_upd = cx.entity().clone();
         let e_theme = cx.entity().clone();
+        let e_density = cx.entity().clone();
         let e_lang = cx.entity().clone();
         let e_rec = cx.entity().clone();
         let e_clr = cx.entity().clone();
@@ -916,10 +906,26 @@ impl PluginManagerWindow {
                             this.theme_pref = mode;
                             let resolved = resolve_theme_mode(mode, window.appearance());
                             this.dark_mode = resolved.is_dark();
-                            Theme::change(resolved, Some(window), cx);
+                            Theme::apply_config(&cfg, window.appearance(), cx);
                             native_platform().set_overlay_dark_mode(this.raw_hwnd, this.dark_mode);
                             let cmd = DaemonCommand::SetTheme { mode };
                             let _ = send_message(&viewer_endpoint(), &cmd);
+                            broadcast_reload_config();
+                            this.status_notice = Some(s.toast_saved.to_string());
+                        }
+                        cx.notify();
+                    });
+                }),
+                on_set_density: Box::new(move |density: UiDensity, window, cx| {
+                    e_density.update(cx, |this, cx| {
+                        let mut cfg = AppConfig::load();
+                        cfg.density = density;
+                        let s = this.locale.strings();
+                        if let Err(err) = cfg.save() {
+                            this.status_notice = Some(format!("{} {err}", s.toast_save_failed));
+                        } else {
+                            this.settings.ui_density = density;
+                            Theme::apply_config(&cfg, window.appearance(), cx);
                             broadcast_reload_config();
                             this.status_notice = Some(s.toast_saved.to_string());
                         }

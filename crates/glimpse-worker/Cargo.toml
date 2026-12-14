@@ -8,6 +8,7 @@ description = "Disposable out-of-process plugin host and cross-plugin Capability
 
 [dependencies]
 anyhow.workspace = true
+glimpse-builtin.workspace = true
 glimpse-core.workspace = true
 glimpse-ipc.workspace = true
 glimpse-plugin.workspace = true

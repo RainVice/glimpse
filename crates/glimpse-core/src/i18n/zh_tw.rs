@@ -138,6 +138,12 @@ pub(super) const ZH_TW: Strings = Strings {
     tray_theme_system: "跟隨系統",
     tray_theme_light: "淺色模式",
     tray_theme_dark: "深色模式",
+    tray_theme_gray: "中性灰",
+    settings_density_title: "介面密度",
+    settings_density_desc: "調整預覽視窗與外掛管理介面的留白、圓角與頂欄高度。",
+    settings_density_compact: "緊湊",
+    settings_density_standard: "標準",
+    settings_density_comfortable: "舒展",
     tray_lang_system: "跟隨系統",
     tray_quit: "結束 Glimpse",
 

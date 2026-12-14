@@ -3,24 +3,12 @@ use std::{
     rc::Rc,
 };
 
-use glimpse_core::{ContextMenuItem, EmbeddedTarget, UiNode};
-use glimpse_platform::{PlatformBridge, native_platform};
-use gpui_kit::{
-    base::TextSelection,
-    component::{
-        ActiveTheme, Icon, IconName,
-        button::{Button, ButtonVariant, ButtonVariants},
-        menu::{ContextMenuExt, PopupMenuItem},
-    },
-    prelude::FluentBuilder as _,
-    *,
-};
+use glimpse_core::{ContextMenuItem, EmbeddedTarget, EventTarget, UiNode};
+use glimpse_platform::{NativeMenuItem, PlatformBridge, native_platform};
+use glimpse_ui::{prelude::FluentBuilder as _, *};
 
 use crate::{
     SelectAllText,
-    islands::{
-        ActivePaneResize, IslandPane, island_card, island_panel_header, render_island_workspace,
-    },
     navigation::GridCopyMode,
     state::{GlimpseViewer, PANE_INSPECTOR, SurfaceTarget, ViewSurfaceState},
     ui_runtime::{
@@ -230,42 +218,44 @@ impl GlimpseViewer {
         let child_callbacks = has_child_slot
             .then(|| self.build_render_callbacks(SurfaceTarget::Embedded(child_depth), cx));
         let child_pending_hl: RefCell<Vec<PendingHighlightSlice>> = RefCell::new(Vec::new());
-        let render_emb = |slot_id: &str,
-                          _target: &EmbeddedTarget,
-                          title_override: Option<&str>,
-                          app: &App| {
-            if let Some(emb_cbs) = child_callbacks.as_ref() {
-                let (maybe_sb, body) = render_embedded_slot_islands_at(
-                    self,
-                    EmbeddedSlotRef {
-                        depth: child_depth,
-                        slot_id,
-                        title_override,
-                    },
-                    emb_cbs,
-                    &child_pending_hl,
-                    app,
-                );
-                if let Some(sb_pane) = maybe_sb {
-                    let start_resize = Rc::clone(&emb_cbs.on_start_resize);
-                    render_island_workspace(
-                        vec![
-                            sb_pane,
-                            IslandPane::center(format!("emb-{child_depth}-body-{slot_id}"), body),
-                        ],
-                        self.active_resize.as_ref().map(|r| r.pane_id.as_str()),
-                        move |pid, w, min_w, max_w, side, sx, win, cx| {
-                            start_resize(pid, w, min_w, max_w, side, sx, win, cx);
+        let render_emb =
+            |slot_id: &str, _target: &EmbeddedTarget, title_override: Option<&str>, app: &App| {
+                if let Some(emb_cbs) = child_callbacks.as_ref() {
+                    let (maybe_sb, body) = render_embedded_slot_islands_at(
+                        self,
+                        EmbeddedSlotRef {
+                            depth: child_depth,
+                            slot_id,
+                            title_override,
                         },
+                        emb_cbs,
+                        &child_pending_hl,
                         app,
-                    )
+                    );
+                    if let Some(sb_pane) = maybe_sb {
+                        let start_resize = Rc::clone(&emb_cbs.on_start_resize);
+                        render_framed_workspace(
+                            FrameStyle::Unified,
+                            vec![
+                                sb_pane,
+                                WorkspacePane::center(
+                                    format!("emb-{child_depth}-body-{slot_id}"),
+                                    body,
+                                ),
+                            ],
+                            self.active_resize.as_ref().map(|r| r.pane_id.as_str()),
+                            move |pid, w, min_w, max_w, side, sx, win, cx| {
+                                start_resize(pid, w, min_w, max_w, side, sx, win, cx);
+                            },
+                            app,
+                        )
+                    } else {
+                        body
+                    }
                 } else {
-                    body
+                    div().into_any_element()
                 }
-            } else {
-                div().into_any_element()
-            }
-        };
+            };
 
         let active_slot = self
             .embedded_stack
@@ -318,7 +308,7 @@ impl GlimpseViewer {
             })
             .unwrap_or_else(|| "Root".to_string());
 
-        let mut bar = island_panel_header(cx).gap(px(2.0)).overflow_hidden();
+        let mut bar = panel_header(cx).gap(px(2.0)).overflow_hidden();
 
         for lvl in 0..=up_to_level {
             if lvl > 0 {
@@ -404,7 +394,9 @@ impl GlimpseViewer {
                 },
                 cx,
             );
-            return island_card(cx)
+            return div()
+                .flex()
+                .flex_col()
                 .flex_1()
                 .size_full()
                 .min_h(px(0.0))
@@ -418,7 +410,9 @@ impl GlimpseViewer {
             } else {
                 s.empty_prompt.to_string()
             };
-            return island_card(cx)
+            return div()
+                .flex()
+                .flex_col()
                 .flex_1()
                 .size_full()
                 .items_center()
@@ -428,7 +422,7 @@ impl GlimpseViewer {
         };
 
         type HighlightReq = (String, String, (usize, usize, usize));
-        let mut panes: Vec<IslandPane> = Vec::new();
+        let mut panes: Vec<WorkspacePane> = Vec::new();
         let mut pending_hl_batches: Vec<(SurfaceTarget, Vec<HighlightReq>)> = Vec::new();
         let stack_len = self.embedded_stack.len();
 
@@ -454,7 +448,7 @@ impl GlimpseViewer {
                         .overflow_hidden();
                     if let Some(title) = &sb.title {
                         sb_col = sb_col.child(
-                            island_panel_header(cx).child(
+                            panel_header(cx).child(
                                 div()
                                     .text_size(px(11.5))
                                     .font_weight(FontWeight::SEMIBOLD)
@@ -466,7 +460,7 @@ impl GlimpseViewer {
                     }
                     sb_col = sb_col.child(sb_body);
                     let width = self.pane_width(&sb.id, sb.default_width);
-                    panes.push(IslandPane::left_sidebar(
+                    panes.push(WorkspacePane::left_sidebar(
                         sb.id.clone(),
                         width,
                         sb.min_width,
@@ -500,7 +494,7 @@ impl GlimpseViewer {
                         pending_hl_batches.extend(hls1);
                         pending_hl_batches.extend(hls2);
                         let w = self.pane_width(id, *left_width);
-                        panes.push(IslandPane::left_sidebar(
+                        panes.push(WorkspacePane::left_sidebar(
                             id.clone(),
                             w,
                             *min_left_width,
@@ -543,7 +537,7 @@ impl GlimpseViewer {
                     .overflow_hidden();
                 if let Some(title) = &sb.title {
                     sb_col = sb_col.child(
-                        island_panel_header(cx).child(
+                        panel_header(cx).child(
                             div()
                                 .text_size(px(11.5))
                                 .font_weight(FontWeight::SEMIBOLD)
@@ -555,7 +549,7 @@ impl GlimpseViewer {
                 }
                 sb_col = sb_col.child(sb_body);
                 let width = self.pane_width(&sb.id, sb.default_width);
-                panes.push(IslandPane::left_sidebar(
+                panes.push(WorkspacePane::left_sidebar(
                     sb.id.clone(),
                     width,
                     sb.min_width,
@@ -620,7 +614,7 @@ impl GlimpseViewer {
                     let depth = lvl - 1;
                     let title = self.embedded_stack[depth].display_label();
                     pane_col = pane_col.child(
-                        island_panel_header(cx)
+                        panel_header(cx)
                             .child(
                                 div()
                                     .flex_1()
@@ -665,7 +659,7 @@ impl GlimpseViewer {
                     default_w
                 };
                 let w = self.pane_width(&pane_id, capped_default);
-                panes.push(IslandPane::left_sidebar(
+                panes.push(WorkspacePane::left_sidebar(
                     pane_id,
                     w,
                     min_w,
@@ -732,8 +726,9 @@ impl GlimpseViewer {
             center_col = center_col.child(status_bar);
         }
 
-        // Attach standardized context menu (universal host items + plugin context_menu items)
+        // Attach standardized native OS context menu (universal host items + plugin context_menu items)
         let entity_ctx = cx.entity().clone();
+        let raw_hwnd = self.raw_hwnd;
         let active_target = self.active_target();
         let active_ctx_items = self
             .view_for(active_target)
@@ -745,127 +740,137 @@ impl GlimpseViewer {
             .is_some_and(|v| v.body.find_virtual_text().is_some());
         let active_path = self.active_display_path();
 
-        let center_with_menu = center_col.context_menu(move |mut menu, window, cx| {
-            let s = entity_ctx.read(cx).locale.strings();
-            let has_sel = TextSelection::has_selection(window, cx);
+        enum CtxAction {
+            CopySelection,
+            SelectAll,
+            CopyAll,
+            CopyGrid(GridCopyMode),
+            Plugin(EventTarget),
+            CopyPath(std::path::PathBuf),
+            OpenDefault(std::path::PathBuf),
+            RevealFolder(std::path::PathBuf),
+        }
 
-            if has_sel {
-                let e = entity_ctx.clone();
-                menu = menu.item(PopupMenuItem::new(s.ctx_copy_selection).on_click(
-                    move |_, window, cx| {
-                        e.update(cx, |this, cx| {
-                            this.copy_selected_text(window, cx);
-                        });
-                    },
-                ));
-            }
-            if has_vt {
-                let e = entity_ctx.clone();
-                menu = menu.item(PopupMenuItem::new(s.ctx_select_all).on_click(
-                    move |_, window, cx| {
-                        e.update(cx, |this, cx| {
-                            this.on_select_all_text(&SelectAllText, window, cx);
-                        });
-                    },
-                ));
-            }
-            {
-                let e = entity_ctx.clone();
-                menu = menu.item(PopupMenuItem::new(s.ctx_copy_all).on_click(
-                    move |_, window, cx| {
-                        e.update(cx, |this, cx| this.copy_current(Some(window), cx));
-                    },
-                ));
-            }
-            if has_grid_sel {
-                let e1 = entity_ctx.clone();
-                let e2 = entity_ctx.clone();
-                let e3 = entity_ctx.clone();
-                menu = menu
-                    .separator()
-                    .item(
-                        PopupMenuItem::new(s.ctx_copy_cell).on_click(move |_, _, cx| {
-                            e1.update(cx, |this, cx| {
-                                this.copy_grid_selection(GridCopyMode::Cell, cx);
-                            });
-                        }),
-                    )
-                    .item(
-                        PopupMenuItem::new(s.ctx_copy_row).on_click(move |_, _, cx| {
-                            e2.update(cx, |this, cx| {
-                                this.copy_grid_selection(GridCopyMode::Row, cx);
-                            });
-                        }),
-                    )
-                    .item(
-                        PopupMenuItem::new(s.ctx_copy_table).on_click(move |_, _, cx| {
-                            e3.update(cx, |this, cx| {
-                                this.copy_grid_selection(GridCopyMode::All, cx);
-                            });
-                        }),
-                    );
-            }
+        let center_with_menu =
+            center_col.on_mouse_down(MouseButton::Right, move |_, window, cx| {
+                cx.stop_propagation();
+                let s = entity_ctx.read(cx).locale.strings();
+                let has_sel = TextSelection::has_selection(window, cx);
+                let mut entries: Vec<(NativeMenuItem, Option<CtxAction>)> = Vec::new();
 
-            if !active_ctx_items.is_empty() {
-                menu = menu.separator();
-                for item in &active_ctx_items {
-                    match item {
-                        ContextMenuItem::Separator => {
-                            menu = menu.separator();
-                        }
-                        ContextMenuItem::Action { label, action, .. } => {
-                            let target = action.clone();
-                            let e = entity_ctx.clone();
-                            menu = menu.item(PopupMenuItem::new(label.clone()).on_click(
-                                move |_, window, cx| {
-                                    e.update(cx, |this, cx| {
-                                        this.dispatch_event(
-                                            target.clone(),
-                                            active_target,
-                                            window,
-                                            cx,
-                                        );
-                                    });
-                                },
-                            ));
+                if has_sel {
+                    entries.push((
+                        NativeMenuItem::action(s.ctx_copy_selection, false),
+                        Some(CtxAction::CopySelection),
+                    ));
+                }
+                if has_vt {
+                    entries.push((
+                        NativeMenuItem::action(s.ctx_select_all, false),
+                        Some(CtxAction::SelectAll),
+                    ));
+                }
+                entries.push((
+                    NativeMenuItem::action(s.ctx_copy_all, false),
+                    Some(CtxAction::CopyAll),
+                ));
+
+                if has_grid_sel {
+                    entries.push((NativeMenuItem::Separator, None));
+                    entries.push((
+                        NativeMenuItem::action(s.ctx_copy_cell, false),
+                        Some(CtxAction::CopyGrid(GridCopyMode::Cell)),
+                    ));
+                    entries.push((
+                        NativeMenuItem::action(s.ctx_copy_row, false),
+                        Some(CtxAction::CopyGrid(GridCopyMode::Row)),
+                    ));
+                    entries.push((
+                        NativeMenuItem::action(s.ctx_copy_table, false),
+                        Some(CtxAction::CopyGrid(GridCopyMode::All)),
+                    ));
+                }
+
+                if !active_ctx_items.is_empty() {
+                    entries.push((NativeMenuItem::Separator, None));
+                    for item in &active_ctx_items {
+                        match item {
+                            ContextMenuItem::Separator => {
+                                entries.push((NativeMenuItem::Separator, None));
+                            }
+                            ContextMenuItem::Action { label, action, .. } => {
+                                entries.push((
+                                    NativeMenuItem::action(label.clone(), false),
+                                    Some(CtxAction::Plugin(action.clone())),
+                                ));
+                            }
                         }
                     }
                 }
-            }
 
-            if let Some(path) = active_path.clone() {
-                let p1 = path.clone();
-                let p2 = path.clone();
-                let p3 = path;
-                let e1 = entity_ctx.clone();
-                let e2 = entity_ctx.clone();
-                menu = menu
-                    .separator()
-                    .item(
-                        PopupMenuItem::new(s.ctx_copy_path).on_click(move |_, _, cx| {
-                            e1.update(cx, |this, cx| this.copy_path_to_clipboard(&p1, cx));
-                        }),
-                    )
-                    .item(
-                        PopupMenuItem::new(s.ctx_open_default).on_click(move |_, window, cx| {
-                            let _ = native_platform().open_with_default(&p2);
-                            e2.update(cx, |this, cx| {
-                                if !this.prefs.pinned {
-                                    this.dismiss_or_hide(window, cx);
-                                }
-                            });
-                        }),
-                    )
-                    .item(
-                        PopupMenuItem::new(s.ctx_reveal_folder).on_click(move |_, _, _| {
-                            reveal_in_folder(&p3);
-                        }),
-                    );
-            }
-            menu
-        });
+                if let Some(path) = active_path.clone() {
+                    entries.push((NativeMenuItem::Separator, None));
+                    entries.push((
+                        NativeMenuItem::action(s.ctx_copy_path, false),
+                        Some(CtxAction::CopyPath(path.clone())),
+                    ));
+                    entries.push((
+                        NativeMenuItem::action(s.ctx_open_default, false),
+                        Some(CtxAction::OpenDefault(path.clone())),
+                    ));
+                    entries.push((
+                        NativeMenuItem::action(s.ctx_reveal_folder, false),
+                        Some(CtxAction::RevealFolder(path)),
+                    ));
+                }
 
-        panes.push(IslandPane::center(
+                let menu_items: Vec<NativeMenuItem> =
+                    entries.iter().map(|(it, _)| it.clone()).collect();
+                let Some(chosen) = native_platform().show_popup_menu(raw_hwnd, &menu_items) else {
+                    return;
+                };
+                let Some((_, Some(action))) = entries.into_iter().nth(chosen) else {
+                    return;
+                };
+
+                match action {
+                    CtxAction::CopySelection => {
+                        entity_ctx.update(cx, |this, cx| this.copy_selected_text(window, cx));
+                    }
+                    CtxAction::SelectAll => {
+                        entity_ctx.update(cx, |this, cx| {
+                            this.on_select_all_text(&SelectAllText, window, cx);
+                        });
+                    }
+                    CtxAction::CopyAll => {
+                        entity_ctx.update(cx, |this, cx| this.copy_current(Some(window), cx));
+                    }
+                    CtxAction::CopyGrid(mode) => {
+                        entity_ctx.update(cx, |this, cx| this.copy_grid_selection(mode, cx));
+                    }
+                    CtxAction::Plugin(target) => {
+                        entity_ctx.update(cx, |this, cx| {
+                            this.dispatch_event(target, active_target, window, cx);
+                        });
+                    }
+                    CtxAction::CopyPath(p) => {
+                        entity_ctx.update(cx, |this, cx| this.copy_path_to_clipboard(&p, cx));
+                    }
+                    CtxAction::OpenDefault(p) => {
+                        let _ = native_platform().open_with_default(&p);
+                        entity_ctx.update(cx, |this, cx| {
+                            if !this.prefs.pinned {
+                                this.dismiss_or_hide(window, cx);
+                            }
+                        });
+                    }
+                    CtxAction::RevealFolder(p) => {
+                        reveal_in_folder(&p);
+                    }
+                }
+            });
+
+        panes.push(WorkspacePane::center(
             "center",
             center_with_menu.into_any_element(),
         ));
@@ -873,7 +878,7 @@ impl GlimpseViewer {
         // 3. Optional standardized Right Inspector sidebar
         if self.prefs.show_spotter {
             let insp_w = self.pane_width(PANE_INSPECTOR, 260.0);
-            panes.push(IslandPane::right_sidebar(
+            panes.push(WorkspacePane::right_sidebar(
                 PANE_INSPECTOR,
                 insp_w,
                 210.0,
@@ -883,7 +888,8 @@ impl GlimpseViewer {
         }
 
         let entity_res = cx.entity().clone();
-        render_island_workspace(
+        render_framed_workspace(
+            FrameStyle::Unified,
             panes,
             self.active_resize.as_ref().map(|r| r.pane_id.as_str()),
             move |pane_id, start_w, min_w, max_w, side, start_x, _, cx| {
@@ -916,7 +922,7 @@ fn render_embedded_slot_islands_at(
     callbacks: &UiRenderCallbacks,
     pending_hl_out: &RefCell<Vec<PendingHighlightSlice>>,
     cx: &App,
-) -> (Option<IslandPane>, AnyElement) {
+) -> (Option<WorkspacePane>, AnyElement) {
     let EmbeddedSlotRef {
         depth,
         slot_id,
@@ -1025,7 +1031,7 @@ fn render_embedded_slot_islands_at(
     }
 
     // Elevate any standardized `left_sidebar` contributed by the embedded plugin (e.g. Markdown
-    // TOC or PDF thumbnails) into its own independent floating IslandPane!
+    // TOC or PDF thumbnails) into its own independent floating WorkspacePane!
     let sb_pane = if let Some(sb) = &child_view.left_sidebar
         && emb.surface.sidebar_open.unwrap_or(sb.default_open)
     {
@@ -1041,7 +1047,7 @@ fn render_embedded_slot_islands_at(
             .overflow_hidden();
         if let Some(title) = &sb.title {
             sb_col = sb_col.child(
-                island_panel_header(cx).child(
+                panel_header(cx).child(
                     div()
                         .text_size(px(11.5))
                         .font_weight(FontWeight::SEMIBOLD)
@@ -1056,7 +1062,7 @@ fn render_embedded_slot_islands_at(
         let pane_id = format!("emb{depth}-{}", sb.id);
         let default_w = sb.default_width.min(210.0).max(sb.min_width);
         let width = viewer.pane_width(&pane_id, default_w);
-        Some(IslandPane::left_sidebar(
+        Some(WorkspacePane::left_sidebar(
             pane_id,
             width,
             sb.min_width,

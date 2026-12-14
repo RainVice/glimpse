@@ -6,10 +6,9 @@ mod workspace;
 
 use std::rc::Rc;
 
-use gpui_kit::{component::ActiveTheme, *};
+use glimpse_ui::*;
 
 use crate::{
-    islands::island_canvas_bg,
     state::{GlimpseViewer, LightboxMedia},
     ui_runtime::{
         media_stage::{
@@ -63,17 +62,11 @@ impl Render for GlimpseViewer {
             }
         };
 
-        let mut root = div()
+        let mut root = quick_look_shell(cx)
             .id("glimpse-viewer-root")
             .key_context("GlimpseViewer")
             .track_focus(&self.focus_handle)
             .relative()
-            .flex()
-            .flex_col()
-            .size_full()
-            .p_2()
-            .gap_2()
-            .bg(island_canvas_bg(cx))
             .on_action(cx.listener(Self::on_input_escape))
             .on_action(cx.listener(Self::on_dismiss))
             .on_action(cx.listener(Self::on_space_dismiss))

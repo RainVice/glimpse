@@ -49,26 +49,11 @@ pub fn absolutize_path(path: PathBuf) -> PathBuf {
         .unwrap_or(path)
 }
 
-/// Locates a sibling Glimpse executable (e.g. `"glimpse-viewer"`, `"glimpse-worker"`)
-/// across all supported layouts:
-/// 1. `<exe_dir>/bin/<name>` (Windows installed/portable layout: `Glimpse.exe` + `bin/*.exe`)
-/// 2. `<exe_dir>/<name>` (macOS `Contents/MacOS/*` & Cargo `target/{debug,release}`)
-/// 3. Bare `<name>` (PATH fallback)
-pub fn resolve_sibling_binary(base_name: &str) -> PathBuf {
-    let exe_name = format!("{base_name}{}", std::env::consts::EXE_SUFFIX);
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(dir) = exe.parent()
-    {
-        let bin_candidate = dir.join("bin").join(&exe_name);
-        if bin_candidate.is_file() {
-            return bin_candidate;
-        }
-        let sibling = dir.join(&exe_name);
-        if sibling.is_file() {
-            return sibling;
-        }
-    }
-    PathBuf::from(exe_name)
+/// Returns the path to the currently running unified `Glimpse` executable for spawning
+/// isolated sub-roles (`--viewer`, `--plugins`, `--worker`).
+pub fn current_glimpse_exe() -> PathBuf {
+    std::env::current_exe()
+        .unwrap_or_else(|_| PathBuf::from(format!("Glimpse{}", std::env::consts::EXE_SUFFIX)))
 }
 
 /// Suppresses console window flashing when spawning helper subprocesses on Windows.
@@ -85,7 +70,7 @@ pub fn configure_no_window(cmd: &mut Command) {
 
 /// Returns the portable application root directory when Glimpse is launched from a
 /// self-contained Portable distribution (detected by a `portable.mode` marker file next to
-/// `Glimpse.exe`, or one level up from `bin/glimpse-viewer.exe` / `bin/glimpse-worker.exe`).
+/// `Glimpse.exe` or its parent directory).
 pub fn portable_root_dir() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     let exe_dir = exe.parent()?;
@@ -327,6 +312,58 @@ pub fn parse_svg_dimensions(bytes: &[u8]) -> (Option<u32>, Option<u32>) {
     (w, h)
 }
 
+/// Zero-dependency `RUST_LOG` directive parser replacing `tracing-subscriber`'s regex-heavy
+/// `EnvFilter` (~1 MiB saved per executable).
+///
+/// Supports global levels (`"debug"`) and crate-scoped directives (`"glimpse_viewer=trace,warn"`),
+/// returning a normalized lowercase level name (`"off"`, `"error"`, `"warn"`, `"info"`, `"debug"`,
+/// `"trace"`).
+pub fn resolve_rust_log_level(crate_name: &str, default_level: &'static str) -> &'static str {
+    let Ok(raw) = std::env::var("RUST_LOG") else {
+        return default_level;
+    };
+    parse_rust_log_directive(&raw, crate_name, default_level)
+}
+
+fn normalize_log_level(token: &str) -> Option<&'static str> {
+    match token.trim().to_ascii_lowercase().as_str() {
+        "off" => Some("off"),
+        "error" => Some("error"),
+        "warn" | "warning" => Some("warn"),
+        "info" => Some("info"),
+        "debug" => Some("debug"),
+        "trace" => Some("trace"),
+        _ => None,
+    }
+}
+
+/// Parses a `RUST_LOG` string for `crate_name`, falling back to `default_level`.
+pub fn parse_rust_log_directive(
+    raw: &str,
+    crate_name: &str,
+    default_level: &'static str,
+) -> &'static str {
+    let mut global_level: Option<&'static str> = None;
+    let mut crate_level: Option<&'static str> = None;
+    for part in raw.split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        if let Some((target, lvl)) = part.split_once('=') {
+            let target = target.trim();
+            if (target == crate_name || target.starts_with(&format!("{crate_name}::")))
+                && let Some(norm) = normalize_log_level(lvl)
+            {
+                crate_level = Some(norm);
+            }
+        } else if let Some(norm) = normalize_log_level(part) {
+            global_level = Some(norm);
+        }
+    }
+    crate_level.or(global_level).unwrap_or(default_level)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -346,5 +383,25 @@ mod tests {
 
         let styled = br#"<svg viewBox="0 0 400 200"><rect width="400" height="200"/></svg>"#;
         assert_eq!(parse_svg_dimensions(styled), (Some(400), Some(200)));
+    }
+
+    #[test]
+    fn parses_rust_log_directives_without_regex() {
+        assert_eq!(
+            parse_rust_log_directive("debug", "glimpse_daemon", "info"),
+            "debug"
+        );
+        assert_eq!(
+            parse_rust_log_directive("warn,glimpse_viewer=trace", "glimpse_viewer", "info"),
+            "trace"
+        );
+        assert_eq!(
+            parse_rust_log_directive("warn,glimpse_viewer=trace", "glimpse_daemon", "info"),
+            "warn"
+        );
+        assert_eq!(
+            parse_rust_log_directive("invalid_garbage", "glimpse_worker", "warn"),
+            "warn"
+        );
     }
 }

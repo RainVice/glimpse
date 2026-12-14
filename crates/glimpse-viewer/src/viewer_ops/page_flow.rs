@@ -1,5 +1,5 @@
 use glimpse_core::PageFitMode;
-use gpui_kit::*;
+use glimpse_ui::*;
 
 use crate::{
     state::{GlimpseViewer, SurfaceTarget, ViewSurfaceState},
