@@ -499,7 +499,7 @@ fn build_waterfall(
             surface: SurfaceStyle::None,
             border: false,
             rounded: false,
-            fill: true,
+            fill: false,
             max_width: Some(860.0),
             children,
         }),
@@ -579,7 +579,7 @@ fn build_glyph_map(codepoints: &[char], page: usize, family: Option<&str>) -> Ui
             surface: SurfaceStyle::None,
             border: false,
             rounded: false,
-            fill: true,
+            fill: false,
             max_width: None,
             children: rows,
         }),
@@ -700,4 +700,44 @@ fn unpack_woff1_if_needed(raw: &[u8], ext: Option<&str>) -> Result<(Vec<u8>, &'s
         _ => "TrueType (TTF)",
     };
     Ok((raw.to_vec(), label))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scroll_containers_do_not_clamp_child_stack_height() {
+        let waterfall = build_waterfall(
+            "Inter Regular",
+            "Regular",
+            400,
+            512,
+            false,
+            false,
+            Some("Inter"),
+            SAMPLE_LATIN,
+            "",
+            glimpse_core::Locale::ZhCn,
+        );
+        assert!(matches!(
+            waterfall,
+            UiNode::Scroll {
+                horizontal: false,
+                child,
+                ..
+            } if matches!(*child, UiNode::Stack { fill: false, .. })
+        ));
+
+        let codepoints: Vec<char> = ('A'..='Z').collect();
+        let glyphs = build_glyph_map(&codepoints, 0, Some("Inter"));
+        assert!(matches!(
+            glyphs,
+            UiNode::Scroll {
+                horizontal: false,
+                child,
+                ..
+            } if matches!(*child, UiNode::Stack { fill: false, .. })
+        ));
+    }
 }

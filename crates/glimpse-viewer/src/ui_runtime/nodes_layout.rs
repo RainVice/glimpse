@@ -15,6 +15,15 @@ use super::{
 };
 
 pub(super) fn render_stack_node(node: &UiNode, env: &UiRenderEnv<'_>, cx: &App) -> AnyElement {
+    render_stack_node_with_fill(node, env, cx, true)
+}
+
+fn render_stack_node_with_fill(
+    node: &UiNode,
+    env: &UiRenderEnv<'_>,
+    cx: &App,
+    allow_vertical_fill: bool,
+) -> AnyElement {
     let UiNode::Stack {
         direction,
         gap,
@@ -86,7 +95,11 @@ pub(super) fn render_stack_node(node: &UiNode, env: &UiRenderEnv<'_>, cx: &App) 
         el = el.overflow_hidden();
     }
     if *fill {
-        el = el.flex_1().w_full().min_h(px(0.0)).overflow_hidden();
+        if allow_vertical_fill {
+            el = el.flex_1().w_full().min_h(px(0.0)).overflow_hidden();
+        } else {
+            el = el.w_full();
+        }
     }
     if let Some(mw) = max_width {
         el = el.w_full().max_w(px(*mw));
@@ -127,6 +140,13 @@ pub(super) fn render_scroll_node(
             .child(Scrollbar::horizontal(&handle))
             .into_any_element()
     } else {
+        // Direct children of a vertical scroll viewport must expand to their intrinsic content
+        // height; strip `fill`'s height-clamping (`flex_1 + min_h(0) + overflow_hidden`) and wrap
+        // in a non-shrinking full-width container so plugins cannot accidentally block scrolling.
+        let content = match child {
+            UiNode::Stack { .. } => render_stack_node_with_fill(child, env, cx, false),
+            _ => render_ui_node(child, env, cx),
+        };
         let viewport = div()
             .id(ElementId::Name(format!("scroll-{id}").into()))
             .flex()
@@ -137,11 +157,19 @@ pub(super) fn render_scroll_node(
             .min_h(px(0.0))
             .overflow_y_scroll()
             .track_scroll(&handle)
-            .child(render_ui_node(child, env, cx));
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .w_full()
+                    .flex_shrink_0()
+                    .child(content),
+            );
 
         div()
             .relative()
             .flex()
+            .flex_col()
             .flex_1()
             .size_full()
             .min_w(px(0.0))
