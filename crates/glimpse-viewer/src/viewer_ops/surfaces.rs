@@ -25,16 +25,19 @@ use crate::{
     ui_runtime::{
         media_stage::{
             AnimatedRasterState, decode_apng_render_image, sniff_image_format_and_dims,
-            to_gpui_image_format, transform_render_image, wrap_transformed_svg,
+            to_gpui_image_format, transform_render_image,
         },
         page_flow::PageFlowState,
+        svg_viewport::{
+            ensure_inline_svg_slice, ensure_interactive_svg_slice, parse_svg_tree,
+            svg_tree_display_dims,
+        },
         virtual_text::{MAX_TEXT_SELECTION_POOL, PreparedTextView, ViewportSliceKey},
     },
 };
 
 use super::build_host_basic_fields;
 
-const MAX_SVG_RASTER_DIM: u32 = 4096;
 const VIEWPORT_HL_LEFT_CONTEXT_BYTES: usize = 512;
 
 impl GlimpseViewer {
@@ -190,9 +193,9 @@ impl GlimpseViewer {
         }
     }
 
-    /// Dynamically rasterizes pure-Rust `ParsedSvg`s at exact zoom × DPI (max 4096px) AND
-    /// materializes transformed raster `RenderImage`s when rotated/flipped, immediately evicting
-    /// obsolete GPU textures via `window.drop_image`.
+    /// Dynamically rasterizes visible SVG viewport tiles at exact 1:1 physical device pixels
+    /// AND materializes transformed raster `RenderImage`s when rotated/flipped, immediately
+    /// evicting obsolete GPU textures via `window.drop_image`.
     pub fn ensure_media_surfaces_prepared(&mut self, window: &mut Window, cx: &App) {
         let scale_factor = window.scale_factor().max(1.0);
         Self::prepare_surface_media(&mut self.surface, scale_factor, window, cx);
@@ -218,37 +221,27 @@ impl GlimpseViewer {
                 parsed,
                 rendered,
             } => {
-                if parsed.as_ref().is_none_or(|(_, c)| *c != code) {
-                    let transformed = wrap_transformed_svg(raw_bytes, tf);
-                    if let Ok(tree) = cx.svg_renderer().parse_svg(&transformed) {
-                        *parsed = Some((Arc::new(tree), code));
-                    }
-                }
-                let Some((tree, parsed_code)) = parsed.as_ref() else {
-                    return;
-                };
-                let (eff_w, eff_h) = if tf.swaps_axes() {
-                    (lb.height.max(1), lb.width.max(1))
-                } else {
-                    (lb.width.max(1), lb.height.max(1))
-                };
-                let key = svg_raster_key(
-                    eff_w,
-                    eff_h,
-                    lb.stage.effective_scale(eff_w, eff_h),
-                    scale_factor,
-                    *parsed_code,
-                );
-                if svg_key_matches(rendered.as_ref().map(|(_, k)| *k), key) {
-                    return;
-                }
-                let target_size = Size::new(DevicePixels(key.0 as i32), DevicePixels(key.1 as i32));
-                if let Ok(render_img) = cx
-                    .svg_renderer()
-                    .render_parsed(tree, SvgSize::ExactSize(target_size))
-                    && let Some((old_img, _)) = rendered.replace((render_img, key))
+                lb.stage.is_vector = true;
+                if parsed.is_none()
+                    && let Some(tree) = parse_svg_tree(raw_bytes)
                 {
-                    let _ = window.drop_image(old_img);
+                    let (w, h) = svg_tree_display_dims(&tree);
+                    lb.width = w;
+                    lb.height = h;
+                    *parsed = Some(tree);
+                }
+                let Some(tree) = parsed.as_ref() else {
+                    return;
+                };
+                if let Some(next_slice) = ensure_interactive_svg_slice(
+                    tree,
+                    tf,
+                    &lb.stage,
+                    scale_factor,
+                    rendered.as_ref(),
+                ) && let Some(old) = rendered.replace(next_slice)
+                {
+                    let _ = window.drop_image(old.image);
                 }
             }
             LightboxMedia::Raster { image, transformed } => {
@@ -278,7 +271,7 @@ impl GlimpseViewer {
         window: &mut Window,
         cx: &App,
     ) {
-        // 1. SVG dynamic zoom × DPI rasterization with full D4 transform (rotate + flip)
+        // 1. Lossless viewport-cropped 1:1 physical-pixel SVG rasterization with native D4 matrix
         let media_ids: Vec<String> = surface.svg_sources.keys().cloned().collect();
         for media_id in media_ids {
             let tf = surface
@@ -286,57 +279,40 @@ impl GlimpseViewer {
                 .get(&media_id)
                 .copied()
                 .unwrap_or_default();
-            let code = tf.canonical_code();
-            let Some(raw_bytes) = surface.svg_sources.get(&media_id).cloned() else {
-                continue;
-            };
-            if surface
-                .parsed_svgs
-                .get(&media_id)
-                .is_none_or(|(_, c)| *c != code)
+            if !surface.parsed_svgs.contains_key(&media_id)
+                && let Some(raw_bytes) = surface.svg_sources.get(&media_id)
+                && let Some(tree) = parse_svg_tree(raw_bytes)
             {
-                let transformed = wrap_transformed_svg(&raw_bytes, tf);
-                if let Ok(parsed) = cx.svg_renderer().parse_svg(&transformed) {
-                    surface
-                        .parsed_svgs
-                        .insert(media_id.clone(), (Arc::new(parsed), code));
-                }
+                surface
+                    .media_dims
+                    .insert(media_id.clone(), svg_tree_display_dims(&tree));
+                surface.parsed_svgs.insert(media_id.clone(), tree);
             }
 
-            let Some((parsed, parsed_code)) = surface.parsed_svgs.get(&media_id).cloned() else {
+            let Some(tree) = surface.parsed_svgs.get(&media_id).cloned() else {
                 continue;
             };
-            let (nat_w, nat_h) = surface
-                .media_dims
-                .get(&media_id)
-                .copied()
-                .unwrap_or_else(|| {
-                    let (rw, rh) = glimpse_core::parse_svg_dimensions(&raw_bytes);
-                    (rw.unwrap_or(800), rh.unwrap_or(600))
-                });
-            let (eff_w, eff_h) = if tf.swaps_axes() {
-                (nat_h.max(1), nat_w.max(1))
+            let next_slice = if let Some(stage) = surface.media_stages.get_mut(&media_id) {
+                stage.is_vector = true;
+                ensure_interactive_svg_slice(
+                    &tree,
+                    tf,
+                    stage,
+                    scale_factor,
+                    surface.rendered_svgs.get(&media_id),
+                )
             } else {
-                (nat_w.max(1), nat_h.max(1))
+                ensure_inline_svg_slice(
+                    &tree,
+                    tf,
+                    scale_factor,
+                    surface.rendered_svgs.get(&media_id),
+                )
             };
-            let zoom = surface
-                .media_stages
-                .get(&media_id)
-                .map(|st| st.effective_scale(eff_w, eff_h))
-                .unwrap_or(1.0);
-            let key = svg_raster_key(eff_w, eff_h, zoom, scale_factor, parsed_code);
-            if svg_key_matches(surface.rendered_svgs.get(&media_id).map(|(_, k)| *k), key) {
-                continue;
-            }
-
-            let target_size = Size::new(DevicePixels(key.0 as i32), DevicePixels(key.1 as i32));
-            if let Ok(render_img) = cx
-                .svg_renderer()
-                .render_parsed(&parsed, SvgSize::ExactSize(target_size))
-                && let Some((old_img, _)) =
-                    surface.rendered_svgs.insert(media_id, (render_img, key))
+            if let Some(slice) = next_slice
+                && let Some(old) = surface.rendered_svgs.insert(media_id, slice)
             {
-                let _ = window.drop_image(old_img);
+                let _ = window.drop_image(old.image);
             }
         }
 
@@ -425,7 +401,20 @@ impl GlimpseViewer {
                 {
                     if fmt == ImageFormatKind::Svg {
                         surface.media_dims.insert(url.clone(), (w, h));
-                        surface.svg_sources.insert(url.clone(), bytes);
+                        register_svg_source(surface, &url, bytes);
+                        let matched_ids: Vec<String> = surface
+                            .media_sources
+                            .iter()
+                            .filter_map(|(mid, src)| match src {
+                                MediaSource::RemoteUrl { url: u } if u == &url => Some(mid.clone()),
+                                _ => None,
+                            })
+                            .collect();
+                        for mid in matched_ids {
+                            if let Some(st) = surface.media_stages.get_mut(&mid) {
+                                st.is_vector = true;
+                            }
+                        }
                     } else {
                         maybe_prepare_animated_raster(&url, fmt, &bytes, surface, cx);
                         let image = Arc::new(Image::from_bytes(to_gpui_image_format(fmt), bytes));
@@ -895,6 +884,23 @@ fn maybe_prepare_animated_raster(
     }
 }
 
+fn register_svg_source(surface: &mut ViewSurfaceState, key: &str, bytes: Vec<u8>) {
+    if let Some(tree) = parse_svg_tree(&bytes) {
+        surface
+            .media_dims
+            .insert(key.to_string(), svg_tree_display_dims(&tree));
+        surface.parsed_svgs.insert(key.to_string(), tree);
+    } else if !surface.media_dims.contains_key(key)
+        && let (Some(w), Some(h)) = glimpse_core::parse_svg_dimensions(&bytes)
+    {
+        surface.media_dims.insert(key.to_string(), (w, h));
+    }
+    if let Some(stage) = surface.media_stages.get_mut(key) {
+        stage.is_vector = true;
+    }
+    surface.svg_sources.insert(key.to_string(), bytes);
+}
+
 fn prepare_media_source(
     media_key: &str,
     source: &MediaSource,
@@ -908,19 +914,7 @@ fn prepare_media_source(
         MediaSource::Blob { blob_id, format } => {
             if let Some(bytes) = view.blobs.get(blob_id) {
                 if *format == ImageFormatKind::Svg {
-                    if !surface.media_dims.contains_key(media_key)
-                        && let (Some(w), Some(h)) = glimpse_core::parse_svg_dimensions(bytes)
-                    {
-                        surface.media_dims.insert(media_key.to_string(), (w, h));
-                    }
-                    surface
-                        .svg_sources
-                        .insert(media_key.to_string(), bytes.clone());
-                    if let Ok(parsed) = cx.svg_renderer().parse_svg(bytes) {
-                        surface
-                            .parsed_svgs
-                            .insert(media_key.to_string(), (Arc::new(parsed), 0));
-                    }
+                    register_svg_source(surface, media_key, bytes.clone());
                 } else {
                     if !surface.media_dims.contains_key(media_key)
                         && let Some((_, w, h)) = sniff_image_format_and_dims(bytes)
@@ -939,18 +933,7 @@ fn prepare_media_source(
             }
         }
         MediaSource::SvgMarkup { xml } => {
-            let bytes = xml.as_bytes().to_vec();
-            if !surface.media_dims.contains_key(media_key)
-                && let (Some(w), Some(h)) = glimpse_core::parse_svg_dimensions(&bytes)
-            {
-                surface.media_dims.insert(media_key.to_string(), (w, h));
-            }
-            if let Ok(parsed) = cx.svg_renderer().parse_svg(&bytes) {
-                surface
-                    .parsed_svgs
-                    .insert(media_key.to_string(), (Arc::new(parsed), 0));
-            }
-            surface.svg_sources.insert(media_key.to_string(), bytes);
+            register_svg_source(surface, media_key, xml.as_bytes().to_vec());
         }
         MediaSource::FilePath { path } => {
             if !surface.file_images.contains_key(path) {
@@ -970,12 +953,7 @@ fn prepare_media_source(
                         .entry(media_key.to_string())
                         .or_insert((w, h));
                     if fmt == ImageFormatKind::Svg {
-                        if let Ok(parsed) = cx.svg_renderer().parse_svg(&bytes) {
-                            surface
-                                .parsed_svgs
-                                .insert(media_key.to_string(), (Arc::new(parsed), 0));
-                        }
-                        surface.svg_sources.insert(media_key.to_string(), bytes);
+                        register_svg_source(surface, media_key, bytes);
                     } else {
                         maybe_prepare_animated_raster(media_key, fmt, &bytes, surface, cx);
                         let img = Arc::new(Image::from_bytes(to_gpui_image_format(fmt), bytes));
@@ -995,30 +973,6 @@ fn prepare_media_source(
             }
         }
     }
-}
-
-fn svg_raster_key(
-    eff_w: u32,
-    eff_h: u32,
-    zoom: f32,
-    scale_factor: f32,
-    transform_code: u8,
-) -> (u32, u32, u8) {
-    let mut dev_w = (eff_w as f32 * zoom * scale_factor).round().max(16.0);
-    let mut dev_h = (eff_h as f32 * zoom * scale_factor).round().max(16.0);
-    let max_dim = dev_w.max(dev_h);
-    if max_dim > MAX_SVG_RASTER_DIM as f32 {
-        let ratio = MAX_SVG_RASTER_DIM as f32 / max_dim;
-        dev_w = (dev_w * ratio).round().max(16.0);
-        dev_h = (dev_h * ratio).round().max(16.0);
-    }
-    (dev_w as u32, dev_h as u32, transform_code)
-}
-
-fn svg_key_matches(prev: Option<(u32, u32, u8)>, next: (u32, u32, u8)) -> bool {
-    prev.is_some_and(|(pw, ph, pc)| {
-        pc == next.2 && pw.abs_diff(next.0) <= 4 && ph.abs_diff(next.1) <= 4
-    })
 }
 
 fn update_animated_transform(

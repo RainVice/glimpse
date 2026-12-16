@@ -4,7 +4,7 @@
 ; the built-in Plugin Marketplace on first launch.
 
 #ifndef AppVersion
-  #define AppVersion "1.0.0-alpha.17"
+  #define AppVersion "1.0.0-alpha.18"
 #endif
 
 [Setup]

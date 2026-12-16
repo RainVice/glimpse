@@ -194,9 +194,9 @@ impl Render for GlimpseViewer {
                     Some((render_img, _)) => PreparedMediaSurface::Rendered(render_img, 0),
                     None => PreparedMediaSurface::Raster(image),
                 }),
-                LightboxMedia::Svg { rendered, .. } => rendered
-                    .as_ref()
-                    .map(|(render_img, _)| PreparedMediaSurface::Rendered(render_img, 0)),
+                LightboxMedia::Svg { rendered, .. } => {
+                    rendered.as_ref().map(PreparedMediaSurface::VectorSlice)
+                }
                 LightboxMedia::Animated { anim, .. } => Some(PreparedMediaSurface::Rendered(
                     &anim.active,
                     anim.frame_index,
@@ -210,6 +210,7 @@ impl Render for GlimpseViewer {
             let checkerboard = lb.checkerboard;
 
             let e_w = cx.entity().clone();
+            let e_p = cx.entity().clone();
             let e_d = cx.entity().clone();
             let e_m = cx.entity().clone();
             let e_u = cx.entity().clone();
@@ -243,6 +244,19 @@ impl Render for GlimpseViewer {
                                     (lb.width, lb.height)
                                 };
                                 lb.stage.zoom_at(ew, eh, dir, Some(pos));
+                                cx.notify();
+                            }
+                        });
+                    }),
+                    on_pinch_zoom: Box::new(move |factor, pos, _, cx| {
+                        e_p.update(cx, |this, cx| {
+                            if let Some(lb) = &mut this.surface.lightbox {
+                                let (ew, eh) = if lb.transform.swaps_axes() {
+                                    (lb.height, lb.width)
+                                } else {
+                                    (lb.width, lb.height)
+                                };
+                                lb.stage.zoom_by_factor(ew, eh, factor, Some(pos));
                                 cx.notify();
                             }
                         });

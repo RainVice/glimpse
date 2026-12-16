@@ -263,4 +263,13 @@ pub(super) const EN: Strings = Strings {
     tip_save: "Save as…",
     lightbox_default_title: "Media Preview",
     toast_max_nested_depth: "Maximum nested preview depth reached",
+    tip_sidebar: "Sidebar",
+    fallback_action: "Action",
+    loading_image: "Loading image…",
+    empty_items: "No items",
+    empty_pages: "No pages",
+    native_surface_unavailable: "Native surface unavailable",
+    fallback_folder_hint: "Install a folder preview plugin to browse directory trees.",
+    fallback_folder_subtitle: "Folder",
+    fallback_binary_subtitle: "Binary / Unknown",
 };

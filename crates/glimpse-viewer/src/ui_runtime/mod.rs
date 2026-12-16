@@ -7,6 +7,7 @@ mod nodes_widgets;
 pub mod page_flow;
 pub mod rich_table;
 pub mod rich_text;
+pub mod svg_viewport;
 pub mod virtual_list;
 pub mod virtual_text;
 
@@ -280,6 +281,7 @@ pub type SelectCellFn = Rc<dyn Fn(String, usize, usize, &mut Window, &mut App) +
 pub type StartResizeFn =
     Rc<dyn Fn(String, f32, f32, f32, ResizeSide, f32, &mut Window, &mut App) + 'static>;
 pub type MediaWheelFn = Rc<dyn Fn(String, isize, Point<Pixels>, &mut Window, &mut App) + 'static>;
+pub type MediaPinchFn = Rc<dyn Fn(String, f32, Point<Pixels>, &mut Window, &mut App) + 'static>;
 pub type MediaMouseDownFn =
     Rc<dyn Fn(String, Point<Pixels>, usize, &mut Window, &mut App) + 'static>;
 pub type MediaMouseMoveFn = Rc<dyn Fn(String, Point<Pixels>, &mut Window, &mut App) + 'static>;
@@ -298,6 +300,7 @@ pub struct UiRenderCallbacks {
     pub on_select_cell: SelectCellFn,
     pub on_start_resize: StartResizeFn,
     pub on_media_wheel: MediaWheelFn,
+    pub on_media_pinch: MediaPinchFn,
     pub on_media_down: MediaMouseDownFn,
     pub on_media_move: MediaMouseMoveFn,
     pub on_media_up: MediaMouseUpFn,

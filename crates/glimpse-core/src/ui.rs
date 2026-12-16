@@ -1583,10 +1583,8 @@ impl PluginView {
 /// Builds the built-in universal Hex / info fallback [`PluginView`] for unknown binary files or
 /// directories when no format plugin is installed.
 pub fn build_hex_fallback_view(probe: &FileProbe, cancel: &CancelToken) -> Result<PluginView> {
-    let find_plugin_label = crate::Locale::from_config_or_system(&crate::AppConfig::load())
-        .strings()
-        .fallback_find_plugin
-        .to_string();
+    let s = crate::Locale::from_config_or_system(&crate::AppConfig::load()).strings();
+    let find_plugin_label = s.fallback_find_plugin.to_string();
 
     if probe.is_dir {
         let mut card_children = vec![
@@ -1601,7 +1599,7 @@ pub fn build_hex_fallback_view(probe: &FileProbe, cancel: &CancelToken) -> Resul
                 truncate: true,
             },
             UiNode::Text {
-                text: "Install a folder preview plugin to browse directory trees.".to_string(),
+                text: s.fallback_folder_hint.to_string(),
                 size: TextSize::Sm,
                 weight: TextWeight::Normal,
                 tone: UiTone::Muted,
@@ -1664,7 +1662,7 @@ pub fn build_hex_fallback_view(probe: &FileProbe, cancel: &CancelToken) -> Resul
         };
 
         let mut view = PluginView::new("builtin.hex_fallback", probe.file_name.clone(), body);
-        view.subtitle = Some("Folder".to_string());
+        view.subtitle = Some(s.fallback_folder_subtitle.to_string());
         view.title_icon = Some(IconToken::Folder);
         return Ok(view);
     }
@@ -1716,7 +1714,7 @@ pub fn build_hex_fallback_view(probe: &FileProbe, cancel: &CancelToken) -> Resul
     let mut view = PluginView::new("builtin.hex_fallback", probe.file_name.clone(), body);
     view.subtitle = Some(format!(
         "{} · {}",
-        probe.mime.as_deref().unwrap_or("Binary / Unknown"),
+        probe.mime.as_deref().unwrap_or(s.fallback_binary_subtitle),
         format_bytes(probe.file_size)
     ));
     let query_ext = probe

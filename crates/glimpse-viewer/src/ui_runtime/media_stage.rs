@@ -9,14 +9,20 @@ use std::{
 use glimpse_core::{ImageFormatKind, Strings};
 use glimpse_ui::{IconName as LucideIcon, prelude::FluentBuilder as _, *};
 
-use super::active_toggle_variant;
+use super::{active_toggle_variant, svg_viewport::RenderedSvgSlice};
 
-/// Discrete zoom steps (%) for keyboard & toolbar +/- stepping across image/media stages.
+/// Discrete zoom steps (%) for keyboard & toolbar +/- stepping across raster image stages.
 pub const IMAGE_ZOOM_STEPS: &[u32] = &[
     15, 25, 33, 50, 67, 75, 100, 125, 150, 200, 300, 400, 600, 800, 1200, 1600,
 ];
+/// Extended discrete zoom steps (%) for lossless vector SVG stages (up to 6400%).
+pub const VECTOR_ZOOM_STEPS: &[u32] = &[
+    15, 25, 33, 50, 67, 75, 100, 125, 150, 200, 300, 400, 600, 800, 1200, 1600, 2400, 3200, 4800,
+    6400,
+];
 pub const MIN_IMAGE_SCALE: f32 = 0.15;
 pub const MAX_IMAGE_SCALE: f32 = 16.0;
+pub const MAX_VECTOR_SCALE: f32 = 64.0;
 
 /// Reusable interactive zoom & pan stage state shared by `UiNode::MediaStage` and the Lightbox.
 #[derive(Clone)]
@@ -27,6 +33,8 @@ pub struct ImageStageState {
     pub pan_y: f32,
     pub drag_origin: Option<(f32, f32, f32, f32)>,
     pub bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    /// True for lossless vector SVG stages (allows fitting small icons cleanly and zooming up to 6400%).
+    pub is_vector: bool,
 }
 
 impl Default for ImageStageState {
@@ -37,6 +45,7 @@ impl Default for ImageStageState {
             pan_y: 0.0,
             drag_origin: None,
             bounds: Rc::new(Cell::new(None)),
+            is_vector: false,
         }
     }
 }
@@ -66,6 +75,24 @@ impl ImageStageState {
         self.scale.map(|s| (s * 100.0).round() as u32)
     }
 
+    #[inline]
+    pub fn max_scale(&self) -> f32 {
+        if self.is_vector {
+            MAX_VECTOR_SCALE
+        } else {
+            MAX_IMAGE_SCALE
+        }
+    }
+
+    #[inline]
+    fn zoom_steps(&self) -> &'static [u32] {
+        if self.is_vector {
+            VECTOR_ZOOM_STEPS
+        } else {
+            IMAGE_ZOOM_STEPS
+        }
+    }
+
     pub fn stage_size(&self) -> (f32, f32) {
         if let Some(b) = self.bounds.get() {
             let w: f32 = b.size.width.into();
@@ -77,58 +104,44 @@ impl ImageStageState {
         (820.0, 540.0)
     }
 
-    pub fn fit_scale(&self, img_w: u32, img_h: u32) -> f32 {
+    pub fn fit_scale_f32(&self, img_w: f32, img_h: f32) -> f32 {
         let (sw, sh) = self.stage_size();
         let avail_w = (sw - 24.0).max(64.0);
         let avail_h = (sh - 24.0).max(64.0);
-        let iw = (img_w.max(1)) as f32;
-        let ih = (img_h.max(1)) as f32;
-        (avail_w / iw).min(avail_h / ih).clamp(0.05, 1.0)
+        let iw = img_w.max(1.0);
+        let ih = img_h.max(1.0);
+        let max_fit = if self.is_vector {
+            MAX_VECTOR_SCALE
+        } else {
+            1.0
+        };
+        (avail_w / iw).min(avail_h / ih).clamp(0.05, max_fit)
+    }
+
+    pub fn fit_scale(&self, img_w: u32, img_h: u32) -> f32 {
+        self.fit_scale_f32(img_w.max(1) as f32, img_h.max(1) as f32)
+    }
+
+    pub fn effective_scale_f32(&self, img_w: f32, img_h: f32) -> f32 {
+        let fit = self.fit_scale_f32(img_w, img_h);
+        let max_s = self.max_scale();
+        let min_s = MIN_IMAGE_SCALE.min(fit).min(max_s);
+        self.scale.unwrap_or(fit).clamp(min_s, max_s)
     }
 
     pub fn effective_scale(&self, img_w: u32, img_h: u32) -> f32 {
-        let fit = self.fit_scale(img_w, img_h);
-        let min_s = MIN_IMAGE_SCALE.min(fit);
-        self.scale.unwrap_or(fit).clamp(min_s, MAX_IMAGE_SCALE)
+        self.effective_scale_f32(img_w.max(1) as f32, img_h.max(1) as f32)
     }
 
-    /// Zooms smoothly anchored at `cursor_pos` (or stage center when `None`) so the pixel under
-    /// the mouse pointer stays locked in place.
-    pub fn zoom_at(
+    fn apply_anchored_scale(
         &mut self,
-        img_w: u32,
-        img_h: u32,
-        direction: isize,
+        old_scale: f32,
+        next_scale: f32,
         cursor_pos: Option<Point<Pixels>>,
     ) {
-        let min_s = MIN_IMAGE_SCALE.min(self.fit_scale(img_w, img_h));
-        let old_scale = self.effective_scale(img_w, img_h);
-        let next_scale = if cursor_pos.is_some() {
-            let factor = if direction > 0 { 1.18 } else { 1.0 / 1.18 };
-            (old_scale * factor).clamp(min_s, MAX_IMAGE_SCALE)
-        } else {
-            let cur_pct = (old_scale * 100.0).round() as u32;
-            let next_pct = if direction > 0 {
-                IMAGE_ZOOM_STEPS
-                    .iter()
-                    .copied()
-                    .find(|&step| step > cur_pct + 2)
-                    .unwrap_or(*IMAGE_ZOOM_STEPS.last().unwrap_or(&1600))
-            } else {
-                IMAGE_ZOOM_STEPS
-                    .iter()
-                    .rev()
-                    .copied()
-                    .find(|&step| step + 2 < cur_pct)
-                    .unwrap_or(*IMAGE_ZOOM_STEPS.first().unwrap_or(&15))
-            };
-            (next_pct as f32 / 100.0).clamp(min_s, MAX_IMAGE_SCALE)
-        };
-
-        if (next_scale - old_scale).abs() < 0.001 {
+        if !next_scale.is_finite() || (next_scale - old_scale).abs() < 0.0005 {
             return;
         }
-
         if let (Some(pos), Some(bounds)) = (cursor_pos, self.bounds.get()) {
             let bx: f32 = bounds.origin.x.into();
             let by: f32 = bounds.origin.y.into();
@@ -144,8 +157,63 @@ impl ImageStageState {
             self.pan_x += (rel_x - self.pan_x) * ratio;
             self.pan_y += (rel_y - self.pan_y) * ratio;
         }
-
         self.scale = Some(next_scale);
+    }
+
+    /// Zooms continuously by multiplicative `factor` anchored at `cursor_pos` (used by trackpad
+    /// pinch gestures and smooth wheel steps).
+    pub fn zoom_by_factor(
+        &mut self,
+        img_w: u32,
+        img_h: u32,
+        factor: f32,
+        cursor_pos: Option<Point<Pixels>>,
+    ) {
+        if !factor.is_finite() || factor <= 0.0 {
+            return;
+        }
+        let max_s = self.max_scale();
+        let min_s = MIN_IMAGE_SCALE.min(self.fit_scale(img_w, img_h)).min(max_s);
+        let old_scale = self.effective_scale(img_w, img_h);
+        let next_scale = (old_scale * factor).clamp(min_s, max_s);
+        self.apply_anchored_scale(old_scale, next_scale, cursor_pos);
+    }
+
+    /// Zooms smoothly anchored at `cursor_pos` (or stage center when `None`) so the pixel under
+    /// the mouse pointer stays locked in place.
+    pub fn zoom_at(
+        &mut self,
+        img_w: u32,
+        img_h: u32,
+        direction: isize,
+        cursor_pos: Option<Point<Pixels>>,
+    ) {
+        if cursor_pos.is_some() {
+            let factor = if direction > 0 { 1.18 } else { 1.0 / 1.18 };
+            self.zoom_by_factor(img_w, img_h, factor, cursor_pos);
+            return;
+        }
+        let max_s = self.max_scale();
+        let min_s = MIN_IMAGE_SCALE.min(self.fit_scale(img_w, img_h)).min(max_s);
+        let old_scale = self.effective_scale(img_w, img_h);
+        let cur_pct = (old_scale * 100.0).round() as u32;
+        let steps = self.zoom_steps();
+        let next_pct = if direction > 0 {
+            steps
+                .iter()
+                .copied()
+                .find(|&step| step > cur_pct + 2)
+                .unwrap_or(*steps.last().unwrap_or(&1600))
+        } else {
+            steps
+                .iter()
+                .rev()
+                .copied()
+                .find(|&step| step + 2 < cur_pct)
+                .unwrap_or(*steps.first().unwrap_or(&15))
+        };
+        let next_scale = (next_pct as f32 / 100.0).clamp(min_s, max_s);
+        self.apply_anchored_scale(old_scale, next_scale, None);
     }
 
     pub fn begin_drag(&mut self, pos: Point<Pixels>) {
@@ -392,49 +460,11 @@ pub fn sniff_image_format_and_dims(bytes: &[u8]) -> Option<(ImageFormatKind, u32
     None
 }
 
-/// Wraps an SVG payload inside a root `<svg>` viewport applying [`ImageTransform`] (90° rotation
-/// + horizontal/vertical mirror) so pure-Rust `usvg`/`resvg` re-rasterizes it cleanly.
-pub fn wrap_transformed_svg(svg_bytes: &[u8], transform: ImageTransform) -> Vec<u8> {
-    if transform.is_identity() {
-        return svg_bytes.to_vec();
-    }
-    let q = transform.rot % 4;
-    let (w, h) = glimpse_core::parse_svg_dimensions(svg_bytes);
-    let w = w.unwrap_or(512) as f32;
-    let h = h.unwrap_or(512) as f32;
-    let (out_w, out_h, rot_tf) = match q {
-        0 => (w, h, String::new()),
-        1 => (h, w, format!("translate({h} 0) rotate(90)")),
-        2 => (w, h, format!("translate({w} {h}) rotate(180)")),
-        _ => (h, w, format!("translate(0 {w}) rotate(270)")),
-    };
-    let mut parts = Vec::new();
-    if transform.flip_h {
-        parts.push(format!("translate({out_w} 0) scale(-1 1)"));
-    }
-    if transform.flip_v {
-        parts.push(format!("translate(0 {out_h}) scale(1 -1)"));
-    }
-    if !rot_tf.is_empty() {
-        parts.push(rot_tf);
-    }
-    let combined = parts.join(" ");
-    let raw = String::from_utf8_lossy(svg_bytes);
-    let inner = raw
-        .find("<svg")
-        .or_else(|| raw.find("<SVG"))
-        .map(|pos| &raw[pos..])
-        .unwrap_or(raw.as_ref());
-    format!(
-        r#"<svg xmlns="http://www.w3.org/2000/svg" width="{out_w}" height="{out_h}" viewBox="0 0 {out_w} {out_h}"><g transform="{combined}">{inner}</g></svg>"#
-    )
-    .into_bytes()
-}
-
-/// Decoded visual surface handed to `render_interactive_media_stage`.
+/// Decoded visual surface handed to `render_interactive_media_stage` and `render_inline_media`.
 pub enum PreparedMediaSurface<'a> {
     Raster(&'a Arc<Image>),
     Rendered(&'a Arc<RenderImage>, usize),
+    VectorSlice(&'a RenderedSvgSlice),
 }
 
 /// Normalizes a frame delay from GIF/APNG/WebP (matches browser floor for 0ms frames).
@@ -569,6 +599,39 @@ fn paint_animated_frame_canvas(
     )
 }
 
+/// Paints a viewport-cropped [`RenderedSvgSlice`] across the full interactive stage at exact
+/// 1:1 physical device-pixel coordinates so GPU bilinear filtering never softens or fringes edges.
+fn paint_vector_slice_canvas(slice: RenderedSvgSlice, pan_x: f32, pan_y: f32) -> Canvas<()> {
+    canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            let dpr = window.scale_factor().max(1.0);
+            let bx: f32 = bounds.origin.x.into();
+            let by: f32 = bounds.origin.y.into();
+            let bw: f32 = bounds.size.width.into();
+            let bh: f32 = bounds.size.height.into();
+            let full_w = slice.eff_w * slice.scale;
+            let full_h = slice.eff_h * slice.scale;
+            let svg_x0 = bx + bw * 0.5 + pan_x - full_w * 0.5;
+            let svg_y0 = by + bh * 0.5 + pan_y - full_h * 0.5;
+            let draw_x = ((svg_x0 + slice.crop_x) * dpr).round() / dpr;
+            let draw_y = ((svg_y0 + slice.crop_y) * dpr).round() / dpr;
+            let image_bounds = Bounds::new(
+                point(px(draw_x), px(draw_y)),
+                size(px(slice.crop_w), px(slice.crop_h)),
+            );
+            let _ = window.paint_image(
+                bounds,
+                image_bounds,
+                Corners::default(),
+                Arc::clone(&slice.image),
+                0,
+                false,
+            );
+        },
+    )
+}
+
 /// GPU checkerboard canvas painted behind transparent images/SVGs.
 pub fn checkerboard_canvas(is_dark: bool) -> AnyElement {
     let light = Hsla::from(rgb(if is_dark { 0x1E2025 } else { 0xF5F6F8 }));
@@ -607,12 +670,14 @@ pub fn checkerboard_canvas(is_dark: bool) -> AnyElement {
 }
 
 pub type MediaWheelZoomFn = Box<dyn Fn(isize, Point<Pixels>, &mut Window, &mut App) + 'static>;
+pub type MediaPinchZoomFn = Box<dyn Fn(f32, Point<Pixels>, &mut Window, &mut App) + 'static>;
 pub type MediaMouseDownFn = Box<dyn Fn(Point<Pixels>, usize, &mut Window, &mut App) + 'static>;
 pub type MediaMouseMoveFn = Box<dyn Fn(Point<Pixels>, &mut Window, &mut App) + 'static>;
 pub type MediaUnitFn = Box<dyn Fn(&mut Window, &mut App) + 'static>;
 
 pub struct MediaStageCallbacks {
     pub on_wheel_zoom: MediaWheelZoomFn,
+    pub on_pinch_zoom: MediaPinchZoomFn,
     pub on_mouse_down: MediaMouseDownFn,
     pub on_mouse_move: MediaMouseMoveFn,
     pub on_mouse_up: MediaUnitFn,
@@ -660,10 +725,25 @@ pub fn render_interactive_media_stage(
     let draw_w = (eff_w as f32 * scale).max(12.0);
     let draw_h = (eff_h as f32 * scale).max(12.0);
     let bounds_cell = Rc::clone(&stage.bounds);
+    let is_vector_stage =
+        stage.is_vector || matches!(surface, Some(PreparedMediaSurface::VectorSlice(_)));
 
     let bounds_probe = canvas(
-        move |bounds, _, _| {
+        move |bounds, window, cx| {
+            let prev = bounds_cell.get();
             bounds_cell.set(Some(bounds));
+            if is_vector_stage {
+                let size_changed = prev.is_none_or(|p| {
+                    let pw: f32 = p.size.width.into();
+                    let ph: f32 = p.size.height.into();
+                    let nw: f32 = bounds.size.width.into();
+                    let nh: f32 = bounds.size.height.into();
+                    (pw - nw).abs() > 1.0 || (ph - nh).abs() > 1.0
+                });
+                if size_changed {
+                    window.defer(cx, |window, _| window.refresh());
+                }
+            }
         },
         |_, _, _, _| {},
     )
@@ -681,42 +761,63 @@ pub fn render_interactive_media_stage(
         el.object_fit(ObjectFit::Contain).into_any_element()
     };
 
-    let media_el: AnyElement = match surface {
-        Some(PreparedMediaSurface::Raster(image)) => style_img(img(Arc::clone(image))),
-        Some(PreparedMediaSurface::Rendered(render_img, frame_idx)) => {
-            if render_img.frame_count() > 1 {
-                let c = paint_animated_frame_canvas(Arc::clone(render_img), frame_idx, false);
-                if native_fit {
-                    c.w(px(eff_w as f32))
-                        .h(px(eff_h as f32))
-                        .max_w_full()
-                        .max_h_full()
-                        .into_any_element()
+    let vector_layer: Option<AnyElement> = match surface {
+        Some(PreparedMediaSurface::VectorSlice(slice)) => Some(
+            div()
+                .absolute()
+                .inset_0()
+                .child(
+                    paint_vector_slice_canvas(slice.clone(), stage.pan_x, stage.pan_y).size_full(),
+                )
+                .into_any_element(),
+        ),
+        _ => None,
+    };
+
+    let media_el: Option<AnyElement> = if vector_layer.is_some() {
+        None
+    } else {
+        Some(match surface {
+            Some(PreparedMediaSurface::Raster(image)) => style_img(img(Arc::clone(image))),
+            Some(PreparedMediaSurface::Rendered(render_img, frame_idx)) => {
+                if render_img.frame_count() > 1 {
+                    let c = paint_animated_frame_canvas(Arc::clone(render_img), frame_idx, false);
+                    if native_fit {
+                        c.w(px(eff_w as f32))
+                            .h(px(eff_h as f32))
+                            .max_w_full()
+                            .max_h_full()
+                            .into_any_element()
+                    } else {
+                        c.w(px(draw_w))
+                            .h(px(draw_h))
+                            .flex_shrink_0()
+                            .into_any_element()
+                    }
                 } else {
-                    c.w(px(draw_w))
-                        .h(px(draw_h))
-                        .flex_shrink_0()
-                        .into_any_element()
+                    style_img(img(Arc::clone(render_img)))
                 }
-            } else {
-                style_img(img(Arc::clone(render_img)))
             }
-        }
-        None => div()
-            .text_sm()
-            .text_color(cx.theme().muted_foreground)
-            .child(strings.image_prepare_error)
-            .into_any_element(),
+            Some(PreparedMediaSurface::VectorSlice(_)) => unreachable!(),
+            None => div()
+                .text_sm()
+                .text_color(cx.theme().muted_foreground)
+                .child(strings.image_prepare_error)
+                .into_any_element(),
+        })
     };
 
     let is_dragging = stage.drag_origin.is_some();
     let require_mod_wheel = embedded_max_height.is_some();
     let MediaStageCallbacks {
         on_wheel_zoom,
+        on_pinch_zoom,
         on_mouse_down,
         on_mouse_move,
         on_mouse_up,
     } = callbacks;
+    let on_pinch_zoom = Rc::new(on_pinch_zoom);
+    let on_scroll_pinch = Rc::clone(&on_pinch_zoom);
 
     let mut root = div()
         .id(ElementId::Name(format!("media-stage-{id}").into()))
@@ -746,7 +847,19 @@ pub fn render_interactive_media_stage(
             }
             let dy: f32 = ev.delta.pixel_delta(px(20.0)).y.into();
             if dy.abs() > 0.01 {
-                on_wheel_zoom(if dy > 0.0 { 1 } else { -1 }, ev.position, window, cx);
+                if ev.modifiers.control && ev.delta.precise() {
+                    let factor = (dy * 0.006).exp().clamp(0.75, 1.35);
+                    on_scroll_pinch(factor, ev.position, window, cx);
+                } else {
+                    on_wheel_zoom(if dy > 0.0 { 1 } else { -1 }, ev.position, window, cx);
+                }
+                cx.stop_propagation();
+            }
+        })
+        .on_pinch(move |ev: &PinchEvent, window, cx| {
+            if ev.delta.is_finite() && ev.delta.abs() > 1e-4 {
+                let factor = (1.0 + ev.delta).clamp(0.5, 2.0);
+                on_pinch_zoom(factor, ev.position, window, cx);
                 cx.stop_propagation();
             }
         })
@@ -781,30 +894,33 @@ pub fn render_interactive_media_stage(
         );
     }
 
-    let content_wrap = if native_fit {
-        div()
-            .flex()
-            .size_full()
-            .min_w(px(0.0))
-            .min_h(px(0.0))
-            .p_3()
-            .items_center()
-            .justify_center()
-            .child(media_el)
-    } else {
-        div()
-            .flex()
-            .flex_shrink_0()
-            .items_center()
-            .justify_center()
-            .ml(px(stage.pan_x * 2.0))
-            .mt(px(stage.pan_y * 2.0))
-            .child(media_el)
-    };
+    root = root.child(div().absolute().inset_0().child(bounds_probe));
 
-    root = root
-        .child(div().absolute().inset_0().child(bounds_probe))
-        .child(content_wrap);
+    if let Some(vec_el) = vector_layer {
+        root = root.child(vec_el);
+    } else if let Some(media_el) = media_el {
+        let content_wrap = if native_fit {
+            div()
+                .flex()
+                .size_full()
+                .min_w(px(0.0))
+                .min_h(px(0.0))
+                .p_3()
+                .items_center()
+                .justify_center()
+                .child(media_el)
+        } else {
+            div()
+                .flex()
+                .flex_shrink_0()
+                .items_center()
+                .justify_center()
+                .ml(px(stage.pan_x * 2.0))
+                .mt(px(stage.pan_y * 2.0))
+                .child(media_el)
+        };
+        root = root.child(content_wrap);
+    }
 
     root.into_any_element()
 }
@@ -882,6 +998,9 @@ pub fn render_inline_media(
         Some(PreparedMediaSurface::Raster(image)) => {
             style_inline_img(img(Arc::clone(image)), width, height, max_height)
         }
+        Some(PreparedMediaSurface::VectorSlice(slice)) => {
+            style_inline_img(img(Arc::clone(&slice.image)), width, height, max_height)
+        }
         Some(PreparedMediaSurface::Rendered(render_img, frame_idx)) => {
             if render_img.frame_count() > 1 {
                 let sz = render_img.size(frame_idx.min(render_img.frame_count() - 1));
@@ -912,7 +1031,7 @@ pub fn render_inline_media(
             .border_color(border)
             .text_xs()
             .text_color(muted)
-            .child(caption.unwrap_or("Loading image…").to_string())
+            .child(caption.unwrap_or(strings.loading_image).to_string())
             .into_any_element(),
     };
 
@@ -1310,26 +1429,26 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
-    fn wraps_transformed_svg_and_toggles_one_to_one_zoom() {
-        let svg = br#"<svg width="200" height="100" viewBox="0 0 200 100"><rect/></svg>"#;
-        let mut tf = ImageTransform::default();
-        assert_eq!(wrap_transformed_svg(svg, tf), svg);
+    fn toggles_one_to_one_and_scales_vector_icons_up_to_6400_percent() {
+        let mut raster = ImageStageState::default();
+        assert!(!raster.is_one_to_one());
+        // Small 24x24 raster stays <= 1.0 in Fit mode (never blurrily upscaled by default)
+        assert!((raster.fit_scale(24, 24) - 1.0).abs() < 1e-4);
+        raster.toggle_one_to_one();
+        assert!(raster.is_one_to_one());
+        assert_eq!(raster.zoom_percent(), Some(100));
+        raster.toggle_one_to_one();
+        assert!(!raster.is_one_to_one());
+        assert_eq!(raster.scale, None);
 
-        tf.rotate_cw();
-        tf.flip_horizontal();
-        let wrapped = String::from_utf8(wrap_transformed_svg(svg, tf)).unwrap();
-        assert!(wrapped.contains(r#"width="100" height="200""#));
-        assert!(wrapped.contains("scale(-1 1)"));
-        assert!(wrapped.contains("rotate(90)"));
-
-        let mut stage = ImageStageState::default();
-        assert!(!stage.is_one_to_one());
-        stage.toggle_one_to_one();
-        assert!(stage.is_one_to_one());
-        assert_eq!(stage.zoom_percent(), Some(100));
-        stage.toggle_one_to_one();
-        assert!(!stage.is_one_to_one());
-        assert_eq!(stage.scale, None);
+        // Small 24x24 lossless vector SVG scales up cleanly to fill the preview stage
+        let mut vector = ImageStageState {
+            is_vector: true,
+            ..Default::default()
+        };
+        assert!(vector.fit_scale(24, 24) > 10.0);
+        vector.zoom_by_factor(24, 24, 100.0, None);
+        assert_eq!(vector.zoom_percent(), Some(6400));
     }
 
     #[::core::prelude::v1::test]

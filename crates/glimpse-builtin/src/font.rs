@@ -61,8 +61,8 @@ pub fn supports_ext(ext: &str) -> bool {
     )
 }
 
-pub fn open(probe: &FileProbe, _ctx: &RenderContext) -> Result<PluginView> {
-    render_with_session(probe, &FontSession::default())
+pub fn open(probe: &FileProbe, ctx: &RenderContext) -> Result<PluginView> {
+    render_with_session(probe, &FontSession::default(), crate::locale_of(ctx))
 }
 
 pub fn dispatch(
@@ -70,6 +70,7 @@ pub fn dispatch(
     session_state: Option<&str>,
     event_id: &str,
     payload: Option<&str>,
+    ctx: &RenderContext,
 ) -> Result<BuiltinDispatchOutcome> {
     let mut session: FontSession = session_state
         .and_then(|s| serde_json::from_str(s).ok())
@@ -96,11 +97,15 @@ pub fn dispatch(
         }
         other => bail!("unknown builtin.font event `{other}`"),
     }
-    let view = render_with_session(probe, &session)?;
+    let view = render_with_session(probe, &session, crate::locale_of(ctx))?;
     Ok(BuiltinDispatchOutcome::View(Box::new(view)))
 }
 
-fn render_with_session(probe: &FileProbe, session: &FontSession) -> Result<PluginView> {
+fn render_with_session(
+    probe: &FileProbe,
+    session: &FontSession,
+    locale: glimpse_core::Locale,
+) -> Result<PluginView> {
     let (raw_data, truncated) = read_bounded(&probe.path, MAX_FONT_BYTES)?;
     if truncated {
         bail!(
@@ -151,6 +156,7 @@ fn render_with_session(probe: &FileProbe, session: &FontSession) -> Result<Plugi
         embedded_family.as_deref(),
         &sample,
         &session.sample_text,
+        locale,
     );
 
     let codepoints = collect_unicode_codepoints(&face);
@@ -164,20 +170,21 @@ fn render_with_session(probe: &FileProbe, session: &FontSession) -> Result<Plugi
         "waterfall"
     };
 
+    let glyph_map_lbl = locale.tr("字符集", "字元集", "グリフ一覧", "Glyph Map");
     let body = UiNode::Tabs {
         id: "font-tabs".to_string(),
         active: active_tab.to_string(),
         tabs: vec![
             TabItem {
                 id: "waterfall".to_string(),
-                label: "Specimen".to_string(),
+                label: locale.tr("样张", "樣張", "見本", "Specimen").to_string(),
                 icon: Some(IconToken::Type),
                 on_select: Some(EventTarget::plugin_with("tab", "waterfall")),
                 body: waterfall_body,
             },
             TabItem {
                 id: "glyphs".to_string(),
-                label: format!("Glyph Map ({})", codepoints.len()),
+                label: format!("{glyph_map_lbl} ({})", codepoints.len()),
                 icon: Some(IconToken::LayoutGrid),
                 on_select: Some(EventTarget::plugin_with("tab", "glyphs")),
                 body: glyph_body,
@@ -185,10 +192,12 @@ fn render_with_session(probe: &FileProbe, session: &FontSession) -> Result<Plugi
         ],
     };
 
+    let glyphs_unit = locale.tr("个字形", "個字形", "グリフ", "glyphs");
+    let weight_lbl = locale.tr("字重", "字重", "ウェイト", "Weight");
     let mut view = PluginView::new(PLUGIN_ID, full_name, body);
     view.title_icon = Some(IconToken::Type);
     view.subtitle = Some(format!(
-        "{subfamily} · {glyph_count} glyphs · {}",
+        "{subfamily} · {glyph_count} {glyphs_unit} · {}",
         format_bytes(probe.file_size)
     ));
     view.session_state = serde_json::to_string(&FontSession {
@@ -213,8 +222,21 @@ fn render_with_session(probe: &FileProbe, session: &FontSession) -> Result<Plugi
         let next = (active_face + 1).min(face_count - 1);
         view.header_items.push(HeaderItem::Stepper {
             id: "font-face".to_string(),
-            label: format!("Face {} / {face_count}", active_face + 1),
-            tooltip: Some("Switch face inside font collection".to_string()),
+            label: format!(
+                "{} {} / {face_count}",
+                locale.tr("子字体", "子字體", "フェイス", "Face"),
+                active_face + 1
+            ),
+            tooltip: Some(
+                locale
+                    .tr(
+                        "切换字体集内的子字体",
+                        "切換字體集內的子字體",
+                        "フォントコレクション内のフェイスを切替",
+                        "Switch face inside font collection",
+                    )
+                    .to_string(),
+            ),
             dec_icon: IconToken::ChevronLeft,
             inc_icon: IconToken::ChevronRight,
             on_dec: EventTarget::plugin_with("face", prev.to_string()),
@@ -229,7 +251,16 @@ fn render_with_session(probe: &FileProbe, session: &FontSession) -> Result<Plugi
         view.header_items.push(HeaderItem::Stepper {
             id: "font-glyph-page".to_string(),
             label: format!("{} / {total_pages}", active_page + 1),
-            tooltip: Some("Glyph Map page (128 glyphs/page)".to_string()),
+            tooltip: Some(
+                locale
+                    .tr(
+                        "字符集分页（每页 128 个字形）",
+                        "字元集分頁（每頁 128 個字形）",
+                        "グリフ一覧ページ（128 グリフ/ページ）",
+                        "Glyph Map page (128 glyphs/page)",
+                    )
+                    .to_string(),
+            ),
             dec_icon: IconToken::ChevronLeft,
             inc_icon: IconToken::ChevronRight,
             on_dec: EventTarget::plugin_with("glyph_page", prev.to_string()),
@@ -240,35 +271,55 @@ fn render_with_session(probe: &FileProbe, session: &FontSession) -> Result<Plugi
 
     view.status_items.push(StatusItem::left(
         "font-fmt",
-        format!("{format_label} · Weight {weight}"),
+        format!("{format_label} · {weight_lbl} {weight}"),
     ));
     view.status_items.push(StatusItem::right(
         "font-glyphs",
-        format!("{glyph_count} glyphs"),
+        format!("{glyph_count} {glyphs_unit}"),
     ));
 
+    let yes_lbl = locale.tr("是", "是", "はい", "Yes");
+    let no_lbl = locale.tr("否", "否", "いいえ", "No");
     let mut fields = vec![
         InspectorField::copyable("Family", family),
         InspectorField::kv("Subfamily", subfamily),
         InspectorField::kv("Format", format_label),
         InspectorField::kv("Glyphs", glyph_count.to_string()),
         InspectorField::kv("Weight", weight.to_string()),
-        InspectorField::kv("Units / Em", units_per_em.to_string()),
-        InspectorField::kv("Monospace", if is_monospace { "Yes" } else { "No" }),
-        InspectorField::kv("Italic", if is_italic { "Yes" } else { "No" }),
+        InspectorField::kv(
+            locale.tr("单位 / Em", "單位 / Em", "Units / Em", "Units / Em"),
+            units_per_em.to_string(),
+        ),
+        InspectorField::kv(
+            locale.tr("等宽", "等寬", "等幅", "Monospace"),
+            if is_monospace { yes_lbl } else { no_lbl },
+        ),
+        InspectorField::kv(
+            locale.tr("斜体", "斜體", "イタリック", "Italic"),
+            if is_italic { yes_lbl } else { no_lbl },
+        ),
     ];
     if let Some(v) = version {
-        fields.push(InspectorField::kv("Version", v));
+        fields.push(InspectorField::kv(
+            locale.tr("版本", "版本", "バージョン", "Version"),
+            v,
+        ));
     }
     if let Some(d) = designer {
-        fields.push(InspectorField::kv("Designer", d));
+        fields.push(InspectorField::kv(
+            locale.tr("设计师", "設計師", "デザイナー", "Designer"),
+            d,
+        ));
     }
     if let Some(c) = copyright {
-        fields.push(InspectorField::kv("Copyright", c));
+        fields.push(InspectorField::kv(
+            locale.tr("版权", "版權", "著作権", "Copyright"),
+            c,
+        ));
     }
     view.inspector_sections.push(InspectorSection {
         id: "font-info".to_string(),
-        title: "Font".to_string(),
+        title: locale.tr("字体", "字體", "フォント", "Font").to_string(),
         priority: 20,
         fields,
     });
@@ -287,6 +338,7 @@ fn build_waterfall(
     family: Option<&str>,
     sample: &str,
     input_val: &str,
+    locale: glimpse_core::Locale,
 ) -> UiNode {
     let fam = family.map(str::to_string);
     let mut badges = vec![
@@ -295,34 +347,54 @@ fn build_waterfall(
             tone: UiTone::Accent,
         },
         UiNode::Badge {
-            text: format!("Weight {weight}"),
+            text: format!(
+                "{} {weight}",
+                locale.tr("字重", "字重", "ウェイト", "Weight")
+            ),
             tone: UiTone::Muted,
         },
         UiNode::Badge {
-            text: format!("{glyph_count} glyphs"),
+            text: format!(
+                "{glyph_count} {}",
+                locale.tr("个字形", "個字形", "グリフ", "glyphs")
+            ),
             tone: UiTone::Muted,
         },
     ];
     if is_monospace {
         badges.push(UiNode::Badge {
-            text: "Monospace".to_string(),
+            text: locale.tr("等宽", "等寬", "等幅", "Monospace").to_string(),
             tone: UiTone::Accent,
         });
     }
     if is_italic {
         badges.push(UiNode::Badge {
-            text: "Italic".to_string(),
+            text: locale
+                .tr("斜体", "斜體", "イタリック", "Italic")
+                .to_string(),
             tone: UiTone::Default,
         });
     }
 
     let sizes = [
-        ("Display", TextSize::H1),
-        ("Heading", TextSize::Xl),
-        ("Subhead", TextSize::Lg),
-        ("Body", TextSize::Md),
-        ("Compact", TextSize::Sm),
-        ("Caption", TextSize::Xs),
+        (
+            locale.tr("展示", "展示", "ディスプレイ", "Display"),
+            TextSize::H1,
+        ),
+        (locale.tr("标题", "標題", "見出し", "Heading"), TextSize::Xl),
+        (
+            locale.tr("副标题", "副標題", "小見出し", "Subhead"),
+            TextSize::Lg,
+        ),
+        (locale.tr("正文", "內文", "本文", "Body"), TextSize::Md),
+        (
+            locale.tr("紧凑", "緊湊", "コンパクト", "Compact"),
+            TextSize::Sm,
+        ),
+        (
+            locale.tr("说明", "說明", "キャプション", "Caption"),
+            TextSize::Xs,
+        ),
     ];
 
     let mut children = vec![
@@ -352,7 +424,14 @@ fn build_waterfall(
         UiNode::Input {
             id: "font-sample-input".to_string(),
             value: input_val.to_string(),
-            placeholder: "Type custom specimen text…".to_string(),
+            placeholder: locale
+                .tr(
+                    "输入自定义测试文本…",
+                    "輸入自訂測試文字…",
+                    "カスタムサンプルテキストを入力…",
+                    "Type custom specimen text…",
+                )
+                .to_string(),
             on_change: Some(EventTarget::plugin("sample")),
             on_submit: None,
         },

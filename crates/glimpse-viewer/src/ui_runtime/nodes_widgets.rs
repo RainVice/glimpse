@@ -222,6 +222,8 @@ pub(super) fn render_media_stage_node(
 
         let mid_w = id.clone();
         let cb_wheel = Rc::clone(&env.callbacks.on_media_wheel);
+        let mid_p = id.clone();
+        let cb_pinch = Rc::clone(&env.callbacks.on_media_pinch);
         let mid_d = id.clone();
         let cb_down = Rc::clone(&env.callbacks.on_media_down);
         let mid_m = id.clone();
@@ -243,6 +245,9 @@ pub(super) fn render_media_stage_node(
             MediaStageCallbacks {
                 on_wheel_zoom: Box::new(move |dir, pos, w, cx| {
                     cb_wheel(mid_w.clone(), dir, pos, w, cx);
+                }),
+                on_pinch_zoom: Box::new(move |factor, pos, w, cx| {
+                    cb_pinch(mid_p.clone(), factor, pos, w, cx);
                 }),
                 on_mouse_down: Box::new(move |pos, clicks, w, cx| {
                     cb_down(mid_d.clone(), pos, clicks, w, cx);
@@ -333,7 +338,7 @@ pub(super) fn render_page_flow_node(node: &UiNode, env: &UiRenderEnv<'_>, cx: &A
             id,
             pages,
             state,
-            empty_message: empty_message.as_deref(),
+            empty_message: Some(empty_message.as_deref().unwrap_or(env.strings.empty_pages)),
             active_match_idx: env.active_match_index,
         },
         &handle,
@@ -602,9 +607,9 @@ fn resolve_media_surface<'a>(
         return (Some(PreparedMediaSurface::Rendered(render_img, 0)), kw, kh);
     }
 
-    // 3. Dynamically rasterized pure-Rust SVG takes precedence when present for this node/blob.
-    if let Some((render_img, _)) = env.surface.rendered_svgs.get(media_id) {
-        return (Some(PreparedMediaSurface::Rendered(render_img, 0)), kw, kh);
+    // 3. Lossless viewport-cropped SVG tile takes precedence when present for this node/blob.
+    if let Some(slice) = env.surface.rendered_svgs.get(media_id) {
+        return (Some(PreparedMediaSurface::VectorSlice(slice)), kw, kh);
     }
 
     match source {
@@ -619,8 +624,8 @@ fn resolve_media_surface<'a>(
                     kh,
                 );
             }
-            if let Some((render_img, _)) = env.surface.rendered_svgs.get(blob_id) {
-                return (Some(PreparedMediaSurface::Rendered(render_img, 0)), kw, kh);
+            if let Some(slice) = env.surface.rendered_svgs.get(blob_id) {
+                return (Some(PreparedMediaSurface::VectorSlice(slice)), kw, kh);
             }
             if let Some(img) = env.surface.blob_images.get(blob_id) {
                 return (Some(PreparedMediaSurface::Raster(img)), kw, kh);
@@ -655,8 +660,8 @@ fn resolve_media_surface<'a>(
                     kh,
                 );
             }
-            if let Some((render_img, _)) = env.surface.rendered_svgs.get(url) {
-                return (Some(PreparedMediaSurface::Rendered(render_img, 0)), kw, kh);
+            if let Some(slice) = env.surface.rendered_svgs.get(url) {
+                return (Some(PreparedMediaSurface::VectorSlice(slice)), kw, kh);
             }
             if let Some((img, w, h)) = env.surface.remote_images.get(url) {
                 (Some(PreparedMediaSurface::Raster(img)), Some(*w), Some(*h))

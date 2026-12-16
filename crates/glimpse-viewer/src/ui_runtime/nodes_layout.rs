@@ -309,7 +309,7 @@ pub(super) fn render_virtual_list_node(
             items,
             fixed_item_height,
             layout,
-            empty_message,
+            empty_message: Some(empty_message.unwrap_or(env.strings.empty_items)),
             active_match_idx: env.active_match_index,
             synced_active_idx,
         },
@@ -356,7 +356,7 @@ pub(super) fn render_data_grid_node(node: &UiNode, env: &UiRenderEnv<'_>, cx: &A
             striped: *striped,
             compact: *compact,
             show_header: *show_header,
-            empty_message: empty_message.as_deref(),
+            empty_message: Some(empty_message.as_deref().unwrap_or(env.strings.empty_items)),
             on_sort: on_sort.as_ref(),
             selected_cell,
             active_match_row: env.active_match_index,
@@ -510,7 +510,7 @@ pub(super) fn render_native_surface_node(
             .justify_center()
             .text_xs()
             .text_color(muted)
-            .child("Native surface unavailable")
+            .child(env.strings.native_surface_unavailable)
             .into_any_element();
     }
 

@@ -601,7 +601,9 @@ impl PluginRegistry {
             let mut view = match self.try_open(host, &probe, min_priority, ctx, cancel)? {
                 Some(v) => v,
                 None if is_plugin_pkg => {
-                    crate::package_preview::build_plugin_package_view(&probe, cancel)?
+                    let locale = glimpse_core::Locale::from_tag(&ctx.locale)
+                        .unwrap_or(glimpse_core::Locale::En);
+                    crate::package_preview::build_plugin_package_view(&probe, locale, cancel)?
                 }
                 None => glimpse_core::build_hex_fallback_view(&probe, cancel)?,
             };

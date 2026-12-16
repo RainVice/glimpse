@@ -26,6 +26,7 @@ use crate::{
         SearchMatcher, SearchOptions,
         media_stage::{AnimatedRasterState, ImageStageState, ImageTransform},
         page_flow::PageFlowState,
+        svg_viewport::RenderedSvgSlice,
         virtual_text::{DEFAULT_TEXT_FONT_SIZE, PreparedTextView, ViewportSliceKey},
     },
     webview::NativeWebViewHost,
@@ -141,9 +142,6 @@ pub struct ActiveWebFrame {
     pub wait_ipc_ready: bool,
 }
 
-/// Cached rasterized SVG paired with its `(device_w, device_h, canonical_transform_code)` key.
-pub type RenderedSvgEntry = (Arc<RenderImage>, (u32, u32, u8));
-
 /// Multi-format visual media rendered inside the host full-window Lightbox modal.
 pub enum LightboxMedia {
     Raster {
@@ -152,8 +150,8 @@ pub enum LightboxMedia {
     },
     Svg {
         raw_bytes: Vec<u8>,
-        parsed: Option<(Arc<ParsedSvg>, u8)>,
-        rendered: Option<RenderedSvgEntry>,
+        parsed: Option<Arc<usvg::Tree>>,
+        rendered: Option<RenderedSvgSlice>,
     },
     Animated {
         anim: AnimatedRasterState,
@@ -200,12 +198,12 @@ pub struct ViewSurfaceState {
     pub file_images: HashMap<String, (Arc<Image>, u32, u32)>,
     pub remote_images: HashMap<String, (Arc<Image>, u32, u32)>,
     pub pending_remote_images: usize,
-    /// Raw SVG bytes keyed by media_id (or blob_id) for dynamic zoom×DPI re-rasterization.
+    /// Raw SVG bytes keyed by media_id (or blob_id) for lossless viewport-cropped rasterization.
     pub svg_sources: HashMap<String, Vec<u8>>,
-    /// Pure-Rust `usvg` parsed SVG trees keyed by `(media_id, canonical_transform_code)`.
-    pub parsed_svgs: HashMap<String, (Arc<ParsedSvg>, u8)>,
-    /// Rasterized GPU `RenderImage` cache keyed by media_id + `(device_w, device_h, canonical_transform_code)`.
-    pub rendered_svgs: HashMap<String, RenderedSvgEntry>,
+    /// Pure-Rust `usvg::Tree` vector scenes keyed by media_id (orientation applied at render time).
+    pub parsed_svgs: HashMap<String, Arc<usvg::Tree>>,
+    /// Viewport-cropped 1:1 physical-pixel SVG GPU tiles keyed by media_id.
+    pub rendered_svgs: HashMap<String, RenderedSvgSlice>,
     /// Source descriptors of all `MediaStage` nodes for raster transforms and Lightbox expansion.
     pub media_sources: HashMap<String, MediaSource>,
     /// Sniffed/parsed natural pixel dimensions `(w, h)` keyed by media_id for accurate fit/zoom math.

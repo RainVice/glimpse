@@ -18,9 +18,11 @@ glimpse-updater.workspace = true
 image = { version = "0.25", default-features = false, features = ["png"] }
 raw-window-handle.workspace = true
 regex.workspace = true
+resvg = { version = "0.49", default-features = false, features = ["text", "system-fonts", "memmap-fonts", "raster-images"] }
 serde_json.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+usvg = { version = "0.49", default-features = false, features = ["svgz"] }
 
 [target.'cfg(any(target_os = "windows", target_os = "macos"))'.dependencies]
 wry.workspace = true

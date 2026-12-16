@@ -21,6 +21,7 @@ use crate::{
             AnimatedRasterState, ImageStageState, ImageTransform, encode_render_image_to_png,
             to_gpui_image_format,
         },
+        svg_viewport::{parse_svg_tree, rasterize_full_svg_to_png, svg_tree_display_dims},
     },
     webview::decode_base64,
 };
@@ -113,7 +114,7 @@ impl GlimpseViewer {
                 self.toggle_page_flow_dual_page(target, &flow_id, cx);
             }
             HostEffect::MediaZoom { media_id, delta } => {
-                let (w, h) = self.media_dims_for(target, &media_id);
+                let (w, h) = self.effective_media_dims_for(target, &media_id);
                 if let Some(sf) = self.surface_mut_for(target) {
                     sf.media_stages.entry(media_id).or_default().zoom_at(
                         w,
@@ -358,15 +359,19 @@ impl GlimpseViewer {
                     Some(MediaSource::SvgMarkup { xml }) => Some(xml.as_bytes().to_vec()),
                     _ => None,
                 }) {
-            if let (Some(w), Some(h)) = glimpse_core::parse_svg_dimensions(&svg_bytes) {
-                width = w.max(1);
-                height = h.max(1);
-            }
             let parsed = sf
                 .parsed_svgs
                 .get(media_id)
-                .filter(|(_, code)| *code == 0)
-                .cloned();
+                .cloned()
+                .or_else(|| parse_svg_tree(&svg_bytes));
+            if let Some(tree) = parsed.as_deref() {
+                let (w, h) = svg_tree_display_dims(tree);
+                width = w;
+                height = h;
+            } else if let (Some(w), Some(h)) = glimpse_core::parse_svg_dimensions(&svg_bytes) {
+                width = w.max(1);
+                height = h.max(1);
+            }
             Some(LightboxMedia::Svg {
                 raw_bytes: svg_bytes,
                 parsed,
@@ -447,6 +452,7 @@ impl GlimpseViewer {
         let Some(media) = media else {
             return;
         };
+        let is_vector = matches!(media, LightboxMedia::Svg { .. });
 
         let caption = caption_override
             .filter(|c| !c.trim().is_empty())
@@ -466,7 +472,10 @@ impl GlimpseViewer {
             caption,
             width: width.max(1),
             height: height.max(1),
-            stage: ImageStageState::default(),
+            stage: ImageStageState {
+                is_vector,
+                ..Default::default()
+            },
             transform: ImageTransform::default(),
             checkerboard: false,
         });
@@ -490,9 +499,16 @@ impl GlimpseViewer {
                     return;
                 }
             }
-            LightboxMedia::Svg { rendered, .. } => rendered
-                .as_ref()
-                .and_then(|(render_img, _)| encode_render_image_to_png(render_img, 0)),
+            LightboxMedia::Svg {
+                parsed, rendered, ..
+            } => parsed
+                .as_deref()
+                .and_then(|tree| rasterize_full_svg_to_png(tree, lb.transform))
+                .or_else(|| {
+                    rendered
+                        .as_ref()
+                        .and_then(|slice| encode_render_image_to_png(&slice.image, 0))
+                }),
             LightboxMedia::Animated { anim, .. } => {
                 encode_render_image_to_png(&anim.active, anim.frame_index)
             }

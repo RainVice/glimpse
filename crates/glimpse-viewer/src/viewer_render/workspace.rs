@@ -34,6 +34,7 @@ impl GlimpseViewer {
         let e_cell = entity.clone();
         let e_res = entity.clone();
         let e_mw = entity.clone();
+        let e_mp = entity.clone();
         let e_md = entity.clone();
         let e_mm = entity.clone();
         let e_mu = entity.clone();
@@ -83,12 +84,26 @@ impl GlimpseViewer {
             ),
             on_media_wheel: Rc::new(move |media_id, dir, pos, _window, cx| {
                 e_mw.update(cx, |this, cx| {
-                    let (w, h) = this.media_dims_for(surface_target, &media_id);
+                    let (w, h) = this.effective_media_dims_for(surface_target, &media_id);
                     if let Some(sf) = this.surface_mut_for(surface_target) {
                         sf.media_stages
                             .entry(media_id)
                             .or_default()
                             .zoom_at(w, h, dir, Some(pos));
+                    }
+                    cx.notify();
+                });
+            }),
+            on_media_pinch: Rc::new(move |media_id, factor, pos, _window, cx| {
+                e_mp.update(cx, |this, cx| {
+                    let (w, h) = this.effective_media_dims_for(surface_target, &media_id);
+                    if let Some(sf) = this.surface_mut_for(surface_target) {
+                        sf.media_stages.entry(media_id).or_default().zoom_by_factor(
+                            w,
+                            h,
+                            factor,
+                            Some(pos),
+                        );
                     }
                     cx.notify();
                 });

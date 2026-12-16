@@ -546,6 +546,11 @@ where
                 .h(px(disp_h))
                 .object_fit(ObjectFit::Contain)
                 .into_any_element(),
+            Some(PreparedMediaSurface::VectorSlice(slice)) => img(Arc::clone(&slice.image))
+                .w(px(disp_w))
+                .h(px(disp_h))
+                .object_fit(ObjectFit::Contain)
+                .into_any_element(),
             None => div()
                 .w(px(disp_w))
                 .h(px(disp_h))

@@ -263,4 +263,13 @@ pub(super) const ZH_CN: Strings = Strings {
     tip_save: "另存为…",
     lightbox_default_title: "图像与图表预览",
     toast_max_nested_depth: "已达最大嵌套预览层级",
+    tip_sidebar: "侧边栏",
+    fallback_action: "操作",
+    loading_image: "正在加载图片…",
+    empty_items: "暂无内容",
+    empty_pages: "无可显示页面",
+    native_surface_unavailable: "原生渲染组件不可用",
+    fallback_folder_hint: "请安装文件夹预览插件以浏览目录树。",
+    fallback_folder_subtitle: "文件夹",
+    fallback_binary_subtitle: "二进制 / 未知类型",
 };

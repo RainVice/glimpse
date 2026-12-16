@@ -95,13 +95,14 @@ struct RenderedPage {
 fn render_with_session(
     probe: &FileProbe,
     session: &PdfSession,
-    _ctx: &RenderContext,
+    ctx: &RenderContext,
     cancel: &CancelToken,
 ) -> Result<PluginView> {
     if cancel.is_cancelled() {
         bail!("pdf preview cancelled");
     }
 
+    let locale = crate::locale_of(ctx);
     let meta = parse_pdf_metadata(&probe.path).unwrap_or_default();
 
     #[cfg(any(target_os = "windows", target_os = "macos"))]
@@ -114,6 +115,7 @@ fn render_with_session(
                     total_pages,
                     session.batch,
                     rendered,
+                    locale,
                 ));
             }
             Ok(_) => {}
@@ -123,7 +125,7 @@ fn render_with_session(
         }
     }
 
-    Ok(build_metadata_overview(probe, &meta, session.batch))
+    Ok(build_metadata_overview(probe, &meta, session.batch, locale))
 }
 
 #[cfg(any(target_os = "windows", target_os = "macos"))]
@@ -133,6 +135,7 @@ fn build_pageflow_view(
     total_pages: usize,
     batch: usize,
     rendered: Vec<RenderedPage>,
+    locale: glimpse_core::Locale,
 ) -> PluginView {
     let total_batches = total_pages.div_ceil(PAGES_PER_BATCH).max(1);
     let active_batch = batch.min(total_batches - 1);
@@ -149,12 +152,18 @@ fn build_pageflow_view(
             blob_id,
             format: ImageFormatKind::Png,
         };
+        let page_label = match locale {
+            glimpse_core::Locale::ZhCn => format!("第 {page_num} 页"),
+            glimpse_core::Locale::ZhTw => format!("第 {page_num} 頁"),
+            glimpse_core::Locale::Ja => format!("{page_num} ページ"),
+            glimpse_core::Locale::En => format!("Page {page_num}"),
+        };
         pages.push(PageFlowItem {
             id: page_id.clone(),
             source: source.clone(),
             width: rp.width.max(1),
             height: rp.height.max(1),
-            label: Some(format!("Page {page_num}")),
+            label: Some(page_label),
             searchable_text: String::new(),
         });
         thumbs.push(ListItem {
@@ -209,7 +218,16 @@ fn build_pageflow_view(
         pages,
         default_fit: PageFitMode::Auto,
         sync_thumb_list_id: Some(THUMB_LIST_ID.to_string()),
-        empty_message: Some("PDF contains no renderable pages.".to_string()),
+        empty_message: Some(
+            locale
+                .tr(
+                    "此 PDF 不包含可渲染页面。",
+                    "此 PDF 不包含可渲染頁面。",
+                    "この PDF には表示可能なページがありません。",
+                    "PDF contains no renderable pages.",
+                )
+                .to_string(),
+        ),
     };
 
     let title = meta
@@ -221,7 +239,8 @@ fn build_pageflow_view(
     view.blobs = blobs;
     view.title_icon = Some(IconToken::FileText);
     view.subtitle = Some(format!(
-        "PDF · {total_pages} pages · {}",
+        "PDF · {total_pages} {} · {}",
+        locale.tr("页", "頁", "ページ", "pages"),
         format_bytes(probe.file_size)
     ));
     view.session_state = serde_json::to_string(&PdfSession {
@@ -232,7 +251,10 @@ fn build_pageflow_view(
     if total_pages > 1 {
         view.left_sidebar = Some(SidebarSlot {
             id: "pdf-sidebar".to_string(),
-            title: Some(format!("Pages ({total_pages})")),
+            title: Some(format!(
+                "{} ({total_pages})",
+                locale.tr("页面", "頁面", "ページ", "Pages")
+            )),
             default_width: 152.0,
             min_width: 120.0,
             max_width: 240.0,
@@ -253,7 +275,7 @@ fn build_pageflow_view(
     view.header_items.push(HeaderItem::icon_btn(
         "pdf-fit-width",
         IconToken::Maximize,
-        "Fit Width",
+        locale.tr("适应宽度", "符合寬度", "幅に合わせる", "Fit Width"),
         false,
         EventTarget::host(HostEffect::PageFlowSetFit {
             flow_id: FLOW_ID.to_string(),
@@ -263,7 +285,7 @@ fn build_pageflow_view(
     view.header_items.push(HeaderItem::icon_btn(
         "pdf-fit-page",
         IconToken::Minimize,
-        "Fit Page",
+        locale.tr("适应页面", "符合頁面", "ページ全体", "Fit Page"),
         false,
         EventTarget::host(HostEffect::PageFlowSetFit {
             flow_id: FLOW_ID.to_string(),
@@ -272,8 +294,17 @@ fn build_pageflow_view(
     ));
     view.header_items.push(HeaderItem::Stepper {
         id: "pdf-zoom".to_string(),
-        label: "Zoom".to_string(),
-        tooltip: Some("Zoom PDF pages (Ctrl+Scroll also supported)".to_string()),
+        label: locale.tr("缩放", "縮放", "ズーム", "Zoom").to_string(),
+        tooltip: Some(
+            locale
+                .tr(
+                    "缩放 PDF 页面（亦支持 Ctrl+滚轮）",
+                    "縮放 PDF 頁面（亦支援 Ctrl+滾輪）",
+                    "PDF ページを拡大・縮小（Ctrl+ホイール対応）",
+                    "Zoom PDF pages (Ctrl+Scroll also supported)",
+                )
+                .to_string(),
+        ),
         dec_icon: IconToken::ZoomOut,
         inc_icon: IconToken::ZoomIn,
         on_dec: EventTarget::host(HostEffect::PageFlowZoom {
@@ -293,7 +324,12 @@ fn build_pageflow_view(
         view.header_items.push(HeaderItem::icon_btn(
             "pdf-dual",
             IconToken::Columns2,
-            "Toggle Dual-Page Spread",
+            locale.tr(
+                "切换双页并排",
+                "切換雙頁並排",
+                "見開き表示を切替",
+                "Toggle Dual-Page Spread",
+            ),
             false,
             EventTarget::host(HostEffect::PageFlowToggleDualPage {
                 flow_id: FLOW_ID.to_string(),
@@ -305,10 +341,25 @@ fn build_pageflow_view(
         let end_p = ((active_batch + 1) * PAGES_PER_BATCH).min(total_pages);
         let prev = active_batch.saturating_sub(1);
         let next = (active_batch + 1).min(total_batches - 1);
+        let range_lbl = match locale {
+            glimpse_core::Locale::ZhCn => format!("第 {start_p}–{end_p} / {total_pages} 页"),
+            glimpse_core::Locale::ZhTw => format!("第 {start_p}–{end_p} / {total_pages} 頁"),
+            glimpse_core::Locale::Ja => format!("{start_p}–{end_p} / {total_pages} ページ"),
+            glimpse_core::Locale::En => format!("pp. {start_p}–{end_p} / {total_pages}"),
+        };
         view.header_items.push(HeaderItem::Stepper {
             id: "pdf-batch".to_string(),
-            label: format!("pp. {start_p}–{end_p} / {total_pages}"),
-            tooltip: Some("Switch rendered page range".to_string()),
+            label: range_lbl,
+            tooltip: Some(
+                locale
+                    .tr(
+                        "切换已渲染页范围",
+                        "切換已渲染頁範圍",
+                        "表示ページ範囲を切替",
+                        "Switch rendered page range",
+                    )
+                    .to_string(),
+            ),
             dec_icon: IconToken::ChevronLeft,
             inc_icon: IconToken::ChevronRight,
             on_dec: EventTarget::plugin_with("batch", prev.to_string()),
@@ -317,11 +368,17 @@ fn build_pageflow_view(
         });
     }
 
-    push_pdf_status_and_inspector(&mut view, probe, meta, Some(total_pages));
+    push_pdf_status_and_inspector(&mut view, probe, meta, Some(total_pages), locale);
     view
 }
 
-fn build_metadata_overview(probe: &FileProbe, meta: &PdfMetadata, batch: usize) -> PluginView {
+fn build_metadata_overview(
+    probe: &FileProbe,
+    meta: &PdfMetadata,
+    batch: usize,
+    locale: glimpse_core::Locale,
+) -> PluginView {
+    let pages_unit = locale.tr("页", "頁", "ページ", "pages");
     let mut rows = vec![
         UiNode::Text {
             text: meta
@@ -339,10 +396,19 @@ fn build_metadata_overview(probe: &FileProbe, meta: &PdfMetadata, batch: usize) 
         UiNode::Text {
             text: format!(
                 "PDF {} · {} · {}",
-                meta.version.as_deref().unwrap_or("Document"),
+                meta.version.as_deref().unwrap_or(locale.tr(
+                    "文档",
+                    "文件",
+                    "ドキュメント",
+                    "Document"
+                )),
                 meta.page_count
-                    .map(|n| format!("{n} pages"))
-                    .unwrap_or_else(|| "Unknown page count".to_string()),
+                    .map(|n| format!("{n} {pages_unit}"))
+                    .unwrap_or_else(|| {
+                        locale
+                            .tr("未知页数", "未知頁數", "ページ数不明", "Unknown page count")
+                            .to_string()
+                    }),
                 format_bytes(probe.file_size),
             ),
             size: TextSize::Sm,
@@ -357,10 +423,22 @@ fn build_metadata_overview(probe: &FileProbe, meta: &PdfMetadata, batch: usize) 
     ];
 
     for (label, val) in [
-        ("Author", meta.author.as_deref()),
-        ("Subject", meta.subject.as_deref()),
-        ("Creator", meta.creator.as_deref()),
-        ("Producer", meta.producer.as_deref()),
+        (
+            locale.tr("作者", "作者", "作成者", "Author"),
+            meta.author.as_deref(),
+        ),
+        (
+            locale.tr("主题", "主旨", "件名", "Subject"),
+            meta.subject.as_deref(),
+        ),
+        (
+            locale.tr("创建工具", "建立工具", "作成ツール", "Creator"),
+            meta.creator.as_deref(),
+        ),
+        (
+            locale.tr("生成程序", "產生程式", "PDF 変換", "Producer"),
+            meta.producer.as_deref(),
+        ),
     ] {
         if let Some(v) = val {
             rows.push(UiNode::Text {
@@ -378,10 +456,22 @@ fn build_metadata_overview(probe: &FileProbe, meta: &PdfMetadata, batch: usize) 
 
     rows.push(UiNode::Text {
         text: if cfg!(any(target_os = "windows", target_os = "macos")) {
-            "OS-native page rendering unavailable for this PDF (it may be encrypted or damaged)."
+            locale
+                .tr(
+                    "无法通过系统原生引擎渲染此 PDF（可能已加密或文件损坏）。",
+                    "無法透過系統原生引擎渲染此 PDF（可能已加密或檔案損毀）。",
+                    "OS ネイティブエンジンでこの PDF を描画できません（暗号化または破損の可能性があります）。",
+                    "OS-native page rendering unavailable for this PDF (it may be encrypted or damaged).",
+                )
                 .to_string()
         } else {
-            "Built-in OS-native PDF page rendering uses Windows.Data.Pdf on Windows and CoreGraphics on macOS. Install an optional PDF plugin from Marketplace for Linux page rendering."
+            locale
+                .tr(
+                    "内置原生 PDF 渲染依赖 Windows.Data.Pdf（Windows）或 CoreGraphics（macOS）。在 Linux 上请从插件市场安装 PDF 插件以渲染页面。",
+                    "內建原生 PDF 渲染依賴 Windows.Data.Pdf（Windows）或 CoreGraphics（macOS）。在 Linux 上請從外掛市集安裝 PDF 外掛以渲染頁面。",
+                    "組み込み PDF 描画は Windows.Data.Pdf (Windows) / CoreGraphics (macOS) を使用します。Linux ではマーケットから PDF プラグインをインストールしてください。",
+                    "Built-in OS-native PDF page rendering uses Windows.Data.Pdf on Windows and CoreGraphics on macOS. Install an optional PDF plugin from Marketplace for Linux page rendering.",
+                )
                 .to_string()
         },
         size: TextSize::Sm,
@@ -407,7 +497,16 @@ fn build_metadata_overview(probe: &FileProbe, meta: &PdfMetadata, batch: usize) 
         children: vec![
             UiNode::Button {
                 id: "pdf-open-ext".to_string(),
-                label: Some("Open in Default App".to_string()),
+                label: Some(
+                    locale
+                        .tr(
+                            "用默认应用打开",
+                            "以預設應用開啟",
+                            "既定のアプリで開く",
+                            "Open in Default App",
+                        )
+                        .to_string(),
+                ),
                 icon: Some(IconToken::ExternalLink),
                 tooltip: None,
                 primary: true,
@@ -421,7 +520,16 @@ fn build_metadata_overview(probe: &FileProbe, meta: &PdfMetadata, batch: usize) 
             },
             UiNode::Button {
                 id: "pdf-find-plugin".to_string(),
-                label: Some("Find PDF Plugin".to_string()),
+                label: Some(
+                    locale
+                        .tr(
+                            "查找 PDF 插件",
+                            "尋找 PDF 外掛",
+                            "PDF プラグインを探す",
+                            "Find PDF Plugin",
+                        )
+                        .to_string(),
+                ),
                 icon: Some(IconToken::Package),
                 tooltip: None,
                 primary: false,
@@ -466,7 +574,7 @@ fn build_metadata_overview(probe: &FileProbe, meta: &PdfMetadata, batch: usize) 
     view.title_icon = Some(IconToken::FileText);
     view.subtitle = Some(format!("PDF · {}", format_bytes(probe.file_size)));
     view.session_state = serde_json::to_string(&PdfSession { batch }).ok();
-    push_pdf_status_and_inspector(&mut view, probe, meta, meta.page_count);
+    push_pdf_status_and_inspector(&mut view, probe, meta, meta.page_count, locale);
     view
 }
 
@@ -475,10 +583,13 @@ fn push_pdf_status_and_inspector(
     probe: &FileProbe,
     meta: &PdfMetadata,
     page_count: Option<usize>,
+    locale: glimpse_core::Locale,
 ) {
     if let Some(n) = page_count {
-        view.status_items
-            .push(StatusItem::left("pdf-pages-count", format!("{n} pages")));
+        view.status_items.push(StatusItem::left(
+            "pdf-pages-count",
+            format!("{n} {}", locale.tr("页", "頁", "ページ", "pages")),
+        ));
     }
     if let Some(ver) = &meta.version {
         view.status_items
@@ -487,7 +598,10 @@ fn push_pdf_status_and_inspector(
 
     let mut fields = vec![InspectorField::kv("Size", format_bytes(probe.file_size))];
     if let Some(v) = &meta.version {
-        fields.push(InspectorField::kv("PDF Version", v.clone()));
+        fields.push(InspectorField::kv(
+            locale.tr("PDF 版本", "PDF 版本", "PDF バージョン", "PDF Version"),
+            v.clone(),
+        ));
     }
     if let Some(n) = page_count {
         fields.push(InspectorField::kv("Pages", n.to_string()));
@@ -496,20 +610,34 @@ fn push_pdf_status_and_inspector(
         fields.push(InspectorField::copyable("Title", t.clone()));
     }
     if let Some(a) = &meta.author {
-        fields.push(InspectorField::kv("Author", a.clone()));
+        fields.push(InspectorField::kv(
+            locale.tr("作者", "作者", "作成者", "Author"),
+            a.clone(),
+        ));
     }
     if let Some(s) = &meta.subject {
-        fields.push(InspectorField::kv("Subject", s.clone()));
+        fields.push(InspectorField::kv(
+            locale.tr("主题", "主旨", "件名", "Subject"),
+            s.clone(),
+        ));
     }
     if let Some(c) = &meta.creator {
-        fields.push(InspectorField::kv("Creator", c.clone()));
+        fields.push(InspectorField::kv(
+            locale.tr("创建工具", "建立工具", "作成ツール", "Creator"),
+            c.clone(),
+        ));
     }
     if let Some(p) = &meta.producer {
-        fields.push(InspectorField::kv("Producer", p.clone()));
+        fields.push(InspectorField::kv(
+            locale.tr("生成程序", "產生程式", "PDF 変換", "Producer"),
+            p.clone(),
+        ));
     }
     view.inspector_sections.push(InspectorSection {
         id: "pdf-info".to_string(),
-        title: "PDF Document".to_string(),
+        title: locale
+            .tr("PDF 文档", "PDF 文件", "PDF ドキュメント", "PDF Document")
+            .to_string(),
         priority: 20,
         fields,
     });

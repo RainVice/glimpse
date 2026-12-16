@@ -534,7 +534,9 @@ impl WorkerClient {
             // Tier 1: Zero-IPC in-process handling (`.glimpseplugin`, built-in formats, or Hex fallback).
             let cancel = CancelToken::new();
             let view_res = if is_plugin_pkg {
-                glimpse_plugin::build_plugin_package_view(&probe, &cancel)
+                let locale = glimpse_core::Locale::from_tag(&context.locale)
+                    .unwrap_or(glimpse_core::Locale::En);
+                glimpse_plugin::build_plugin_package_view(&probe, locale, &cancel)
             } else if glimpse_builtin::can_handle(&probe) {
                 let ext_hl_cb = |req: &HighlightRequest| self.call_external_highlight(req, context);
                 let ext_hl =

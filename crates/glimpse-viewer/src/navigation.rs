@@ -91,7 +91,7 @@ impl GlimpseViewer {
             .view_for(target)
             .and_then(|v| crate::viewer_ops::find_primary_interactive_media(&v.body));
         if let Some(media_id) = primary_media_id {
-            let (w, h) = self.media_dims_for(target, &media_id);
+            let (w, h) = self.effective_media_dims_for(target, &media_id);
             let surf = self.active_surface_mut();
             if let Some(stage) = surf.media_stages.get_mut(&media_id) {
                 if direction == 0 {
@@ -101,6 +101,17 @@ impl GlimpseViewer {
                 }
             }
             cx.notify();
+            return;
+        }
+
+        // If an interactive WebFrame (e.g. browser-rendered SVG) is visible, forward zoom shortcuts.
+        if self.webview.is_visible() {
+            let script = if direction == 0 {
+                "window.__glimpseReset&&window.__glimpseReset()".to_string()
+            } else {
+                format!("window.__glimpseZoom&&window.__glimpseZoom({direction})")
+            };
+            self.webview.eval_script(&script);
             return;
         }
 

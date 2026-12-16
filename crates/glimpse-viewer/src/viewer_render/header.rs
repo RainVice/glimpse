@@ -108,7 +108,11 @@ impl GlimpseViewer {
                     .with_variant(active_toggle_variant(is_open, cx))
                     .compact()
                     .icon(LucideIcon::PanelLeft)
-                    .tooltip(sb.title.clone().unwrap_or_else(|| "Sidebar".to_string()))
+                    .tooltip(
+                        sb.title
+                            .clone()
+                            .unwrap_or_else(|| s.tip_sidebar.to_string()),
+                    )
                     .on_click(cx.listener(move |this, _, _, cx| {
                         let surf = this.active_surface_mut();
                         surf.sidebar_open = Some(!is_open);
@@ -448,7 +452,7 @@ impl GlimpseViewer {
                         let text = label
                             .as_deref()
                             .or(tooltip.as_deref())
-                            .unwrap_or("Action")
+                            .unwrap_or(self.locale.strings().fallback_action)
                             .to_string();
                         entries.push(OverflowMenuEntry {
                             item: NativeMenuItem::action_with_enabled(

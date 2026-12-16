@@ -112,7 +112,7 @@ pub fn open(
     let probe = FileProbe::from_path(path)?;
     match classify(&probe) {
         Some(BuiltinKind::Folder) => folder::open(&probe, ctx, cancel),
-        Some(BuiltinKind::Image) => image::open(&probe, ctx, cancel),
+        Some(BuiltinKind::Image) => image::open(&probe, ctx, cancel, external_hl),
         Some(BuiltinKind::Markdown) => markdown::open(&probe, ctx, cancel, external_hl),
         Some(BuiltinKind::Html) => html::open(&probe, ctx, cancel, external_hl),
         Some(BuiltinKind::Font) => font::open(&probe, ctx),
@@ -140,7 +140,15 @@ pub fn dispatch(
         folder::PLUGIN_ID => {
             folder::dispatch(&probe, session_state, event_id, payload, ctx, cancel)
         }
-        image::PLUGIN_ID => image::dispatch(&probe, session_state, event_id, payload, ctx, cancel),
+        image::PLUGIN_ID => image::dispatch(
+            &probe,
+            session_state,
+            event_id,
+            payload,
+            ctx,
+            cancel,
+            external_hl,
+        ),
         markdown::PLUGIN_ID => markdown::dispatch(
             &probe,
             session_state,
@@ -159,7 +167,7 @@ pub fn dispatch(
             cancel,
             external_hl,
         ),
-        font::PLUGIN_ID => font::dispatch(&probe, session_state, event_id, payload),
+        font::PLUGIN_ID => font::dispatch(&probe, session_state, event_id, payload, ctx),
         archive::PLUGIN_ID => {
             archive::dispatch(&probe, session_state, event_id, payload, ctx, cancel)
         }
@@ -175,6 +183,12 @@ pub fn dispatch(
         pdf::PLUGIN_ID => pdf::dispatch(&probe, session_state, event_id, payload, ctx, cancel),
         _ => bail!("unknown built-in handler: {plugin_id}"),
     }
+}
+
+/// Resolves the active host [`glimpse_core::Locale`] from a [`RenderContext`].
+#[inline]
+pub(crate) fn locale_of(ctx: &RenderContext) -> glimpse_core::Locale {
+    glimpse_core::Locale::from_tag(&ctx.locale).unwrap_or(glimpse_core::Locale::En)
 }
 
 /// Highlights a [`HighlightRequest`] in-process using the built-in 30-language pure-Rust lexer.
@@ -349,6 +363,56 @@ mod tests {
         .unwrap();
         let pdf_view = open(&pdf_path, &ctx, &cancel, None).unwrap();
         assert_eq!(pdf_view.plugin_id, pdf::PLUGIN_ID);
+
+        // 9. Verify zh-CN i18n + SVG Preview/Source toggle & WebFrame zoom stepper
+        let zh_ctx = RenderContext::new("zh-CN", true);
+        let svg_zh = open(&svg_path, &zh_ctx, &cancel, None).unwrap();
+        assert!(svg_zh.header_items.iter().any(|it| matches!(
+            it,
+            glimpse_core::HeaderItem::Stepper { label, .. } if label == "适应"
+        )));
+        let svg_src = dispatch(
+            image::PLUGIN_ID,
+            &svg_path,
+            svg_zh.session_state.as_deref(),
+            "svg_mode",
+            Some("source"),
+            &zh_ctx,
+            &cancel,
+            None,
+        )
+        .unwrap();
+        match svg_src {
+            BuiltinDispatchOutcome::View(v) => {
+                assert!(matches!(v.body, glimpse_core::UiNode::VirtualText { .. }))
+            }
+            _ => panic!("expected SVG source VirtualText view"),
+        }
+
+        let anim_svg_path = dir.join("animated.svg");
+        std::fs::write(
+            &anim_svg_path,
+            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48"><circle cx="24" cy="24" r="10"><animate attributeName="r" from="10" to="20" dur="1s"/></circle></svg>"#,
+        )
+        .unwrap();
+        let anim_view = open(&anim_svg_path, &zh_ctx, &cancel, None).unwrap();
+        assert!(matches!(
+            anim_view.body,
+            glimpse_core::UiNode::WebFrame { .. }
+        ));
+        assert!(anim_view.header_items.iter().any(|it| matches!(
+            it,
+            glimpse_core::HeaderItem::Stepper { label, .. } if label == "适应"
+        )));
+
+        let folder_zh = open(&dir, &zh_ctx, &cancel, None).unwrap();
+        assert_eq!(
+            folder_zh
+                .inspector_sections
+                .first()
+                .map(|s| s.title.as_str()),
+            Some("文件夹")
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

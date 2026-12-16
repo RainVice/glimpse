@@ -78,15 +78,16 @@ fn render_with_session(
     if cancel.is_cancelled() {
         bail!("html preview cancelled");
     }
+    let locale = crate::locale_of(ctx);
     let ext = probe
         .extension
         .as_deref()
         .unwrap_or("")
         .to_ascii_lowercase();
     match ext.as_str() {
-        "lnk" => render_lnk(probe),
-        "url" | "webloc" => render_url_shortcut(probe, &ext),
-        _ => render_html(probe, session, ctx, external_hl),
+        "lnk" => render_lnk(probe, locale),
+        "url" | "webloc" => render_url_shortcut(probe, &ext, locale),
+        _ => render_html(probe, session, ctx, locale, external_hl),
     }
 }
 
@@ -94,6 +95,7 @@ fn render_html(
     probe: &FileProbe,
     session: &HtmlSession,
     ctx: &RenderContext,
+    locale: glimpse_core::Locale,
     external_hl: Option<ExternalHighlightFn<'_>>,
 ) -> Result<PluginView> {
     let (bytes, truncated) = read_bounded(&probe.path, MAX_HTML_BYTES)?;
@@ -149,15 +151,35 @@ fn render_html(
             SegmentOption {
                 value: "source".to_string(),
                 icon: Some(IconToken::Code),
-                label: "Source".to_string(),
-                tooltip: Some("Instant native GPUI syntax-highlighted source (0 WebView)".into()),
+                label: locale.tr("源码", "原始碼", "ソース", "Source").to_string(),
+                tooltip: Some(
+                    locale
+                        .tr(
+                            "原生语法高亮源码视图（零 WebView 瞬开）",
+                            "原生語法高亮原始碼檢視（零 WebView 瞬開）",
+                            "ネイティブ構文ハイライト表示（WebView なし）",
+                            "Instant native GPUI syntax-highlighted source (0 WebView)",
+                        )
+                        .into(),
+                ),
                 action: EventTarget::plugin_with("mode", "source"),
             },
             SegmentOption {
                 value: "webview".to_string(),
                 icon: Some(IconToken::Globe),
-                label: "WebView".to_string(),
-                tooltip: Some("Render page inside embedded browser WebView".into()),
+                label: locale
+                    .tr("网页预览", "網頁預覽", "Web プレビュー", "WebView")
+                    .to_string(),
+                tooltip: Some(
+                    locale
+                        .tr(
+                            "使用系统内嵌浏览器渲染网页",
+                            "使用系統內嵌瀏覽器渲染網頁",
+                            "組み込みブラウザでページを表示",
+                            "Render page inside embedded browser WebView",
+                        )
+                        .into(),
+                ),
                 action: EventTarget::plugin_with("mode", "webview"),
             },
         ],
@@ -166,33 +188,60 @@ fn render_html(
     if !session.webview {
         view.default_copy = Some(DefaultCopy::Text {
             text: decoded,
-            toast: Some("Copied HTML source".to_string()),
+            toast: Some(
+                locale
+                    .tr(
+                        "已复制 HTML 源码",
+                        "已複製 HTML 原始碼",
+                        "HTML ソースをコピーしました",
+                        "Copied HTML source",
+                    )
+                    .to_string(),
+            ),
         });
     }
 
     view.status_items.push(StatusItem::left(
         "html-lines",
-        format!("{line_count} lines"),
+        format!("{line_count} {}", locale.tr("行", "行", "行", "lines")),
     ));
     view.status_items
         .push(StatusItem::right("html-enc", encoding_name));
     if truncated {
-        let mut s = StatusItem::right(
-            "html-trunc",
-            format!("Truncated at {}", format_bytes(MAX_HTML_BYTES as u64)),
-        );
+        let cap_str = format_bytes(MAX_HTML_BYTES as u64);
+        let trunc_msg = match locale {
+            glimpse_core::Locale::ZhCn => format!("已截断（上限 {cap_str}）"),
+            glimpse_core::Locale::ZhTw => format!("已截斷（上限 {cap_str}）"),
+            glimpse_core::Locale::Ja => format!("省略あり（上限 {cap_str}）"),
+            glimpse_core::Locale::En => format!("Truncated at {cap_str}"),
+        };
+        let mut s = StatusItem::right("html-trunc", trunc_msg);
         s.tone = UiTone::Warning;
         view.status_items.push(s);
     }
 
     let mut fields = vec![
-        InspectorField::kv("Format", "HTML Document"),
+        InspectorField::kv(
+            "Format",
+            locale.tr(
+                "HTML 文档",
+                "HTML 文件",
+                "HTML ドキュメント",
+                "HTML Document",
+            ),
+        ),
         InspectorField::kv("Encoding", encoding_name),
         InspectorField::kv("Lines", line_count.to_string()),
         InspectorField::kv("Size", format_bytes(probe.file_size)),
     ];
     if let Some(title) = page_title {
-        fields.insert(0, InspectorField::copyable("Page Title", title));
+        fields.insert(
+            0,
+            InspectorField::copyable(
+                locale.tr("网页标题", "網頁標題", "ページタイトル", "Page Title"),
+                title,
+            ),
+        );
     }
     view.inspector_sections.push(InspectorSection {
         id: "html-info".to_string(),
@@ -219,7 +268,11 @@ fn extract_html_title(html: &str) -> Option<String> {
     }
 }
 
-fn render_url_shortcut(probe: &FileProbe, ext: &str) -> Result<PluginView> {
+fn render_url_shortcut(
+    probe: &FileProbe,
+    ext: &str,
+    locale: glimpse_core::Locale,
+) -> Result<PluginView> {
     let (bytes, _) = read_bounded(&probe.path, MAX_URL_BYTES)?;
     let url = if ext == "webloc" {
         parse_webloc_url(&bytes).unwrap_or_default()
@@ -235,17 +288,37 @@ fn render_url_shortcut(probe: &FileProbe, ext: &str) -> Result<PluginView> {
             wait_ipc_ready: false,
         }
     } else {
-        UiNode::muted_text("No valid URL found in internet shortcut.")
+        UiNode::muted_text(locale.tr(
+            "网络快捷方式中未找到有效链接。",
+            "網路捷徑中未找到有效連結。",
+            "インターネットショートカットに有効な URL が見つかりません。",
+            "No valid URL found in internet shortcut.",
+        ))
     };
 
+    let shortcut_lbl = locale.tr(
+        "网络快捷方式",
+        "網路捷徑",
+        "インターネットショートカット",
+        "Internet Shortcut",
+    );
     let mut view = PluginView::new(PLUGIN_ID, probe.file_name.clone(), body);
     view.title_icon = Some(IconToken::Globe);
-    view.subtitle = Some("Internet Shortcut".to_string());
+    view.subtitle = Some(shortcut_lbl.to_string());
     if !url.is_empty() {
         view.header_items.push(HeaderItem::Button {
             id: "open-browser".to_string(),
             icon: Some(IconToken::ExternalLink),
-            label: Some("Open in Browser".to_string()),
+            label: Some(
+                locale
+                    .tr(
+                        "在浏览器中打开",
+                        "在瀏覽器中開啟",
+                        "ブラウザで開く",
+                        "Open in Browser",
+                    )
+                    .to_string(),
+            ),
             tooltip: Some(url.clone()),
             active: false,
             primary: true,
@@ -255,12 +328,21 @@ fn render_url_shortcut(probe: &FileProbe, ext: &str) -> Result<PluginView> {
         });
         view.default_copy = Some(DefaultCopy::Text {
             text: url.clone(),
-            toast: Some("Copied URL".to_string()),
+            toast: Some(
+                locale
+                    .tr(
+                        "已复制链接",
+                        "已複製連結",
+                        "URL をコピーしました",
+                        "Copied URL",
+                    )
+                    .to_string(),
+            ),
         });
     }
     view.inspector_sections.push(InspectorSection {
         id: "url-info".to_string(),
-        title: "Internet Shortcut".to_string(),
+        title: shortcut_lbl.to_string(),
         priority: 20,
         fields: vec![
             InspectorField::copyable("URL", url),
@@ -315,23 +397,41 @@ fn parse_webloc_url(bytes: &[u8]) -> Option<String> {
     None
 }
 
-fn render_lnk(probe: &FileProbe) -> Result<PluginView> {
+fn render_lnk(probe: &FileProbe, locale: glimpse_core::Locale) -> Result<PluginView> {
     let (bytes, _) = read_bounded(&probe.path, MAX_LNK_BYTES)?;
+    let win_shortcut_lbl = locale.tr(
+        "Windows 快捷方式",
+        "Windows 捷徑",
+        "Windows ショートカット",
+        "Windows Shortcut",
+    );
     if let Some(target_path) = parse_lnk_target(&bytes, probe.path.parent()) {
+        let redirect_msg = match locale {
+            glimpse_core::Locale::ZhCn => format!("正在跳转到 {target_path}…"),
+            glimpse_core::Locale::ZhTw => format!("正在跳轉到 {target_path}…"),
+            glimpse_core::Locale::Ja => format!("{target_path} へリダイレクト中…"),
+            glimpse_core::Locale::En => format!("Redirecting to {target_path}…"),
+        };
         let mut view = PluginView::new(
             PLUGIN_ID,
             probe.file_name.clone(),
-            UiNode::muted_text(format!("Redirecting to {target_path}…")),
+            UiNode::muted_text(redirect_msg),
         );
         view.title_icon = Some(IconToken::ExternalLink);
-        view.subtitle = Some(format!("Shortcut → {target_path}"));
+        view.subtitle = Some(format!(
+            "{} → {target_path}",
+            locale.tr("快捷方式", "捷徑", "ショートカット", "Shortcut")
+        ));
         view.redirect_path = Some(PathBuf::from(&target_path));
         view.inspector_sections.push(InspectorSection {
             id: "lnk-info".to_string(),
-            title: "Windows Shortcut".to_string(),
+            title: win_shortcut_lbl.to_string(),
             priority: 20,
             fields: vec![
-                InspectorField::copyable("Target", target_path),
+                InspectorField::copyable(
+                    locale.tr("目标", "目標", "リンク先", "Target"),
+                    target_path,
+                ),
                 InspectorField::kv("Size", format_bytes(probe.file_size)),
             ],
         });
@@ -372,7 +472,14 @@ fn render_lnk(probe: &FileProbe) -> Result<PluginView> {
                     truncate: true,
                 },
                 UiNode::Text {
-                    text: "Unable to resolve local shortcut target.".to_string(),
+                    text: locale
+                        .tr(
+                            "无法解析本地快捷方式目标。",
+                            "無法解析本機捷徑目標。",
+                            "ローカルショートカットのリンク先を解決できませんでした。",
+                            "Unable to resolve local shortcut target.",
+                        )
+                        .to_string(),
                     size: TextSize::Sm,
                     weight: TextWeight::Normal,
                     tone: UiTone::Muted,
@@ -387,7 +494,7 @@ fn render_lnk(probe: &FileProbe) -> Result<PluginView> {
     let mut view = PluginView::new(PLUGIN_ID, probe.file_name.clone(), body);
     view.title_icon = Some(IconToken::ExternalLink);
     view.subtitle = Some(format!(
-        "Windows Shortcut · {}",
+        "{win_shortcut_lbl} · {}",
         format_bytes(probe.file_size)
     ));
     Ok(view)

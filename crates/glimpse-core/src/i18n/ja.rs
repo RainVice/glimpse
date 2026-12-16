@@ -263,4 +263,13 @@ pub(super) const JA: Strings = Strings {
     tip_save: "名前を付けて保存…",
     lightbox_default_title: "画像・図表プレビュー",
     toast_max_nested_depth: "ネストプレビューの最大階層に達しました",
+    tip_sidebar: "サイドバー",
+    fallback_action: "アクション",
+    loading_image: "画像を読み込み中…",
+    empty_items: "項目がありません",
+    empty_pages: "表示できるページがありません",
+    native_surface_unavailable: "ネイティブサーフェスを利用できません",
+    fallback_folder_hint: "フォルダプレビュープラグインをインストールしてディレクトリツリーを表示します。",
+    fallback_folder_subtitle: "フォルダ",
+    fallback_binary_subtitle: "バイナリ / 不明な形式",
 };

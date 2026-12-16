@@ -305,6 +305,7 @@ fn render_text(
     cancel: &CancelToken,
     external_hl: Option<ExternalHighlightFn<'_>>,
 ) -> Result<PluginView> {
+    let locale = crate::locale_of(ctx);
     let (bytes, truncated) = read_bounded(&probe.path, MAX_TEXT_BYTES)?;
     if cancel.is_cancelled() {
         anyhow::bail!("cancelled");
@@ -321,6 +322,7 @@ fn render_text(
             truncated,
             ext == "tsv",
             session,
+            locale,
         );
     }
 
@@ -329,16 +331,29 @@ fn render_text(
     let display_text = if ext == "json" && !truncated {
         match serde_json::from_str::<serde_json::Value>(&raw_text) {
             Ok(val) => {
+                let valid_lbl = locale
+                    .tr("JSON 有效", "JSON 有效", "有効な JSON", "Valid JSON")
+                    .to_string();
                 if session.mode == "raw" {
-                    extra_status = Some(("Valid JSON".into(), UiTone::Default));
+                    extra_status = Some((valid_lbl, UiTone::Default));
                     serde_json::to_string(&val).unwrap_or_else(|_| raw_text.clone())
                 } else {
-                    extra_status = Some(("Valid JSON".into(), UiTone::Accent));
+                    extra_status = Some((valid_lbl, UiTone::Accent));
                     serde_json::to_string_pretty(&val).unwrap_or_else(|_| raw_text.clone())
                 }
             }
             Err(_) => {
-                extra_status = Some(("Invalid JSON".into(), UiTone::Warning));
+                extra_status = Some((
+                    locale
+                        .tr(
+                            "JSON 格式无效",
+                            "JSON 格式無效",
+                            "無効な JSON",
+                            "Invalid JSON",
+                        )
+                        .to_string(),
+                    UiTone::Warning,
+                ));
                 raw_text.clone()
             }
         }
@@ -394,14 +409,14 @@ fn render_text(
             options: vec![
                 SegmentOption {
                     value: "pretty".into(),
-                    label: "Pretty".into(),
+                    label: locale.tr("格式化", "格式化", "整形", "Pretty").into(),
                     icon: Some(IconToken::Sparkles),
                     tooltip: None,
                     action: EventTarget::plugin_with("set_mode", "pretty"),
                 },
                 SegmentOption {
                     value: "raw".into(),
-                    label: "Compact".into(),
+                    label: locale.tr("压缩", "壓縮", "圧縮", "Compact").into(),
                     icon: Some(IconToken::Code),
                     tooltip: None,
                     action: EventTarget::plugin_with("set_mode", "raw"),
@@ -415,14 +430,14 @@ fn render_text(
             options: vec![
                 SegmentOption {
                     value: "table".into(),
-                    label: "Table".into(),
+                    label: locale.tr("表格", "表格", "テーブル", "Table").into(),
                     icon: Some(IconToken::Table),
                     tooltip: None,
                     action: EventTarget::plugin_with("set_mode", "table"),
                 },
                 SegmentOption {
                     value: "source".into(),
-                    label: "Source".into(),
+                    label: locale.tr("源码", "原始碼", "ソース", "Source").into(),
                     icon: Some(IconToken::Code),
                     tooltip: None,
                     action: EventTarget::plugin_with("set_mode", "source"),
@@ -434,14 +449,14 @@ fn render_text(
     view.header_items.push(HeaderItem::icon_btn(
         "vt-wrap",
         IconToken::TextWrap,
-        "Word Wrap",
+        locale.tr("自动换行", "自動換行", "折り返し", "Word Wrap"),
         false,
         EventTarget::host(HostEffect::ToggleWordWrap),
     ));
     view.header_items.push(HeaderItem::icon_btn(
         "vt-minimap",
         IconToken::Map,
-        "Minimap",
+        locale.tr("代码缩略图", "程式碼縮圖", "ミニマップ", "Minimap"),
         false,
         EventTarget::host(HostEffect::ToggleMinimap),
     ));
@@ -458,10 +473,14 @@ fn render_text(
         view.status_items.push(st);
     }
     if truncated {
-        let mut st = StatusItem::left(
-            "trunc",
-            format!("First {} shown", format_bytes(MAX_TEXT_BYTES as u64)),
-        );
+        let cap_str = format_bytes(MAX_TEXT_BYTES as u64);
+        let trunc_msg = match locale {
+            glimpse_core::Locale::ZhCn => format!("仅显示前 {cap_str}"),
+            glimpse_core::Locale::ZhTw => format!("僅顯示前 {cap_str}"),
+            glimpse_core::Locale::Ja => format!("先頭 {cap_str} のみ表示"),
+            glimpse_core::Locale::En => format!("First {cap_str} shown"),
+        };
+        let mut st = StatusItem::left("trunc", trunc_msg);
         st.tone = UiTone::Warning;
         view.status_items.push(st);
     }
@@ -471,11 +490,14 @@ fn render_text(
         InspectorField::kv("Lines", line_count.to_string()),
     ];
     if let Some(lang) = hl.detected_language {
-        fields.push(InspectorField::kv("Language", lang));
+        fields.push(InspectorField::kv(
+            locale.tr("语言", "語言", "言語", "Language"),
+            lang,
+        ));
     }
     view.inspector_sections.push(InspectorSection {
         id: "builtin.text.info".into(),
-        title: "Document".into(),
+        title: locale.tr("文档", "文件", "ドキュメント", "Document").into(),
         priority: 10,
         fields,
     });
@@ -490,6 +512,7 @@ fn render_delimited_table(
     truncated: bool,
     is_tsv: bool,
     session: &TextSession,
+    locale: glimpse_core::Locale,
 ) -> Result<PluginView> {
     let delim = if is_tsv { '\t' } else { ',' };
     let mut parsed_rows: Vec<Vec<String>> = Vec::new();
@@ -510,13 +533,14 @@ fn render_delimited_table(
         .max(parsed_rows.iter().map(Vec::len).max().unwrap_or(0))
         .max(1);
 
+    let col_prefix = locale.tr("列", "欄", "列", "Col");
     let columns: Vec<GridColumn> = (0..col_count)
         .map(|i| {
             let label = header_cells
                 .get(i)
                 .filter(|s| !s.trim().is_empty())
                 .cloned()
-                .unwrap_or_else(|| format!("Col {}", i + 1));
+                .unwrap_or_else(|| format!("{col_prefix} {}", i + 1));
             GridColumn {
                 id: i.to_string(),
                 label,
@@ -571,13 +595,19 @@ fn render_delimited_table(
         striped: true,
         compact: true,
         show_header: true,
-        empty_message: Some("Empty table".into()),
+        empty_message: Some(
+            locale
+                .tr("空表格", "空表格", "空のテーブル", "Empty table")
+                .into(),
+        ),
         on_sort: Some(EventTarget::plugin("sort_col")),
     };
 
+    let rows_unit = locale.tr("行", "列", "行", "rows");
+    let cols_unit = locale.tr("列", "欄", "列", "cols");
     let mut view = PluginView::new(PLUGIN_ID, &probe.file_name, body);
     view.title_icon = Some(IconToken::Table);
-    view.subtitle = Some(format!("{row_count} rows · {col_count} cols"));
+    view.subtitle = Some(format!("{row_count} {rows_unit} · {col_count} {cols_unit}"));
     view.session_state = serde_json::to_string(session).ok();
     view.default_copy = Some(DefaultCopy::Text {
         text: text.to_string(),
@@ -589,14 +619,14 @@ fn render_delimited_table(
         options: vec![
             SegmentOption {
                 value: "table".into(),
-                label: "Table".into(),
+                label: locale.tr("表格", "表格", "テーブル", "Table").into(),
                 icon: Some(IconToken::Table),
                 tooltip: None,
                 action: EventTarget::plugin_with("set_mode", "table"),
             },
             SegmentOption {
                 value: "source".into(),
-                label: "Source".into(),
+                label: locale.tr("源码", "原始碼", "ソース", "Source").into(),
                 icon: Some(IconToken::Code),
                 tooltip: None,
                 action: EventTarget::plugin_with("set_mode", "source"),
@@ -605,11 +635,14 @@ fn render_delimited_table(
     });
     view.status_items.push(StatusItem::left(
         "csv-stats",
-        format!("{row_count} rows × {col_count} cols"),
+        format!("{row_count} {rows_unit} × {col_count} {cols_unit}"),
     ));
     view.status_items.push(StatusItem::right("enc", encoding));
     if truncated {
-        let mut st = StatusItem::left("trunc", "Truncated");
+        let mut st = StatusItem::left(
+            "trunc",
+            locale.tr("已截断", "已截斷", "省略あり", "Truncated"),
+        );
         st.tone = UiTone::Warning;
         view.status_items.push(st);
     }

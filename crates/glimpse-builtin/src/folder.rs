@@ -96,9 +96,10 @@ fn read_git_branch(dir: &Path) -> Option<String> {
 fn render_folder(
     probe: &FileProbe,
     session: &FolderSession,
-    _ctx: &RenderContext,
+    ctx: &RenderContext,
     cancel: &CancelToken,
 ) -> Result<PluginView> {
+    let locale = crate::locale_of(ctx);
     let mut entries = Vec::new();
     let mut total_size = 0u64;
     let mut dir_count = 0usize;
@@ -164,7 +165,7 @@ fn render_folder(
     let columns = vec![
         GridColumn {
             id: "0".into(),
-            label: "Name".into(),
+            label: locale.tr("名称", "名稱", "名前", "Name").into(),
             width_weight: 3.0,
             min_width: 160.0,
             max_width: None,
@@ -173,7 +174,7 @@ fn render_folder(
         },
         GridColumn {
             id: "1".into(),
-            label: "Size".into(),
+            label: locale.tr("大小", "大小", "サイズ", "Size").into(),
             width_weight: 0.9,
             min_width: 72.0,
             max_width: Some(120.0),
@@ -182,7 +183,9 @@ fn render_folder(
         },
         GridColumn {
             id: "2".into(),
-            label: "Modified".into(),
+            label: locale
+                .tr("修改时间", "修改時間", "更新日時", "Modified")
+                .into(),
             width_weight: 1.3,
             min_width: 110.0,
             max_width: Some(180.0),
@@ -274,7 +277,14 @@ fn render_folder(
         children: vec![UiNode::Input {
             id: "folder-filter".into(),
             value: session.filter.clone(),
-            placeholder: "Filter files…".into(),
+            placeholder: locale
+                .tr(
+                    "筛选文件…",
+                    "篩選檔案…",
+                    "ファイルを絞り込み…",
+                    "Filter files…",
+                )
+                .into(),
             on_change: Some(EventTarget::plugin("filter")),
             on_submit: None,
         }],
@@ -302,7 +312,16 @@ fn render_folder(
                 striped: false,
                 compact: true,
                 show_header: true,
-                empty_message: Some("Folder is empty".into()),
+                empty_message: Some(
+                    locale
+                        .tr(
+                            "文件夹为空",
+                            "資料夾為空",
+                            "フォルダは空です",
+                            "Folder is empty",
+                        )
+                        .into(),
+                ),
                 on_sort: Some(EventTarget::plugin("sort")),
             },
         ],
@@ -332,8 +351,10 @@ fn render_folder(
 
     let mut view = PluginView::new(PLUGIN_ID, &probe.file_name, body);
     view.title_icon = Some(IconToken::FolderOpen);
+    let folders_unit = locale.tr("个文件夹", "個資料夾", "フォルダ", "folders");
+    let files_unit = locale.tr("个文件", "個檔案", "ファイル", "files");
     view.subtitle = Some(format!(
-        "{dir_count} folders · {file_count} files · {}",
+        "{dir_count} {folders_unit} · {file_count} {files_unit} · {}",
         format_bytes(total_size)
     ));
     view.session_state = serde_json::to_string(session).ok();
@@ -347,21 +368,26 @@ fn render_folder(
     view.header_items.push(HeaderItem::icon_btn(
         "folder-hidden",
         IconToken::Eye,
-        "Toggle Hidden Files",
+        locale.tr(
+            "显示/隐藏隐藏文件",
+            "顯示/隱藏隱藏檔案",
+            "隠しファイルの表示切替",
+            "Toggle Hidden Files",
+        ),
         session.show_hidden,
         EventTarget::plugin("toggle_hidden"),
     ));
 
     view.status_items.push(StatusItem::left(
         "folder-counts",
-        format!("{dir_count} folders, {file_count} files"),
+        format!("{dir_count} {folders_unit} · {file_count} {files_unit}"),
     ));
     view.status_items
         .push(StatusItem::right("folder-size", format_bytes(total_size)));
 
     view.inspector_sections.push(InspectorSection {
         id: "builtin.folder.info".into(),
-        title: "Folder".into(),
+        title: locale.tr("文件夹", "資料夾", "フォルダ", "Folder").into(),
         priority: 10,
         fields: vec![
             InspectorField::kv("Folders", dir_count.to_string()),

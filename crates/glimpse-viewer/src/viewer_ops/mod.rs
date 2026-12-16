@@ -153,8 +153,8 @@ impl GlimpseViewer {
                 }
             }
             LightboxMedia::Svg { rendered, .. } => {
-                if let Some((render_img, _)) = rendered {
-                    let _ = window.drop_image(render_img);
+                if let Some(slice) = rendered {
+                    let _ = window.drop_image(slice.image);
                 }
             }
             LightboxMedia::Animated { anim, .. } => {
@@ -180,8 +180,8 @@ impl GlimpseViewer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        for (_, (render_img, _)) in surface.rendered_svgs.drain() {
-            let _ = window.drop_image(render_img);
+        for (_, slice) in surface.rendered_svgs.drain() {
+            let _ = window.drop_image(slice.image);
         }
         for (_, (render_img, _)) in surface.transformed_rasters.drain() {
             let _ = window.drop_image(render_img);
@@ -304,6 +304,16 @@ impl GlimpseViewer {
             return (w.unwrap_or(800).max(1), h.unwrap_or(600).max(1));
         }
         (800, 600)
+    }
+
+    /// Returns media dimensions adjusted for active 90°/270° rotation so zoom math stays accurate.
+    pub fn effective_media_dims_for(&self, target: SurfaceTarget, media_id: &str) -> (u32, u32) {
+        let (w, h) = self.media_dims_for(target, media_id);
+        let swaps = self
+            .surface_opt(target)
+            .and_then(|sf| sf.media_transforms.get(media_id))
+            .is_some_and(|tf| tf.swaps_axes());
+        if swaps { (h, w) } else { (w, h) }
     }
 
     /// Continues any active Lightbox or `MediaStage` pan drag at window level so pointer motion

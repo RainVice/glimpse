@@ -83,6 +83,23 @@ impl Locale {
         }
     }
 
+    /// Concise 4-locale selector (`zh-CN`, `zh-TW`, `ja`, `en`).
+    #[inline]
+    pub const fn tr(
+        self,
+        zh_cn: &'static str,
+        zh_tw: &'static str,
+        ja: &'static str,
+        en: &'static str,
+    ) -> &'static str {
+        match self {
+            Self::ZhCn => zh_cn,
+            Self::ZhTw => zh_tw,
+            Self::Ja => ja,
+            Self::En => en,
+        }
+    }
+
     /// Returns the static localized string table for this locale.
     pub const fn strings(self) -> &'static Strings {
         match self {
@@ -438,6 +455,15 @@ pub struct Strings {
     pub tip_save: &'static str,
     pub lightbox_default_title: &'static str,
     pub toast_max_nested_depth: &'static str,
+    pub tip_sidebar: &'static str,
+    pub fallback_action: &'static str,
+    pub loading_image: &'static str,
+    pub empty_items: &'static str,
+    pub empty_pages: &'static str,
+    pub native_surface_unavailable: &'static str,
+    pub fallback_folder_hint: &'static str,
+    pub fallback_folder_subtitle: &'static str,
+    pub fallback_binary_subtitle: &'static str,
 }
 
 impl Strings {

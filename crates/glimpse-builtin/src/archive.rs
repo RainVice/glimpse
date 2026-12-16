@@ -277,9 +277,10 @@ fn extract_entry_to_temp(
 fn render_archive(
     probe: &FileProbe,
     session: &ArchiveSession,
-    _ctx: &RenderContext,
+    ctx: &RenderContext,
     cancel: &CancelToken,
 ) -> Result<PluginView> {
+    let locale = crate::locale_of(ctx);
     let mut entries = list_entries(&probe.path, &probe.file_name, cancel)?;
     let total_uncompressed: u64 = entries.iter().map(|e| e.size).sum();
     let entry_count = entries.len();
@@ -300,7 +301,7 @@ fn render_archive(
     let columns = vec![
         GridColumn {
             id: "0".into(),
-            label: "Path".into(),
+            label: locale.tr("路径", "路徑", "パス", "Path").into(),
             width_weight: 3.5,
             min_width: 180.0,
             max_width: None,
@@ -309,7 +310,7 @@ fn render_archive(
         },
         GridColumn {
             id: "1".into(),
-            label: "Size".into(),
+            label: locale.tr("大小", "大小", "サイズ", "Size").into(),
             width_weight: 1.0,
             min_width: 76.0,
             max_width: Some(120.0),
@@ -385,7 +386,16 @@ fn render_archive(
         striped: true,
         compact: true,
         show_header: true,
-        empty_message: Some("Archive is empty".into()),
+        empty_message: Some(
+            locale
+                .tr(
+                    "压缩包为空",
+                    "壓縮檔為空",
+                    "アーカイブは空です",
+                    "Archive is empty",
+                )
+                .into(),
+        ),
         on_sort: Some(EventTarget::plugin("sort")),
     };
 
@@ -419,24 +429,32 @@ fn render_archive(
 
     let mut view = PluginView::new(PLUGIN_ID, &probe.file_name, body);
     view.title_icon = Some(IconToken::Archive);
+    let items_unit = locale.tr("项", "項", "項目", "items");
+    let entries_unit = locale.tr("个条目", "個項目", "件", "entries");
     view.subtitle = Some(format!(
-        "{entry_count} items · {}",
+        "{entry_count} {items_unit} · {}",
         format_bytes(probe.file_size)
     ));
     view.session_state = serde_json::to_string(session).ok();
     view.status_items.push(StatusItem::left(
         "arc-items",
-        format!("{entry_count} entries"),
+        format!("{entry_count} {entries_unit}"),
     ));
     if total_uncompressed > 0 {
         view.status_items.push(StatusItem::right(
             "arc-uncomp",
-            format!("Uncompressed {}", format_bytes(total_uncompressed)),
+            format!(
+                "{} {}",
+                locale.tr("解压后", "解壓後", "展開後", "Uncompressed"),
+                format_bytes(total_uncompressed)
+            ),
         ));
     }
     view.inspector_sections.push(InspectorSection {
         id: "builtin.archive.info".into(),
-        title: "Archive".into(),
+        title: locale
+            .tr("压缩包", "壓縮檔", "アーカイブ", "Archive")
+            .into(),
         priority: 10,
         fields: vec![
             InspectorField::kv("Entries", entry_count.to_string()),

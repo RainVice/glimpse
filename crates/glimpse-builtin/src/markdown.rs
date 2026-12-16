@@ -65,6 +65,7 @@ fn render_md(
     cancel: &CancelToken,
     external_hl: Option<ExternalHighlightFn<'_>>,
 ) -> Result<PluginView> {
+    let locale = crate::locale_of(ctx);
     let (bytes, truncated) = read_bounded(&probe.path, MAX_MD_BYTES)?;
     if cancel.is_cancelled() {
         anyhow::bail!("cancelled");
@@ -81,14 +82,14 @@ fn render_md(
         options: vec![
             SegmentOption {
                 value: "preview".into(),
-                label: "Preview".into(),
+                label: locale.tr("预览", "預覽", "プレビュー", "Preview").into(),
                 icon: Some(IconToken::Eye),
                 tooltip: None,
                 action: EventTarget::plugin_with("set_mode", "preview"),
             },
             SegmentOption {
                 value: "source".into(),
-                label: "Source".into(),
+                label: locale.tr("源码", "原始碼", "ソース", "Source").into(),
                 icon: Some(IconToken::Code),
                 tooltip: None,
                 action: EventTarget::plugin_with("set_mode", "source"),
@@ -129,8 +130,15 @@ fn render_md(
             text: md_text,
             toast: None,
         });
-        view.status_items
-            .push(StatusItem::left("md", "Markdown Source"));
+        view.status_items.push(StatusItem::left(
+            "md",
+            locale.tr(
+                "Markdown 源码",
+                "Markdown 原始碼",
+                "Markdown ソース",
+                "Markdown Source",
+            ),
+        ));
         view.status_items.push(StatusItem::right("enc", encoding));
         return Ok(view);
     }
@@ -140,7 +148,16 @@ fn render_md(
         id: MD_LIST_ID.into(),
         items,
         fixed_item_height: None,
-        empty_message: Some("Empty Markdown document".into()),
+        empty_message: Some(
+            locale
+                .tr(
+                    "空白 Markdown 文档",
+                    "空白 Markdown 文件",
+                    "空の Markdown ドキュメント",
+                    "Empty Markdown document",
+                )
+                .into(),
+        ),
         max_content_width: Some(820.0),
         padding_x: Some(32.0),
         padding_y: Some(24.0),
@@ -192,7 +209,7 @@ fn render_md(
             .collect();
         view.left_sidebar = Some(SidebarSlot {
             id: "builtin-md-toc".into(),
-            title: Some("Contents".into()),
+            title: Some(locale.tr("目录", "目錄", "目次", "Contents").into()),
             default_width: 220.0,
             min_width: 160.0,
             max_width: 340.0,
@@ -214,12 +231,19 @@ fn render_md(
     if !headings.is_empty() {
         view.status_items.push(StatusItem::left(
             "toc-count",
-            format!("{} headings", headings.len()),
+            format!(
+                "{} {}",
+                headings.len(),
+                locale.tr("个标题", "個標題", "見出し", "headings")
+            ),
         ));
     }
     view.status_items.push(StatusItem::right("enc", encoding));
     if truncated {
-        let mut st = StatusItem::left("trunc", "Truncated");
+        let mut st = StatusItem::left(
+            "trunc",
+            locale.tr("已截断", "已截斷", "省略あり", "Truncated"),
+        );
         st.tone = UiTone::Warning;
         view.status_items.push(st);
     }

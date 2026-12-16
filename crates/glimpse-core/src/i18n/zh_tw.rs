@@ -263,4 +263,13 @@ pub(super) const ZH_TW: Strings = Strings {
     tip_save: "另存新檔…",
     lightbox_default_title: "圖片與圖表預覽",
     toast_max_nested_depth: "已達最大巢狀預覽層級",
+    tip_sidebar: "側邊欄",
+    fallback_action: "操作",
+    loading_image: "正在載入圖片…",
+    empty_items: "無內容",
+    empty_pages: "無可顯示頁面",
+    native_surface_unavailable: "原生渲染元件無法使用",
+    fallback_folder_hint: "請安裝資料夾預覽外掛以瀏覽目錄樹。",
+    fallback_folder_subtitle: "資料夾",
+    fallback_binary_subtitle: "二進位 / 未知類型",
 };
