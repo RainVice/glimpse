@@ -295,11 +295,11 @@ impl WorkerClient {
         }
     }
 
-    /// Returns `true` when at least one external plugin manifest is installed.
+    /// Returns `true` when at least one enabled external plugin manifest is installed.
     pub fn has_external_plugins(&self) -> bool {
         self.registry
             .read()
-            .map(|r| !r.list().is_empty())
+            .map(|r| r.list().iter().any(|p| p.enabled))
             .unwrap_or(false)
     }
 

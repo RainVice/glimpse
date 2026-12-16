@@ -31,7 +31,8 @@ pub use hotkeys::{
 };
 pub use i18n::{Locale, Strings};
 pub use plugin::{
-    CapabilityDecl, ManifestError, PluginManifest, PluginPermission, PluginRuntime, TargetMatchKind,
+    CapabilityDecl, ManifestError, PluginManifest, PluginPermission, PluginRuntime,
+    RETIRED_BUILTIN_PLUGIN_IDS, TargetMatchKind, is_retired_builtin_plugin,
 };
 pub use plugin_prefs::{
     MAX_KEYS_PER_PLUGIN, MAX_PREF_KEY_BYTES, MAX_PREF_PLUGINS, MAX_PREF_VALUE_BYTES,

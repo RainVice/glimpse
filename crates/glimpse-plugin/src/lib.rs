@@ -214,10 +214,11 @@ impl PluginRegistry {
             {
                 continue;
             }
+            let enabled = !glimpse_core::is_retired_builtin_plugin(&manifest.id);
             self.plugins.push(InstalledPlugin {
                 manifest,
                 root_dir: path,
-                enabled: true,
+                enabled,
             });
             discovered += 1;
         }
@@ -859,6 +860,37 @@ extensions = ["demo"]
         assert_eq!(matched.len(), 2);
         assert_eq!(matched[0].0.manifest.id, "community.high");
         assert_eq!(matched[1].0.manifest.id, "community.low");
+
+        // Retired official built-in plugins remain visible in `list()` for cleanup,
+        // but are disabled automatically so they never shadow `glimpse-builtin`.
+        fs::create_dir_all(dir.join("dev.glimpse.image")).unwrap();
+        fs::write(
+            dir.join("dev.glimpse.image/manifest.toml"),
+            r#"
+id = "dev.glimpse.image"
+name = "Legacy Image"
+version = "1.0.0-alpha.9"
+runtime = "native"
+entry = "libimg.so"
+
+[[capabilities]]
+name = "preview.open"
+priority = 100
+extensions = ["demo"]
+"#,
+        )
+        .unwrap();
+        let mut reg2 = PluginRegistry::new();
+        assert_eq!(reg2.scan_dir(&dir).unwrap(), 3);
+        assert_eq!(reg2.list().len(), 3);
+        assert!(reg2.find_by_id("dev.glimpse.image").is_none());
+        let matched2 = reg2.match_for_probe(&probe, cap::PREVIEW_OPEN);
+        assert_eq!(matched2.len(), 2);
+        assert!(
+            matched2
+                .iter()
+                .all(|(p, _)| p.manifest.id != "dev.glimpse.image")
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

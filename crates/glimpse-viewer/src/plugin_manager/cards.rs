@@ -9,7 +9,16 @@ use crate::{
     viewer_lifecycle::resolve_theme_mode,
 };
 
-use super::{CategoryFilter, DisplayPluginRow, MutationKind, PluginManagerWindow};
+use super::{BatchKind, CategoryFilter, DisplayPluginRow, MutationKind, PluginManagerWindow};
+
+struct BannerSpec {
+    id: &'static str,
+    icon: LucideIcon,
+    tint_fg: Hsla,
+    tint_bg: Hsla,
+    title: &'static str,
+    desc: &'static str,
+}
 
 impl PluginManagerWindow {
     pub(super) fn render_sidebar(
@@ -217,6 +226,68 @@ impl PluginManagerWindow {
             .into_any_element()
     }
 
+    fn render_banner_card(
+        spec: BannerSpec,
+        action: AnyElement,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let fg = cx.theme().foreground;
+        let muted = cx.theme().muted_foreground;
+        div()
+            .id(spec.id)
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .w_full()
+            .px_3()
+            .py_3()
+            .rounded(px(10.0))
+            .bg(spec.tint_bg)
+            .border_1()
+            .border_color(spec.tint_fg.opacity(0.30))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_start()
+                    .gap_3()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .child(
+                        div()
+                            .w(px(34.0))
+                            .h(px(34.0))
+                            .rounded(px(9.0))
+                            .bg(spec.tint_fg.opacity(0.16))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .flex_shrink_0()
+                            .child(Icon::new(spec.icon).size(px(16.0)).text_color(spec.tint_fg)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.0))
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(fg)
+                                    .child(spec.title),
+                            )
+                            .child(div().text_xs().text_color(muted).child(spec.desc)),
+                    ),
+            )
+            .child(action)
+            .into_any_element()
+    }
+
     fn render_core_pack_banner(
         &self,
         all_rows: &[DisplayPluginRow],
@@ -226,14 +297,15 @@ impl PluginManagerWindow {
             .iter()
             .filter(|r| r.bundled && r.installed_version.is_none() && r.download_asset.is_some())
             .collect();
-        let active_core_batch = self.batch_progress.as_ref().filter(|b| b.is_core_pack);
+        let active_core_batch = self
+            .batch_progress
+            .as_ref()
+            .filter(|b| b.kind == BatchKind::CorePack);
         if missing_core.is_empty() && active_core_batch.is_none() {
             return None;
         }
 
         let s = self.locale.strings();
-        let fg = cx.theme().foreground;
-        let muted = cx.theme().muted_foreground;
         let (_, accent_fg, accent_bg) = active_accent_colors(cx);
         let total_size: u64 = missing_core
             .iter()
@@ -259,77 +331,105 @@ impl PluginManagerWindow {
             format!("{} ({})", s.pm_btn_install_core, missing_core.len())
         };
 
-        Some(
-            div()
-                .id("pm-core-pack-banner")
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap_3()
-                .w_full()
-                .px_3()
-                .py_3()
-                .rounded(px(10.0))
-                .bg(accent_bg)
-                .border_1()
-                .border_color(accent_fg.opacity(0.28))
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_start()
-                        .gap_3()
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .child(
-                            div()
-                                .w(px(34.0))
-                                .h(px(34.0))
-                                .rounded(px(9.0))
-                                .bg(accent_fg.opacity(0.16))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .flex_shrink_0()
-                                .child(
-                                    Icon::new(LucideIcon::Sparkles)
-                                        .size(px(16.0))
-                                        .text_color(accent_fg),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(3.0))
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(fg)
-                                        .child(s.pm_core_pack_title),
-                                )
-                                .child(
-                                    div().text_xs().text_color(muted).child(s.pm_core_pack_desc),
-                                ),
-                        ),
+        let btn = Button::new("pm-btn-install-core-pack")
+            .with_variant(ButtonVariant::Primary)
+            .compact()
+            .icon(LucideIcon::Download)
+            .label(btn_label)
+            .disabled(self.is_batch_running())
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.install_core_pack(cx);
+            }))
+            .into_any_element();
+
+        Some(Self::render_banner_card(
+            BannerSpec {
+                id: "pm-core-pack-banner",
+                icon: LucideIcon::Sparkles,
+                tint_fg: accent_fg,
+                tint_bg: accent_bg,
+                title: s.pm_core_pack_title,
+                desc: s.pm_core_pack_desc,
+            },
+            btn,
+            cx,
+        ))
+    }
+
+    fn render_retired_builtin_banner(
+        &self,
+        all_rows: &[DisplayPluginRow],
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let retired_count = all_rows
+            .iter()
+            .filter(|r| r.retired_builtin && r.installed_version.is_some())
+            .count();
+        let active_clean_batch = self
+            .batch_progress
+            .as_ref()
+            .filter(|b| b.kind == BatchKind::CleanRetired);
+        if retired_count == 0 && active_clean_batch.is_none() {
+            return None;
+        }
+
+        let warn_fg = Hsla::from(rgb(if self.dark_mode { 0xFBBF24 } else { 0xD97706 }));
+        let warn_bg = Hsla::from(rgb(0xF59E0B)).opacity(if self.dark_mode { 0.14 } else { 0.10 });
+        let title = self.locale.tr(
+            "检测到已内置的旧版官方插件",
+            "偵測到已內建的舊版官方外掛",
+            "本体内蔵済みの旧公式プラグインがあります",
+            "Retired built-in official plugins detected",
+        );
+        let desc = self.locale.tr(
+            "这些日常格式已内置于 Glimpse 主程序，对应旧版外部插件已自动停用（不再干扰新版内置预览），可一键移除释放磁盘空间。",
+            "這些日常格式已內建於 Glimpse 主程式，對應舊版外部外掛已自動停用（不再干擾新版內建預覽），可一鍵移除釋放磁碟空間。",
+            "これらの基本形式は Glimpse 本体に内蔵され、旧プラグインは自動無効化されています。ワンクリックで削除して容量を解放できます。",
+            "These everyday formats are now built into Glimpse core. The legacy external copies are disabled automatically and can be safely removed.",
+        );
+        let btn_label = if let Some(bp) = active_clean_batch {
+            format!(
+                "{} ({}/{}) · {}",
+                self.locale.tr("正在移除", "正在移除", "削除中", "Removing"),
+                bp.done + 1,
+                bp.total,
+                bp.current_name
+            )
+        } else {
+            format!(
+                "{} ({retired_count})",
+                self.locale.tr(
+                    "移除已内置旧插件",
+                    "移除已內建舊外掛",
+                    "旧プラグインを一括削除",
+                    "Remove Retired Plugins",
                 )
-                .child(
-                    Button::new("pm-btn-install-core-pack")
-                        .with_variant(ButtonVariant::Primary)
-                        .compact()
-                        .icon(LucideIcon::Download)
-                        .label(btn_label)
-                        .disabled(self.is_batch_running())
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.install_core_pack(cx);
-                        })),
-                )
-                .into_any_element(),
-        )
+            )
+        };
+
+        let btn = Button::new("pm-btn-clean-retired")
+            .with_variant(ButtonVariant::Secondary)
+            .compact()
+            .icon(LucideIcon::Trash)
+            .label(btn_label)
+            .disabled(self.is_batch_running())
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.remove_retired_builtin_plugins(cx);
+            }))
+            .into_any_element();
+
+        Some(Self::render_banner_card(
+            BannerSpec {
+                id: "pm-retired-builtin-banner",
+                icon: LucideIcon::TriangleAlert,
+                tint_fg: warn_fg,
+                tint_bg: warn_bg,
+                title,
+                desc,
+            },
+            btn,
+            cx,
+        ))
     }
 
     pub(super) fn render_plugin_list(
@@ -489,6 +589,13 @@ impl PluginManagerWindow {
             {
                 list = list.child(banner);
             }
+            if self.active_tab == PluginManagerTab::Installed
+                && q.is_empty()
+                && self.category == CategoryFilter::All
+                && let Some(banner) = self.render_retired_builtin_banner(all_rows, cx)
+            {
+                list = list.child(banner);
+            }
             let card_bg = cx
                 .theme()
                 .secondary
@@ -498,7 +605,15 @@ impl PluginManagerWindow {
                 .secondary
                 .opacity(if self.dark_mode { 0.42 } else { 0.36 });
             let warn_fg = Hsla::from(rgb(if self.dark_mode { 0xFBBF24 } else { 0xD97706 }));
+            let warn_bg =
+                Hsla::from(rgb(0xF59E0B)).opacity(if self.dark_mode { 0.22 } else { 0.14 });
             let ok_fg = Hsla::from(rgb(if self.dark_mode { 0x34D399 } else { 0x059669 }));
+            let retired_badge_label = self.locale.tr(
+                "已内置 · 可移除",
+                "已內建 · 可移除",
+                "内蔵済み・削除可",
+                "Built-in · Removable",
+            );
 
             for row in filtered {
                 let is_busy = self.busy_plugins.contains(&row.id);
@@ -510,6 +625,19 @@ impl PluginManagerWindow {
                     .items_center()
                     .gap(px(5.0))
                     .flex_wrap();
+                if row.retired_builtin {
+                    badges = badges.child(
+                        div()
+                            .px(px(6.0))
+                            .py(px(1.0))
+                            .rounded_full()
+                            .bg(warn_bg)
+                            .text_size(px(10.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(warn_fg)
+                            .child(retired_badge_label),
+                    );
+                }
                 if row.official {
                     badges = badges.child(
                         div()
@@ -646,7 +774,7 @@ impl PluginManagerWindow {
                                 );
                             })),
                     );
-                } else if row.installed_version.is_some() {
+                } else if row.installed_version.is_some() && !row.retired_builtin {
                     btn_row = btn_row.child(
                         div()
                             .flex()
@@ -666,7 +794,9 @@ impl PluginManagerWindow {
                             )
                             .child(s.pm_btn_installed),
                     );
-                } else if let Some(asset) = row.download_asset.clone() {
+                } else if !row.retired_builtin
+                    && let Some(asset) = row.download_asset.clone()
+                {
                     let pid = row.id.clone();
                     let pname = row.name.clone();
                     btn_row = btn_row.child(
@@ -695,17 +825,29 @@ impl PluginManagerWindow {
                 if row.installed_version.is_some() {
                     let pid = row.id.clone();
                     let pname = row.name.clone();
-                    btn_row = btn_row.child(
+                    let mut uninst_btn =
                         Button::new(ElementId::Name(format!("pm-uninst-{}", row.id).into()))
-                            .with_variant(ButtonVariant::Ghost)
+                            .with_variant(if row.retired_builtin {
+                                ButtonVariant::Secondary
+                            } else {
+                                ButtonVariant::Ghost
+                            })
                             .compact()
                             .icon(LucideIcon::Trash)
-                            .tooltip(s.pm_btn_uninstall)
                             .disabled(is_busy || self.is_batch_running())
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.uninstall_plugin(pid.clone(), pname.clone(), cx);
-                            })),
-                    );
+                            }));
+                    if row.retired_builtin {
+                        uninst_btn = uninst_btn.label(if is_busy {
+                            s.pm_btn_working
+                        } else {
+                            s.pm_btn_uninstall
+                        });
+                    } else {
+                        uninst_btn = uninst_btn.tooltip(s.pm_btn_uninstall);
+                    }
+                    btn_row = btn_row.child(uninst_btn);
                 }
 
                 let card = div()

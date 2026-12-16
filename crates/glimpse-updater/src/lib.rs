@@ -461,6 +461,9 @@ pub fn compute_plugin_updates(
 
     let mut updates = Vec::new();
     for entry in &index.plugins {
+        if glimpse_core::is_retired_builtin_plugin(&entry.id) {
+            continue;
+        }
         let Some(local) = installed_map.get(entry.id.as_str()) else {
             continue;
         };
@@ -502,7 +505,21 @@ mod tests {
 
     #[test]
     fn detects_plugin_updates_for_current_platform() {
-        let manifest = PluginManifest::from_toml_str(
+        let active_manifest = PluginManifest::from_toml_str(
+            r#"
+id = "dev.glimpse.office"
+name = "Office"
+version = "0.2.1"
+runtime = "native"
+entry = "libglimpse_plugin_office.so"
+
+[[capabilities]]
+name = "preview.open"
+extensions = ["docx"]
+"#,
+        )
+        .unwrap();
+        let retired_manifest = PluginManifest::from_toml_str(
             r#"
 id = "dev.glimpse.markdown"
 name = "Markdown"
@@ -516,13 +533,13 @@ extensions = ["md"]
 "#,
         )
         .unwrap();
-        let installed = vec![manifest];
+        let installed = vec![active_manifest, retired_manifest];
 
         let mut targets = HashMap::new();
         targets.insert(
             current_plugin_target_key().to_string(),
             ReleaseAsset {
-                url: "https://example.com/md.glimpseplugin".into(),
+                url: "https://example.com/office.glimpseplugin".into(),
                 size: 1024,
                 sha256: Some("a".repeat(64)),
             },
@@ -530,29 +547,49 @@ extensions = ["md"]
         let index = PluginRegistryIndex {
             schema_version: 1,
             generated_at: None,
-            plugins: vec![RegistryPluginEntry {
-                id: "dev.glimpse.markdown".into(),
-                name: Some("Markdown Viewer".into()),
-                name_i18n: HashMap::new(),
-                description: None,
-                description_i18n: HashMap::new(),
-                category: Some("document".into()),
-                extensions: vec!["md".into()],
-                bundled: true,
-                repo: "RainVice/glimpse-plugin".into(),
-                homepage: "https://github.com/RainVice/glimpse-plugin".into(),
-                latest_version: Some("1.0.0-alpha.1".into()),
-                release_tag: Some("v1.0.0-alpha.1".into()),
-                published_at: None,
-                min_glimpse_version: None,
-                targets,
-            }],
+            plugins: vec![
+                RegistryPluginEntry {
+                    id: "dev.glimpse.office".into(),
+                    name: Some("Office Viewer".into()),
+                    name_i18n: HashMap::new(),
+                    description: None,
+                    description_i18n: HashMap::new(),
+                    category: Some("office".into()),
+                    extensions: vec!["docx".into()],
+                    bundled: true,
+                    repo: "RainVice/glimpse-plugin".into(),
+                    homepage: "https://github.com/RainVice/glimpse-plugin".into(),
+                    latest_version: Some("1.0.0-alpha.12".into()),
+                    release_tag: Some("v1.0.0-alpha.12".into()),
+                    published_at: None,
+                    min_glimpse_version: None,
+                    targets: targets.clone(),
+                },
+                RegistryPluginEntry {
+                    id: "dev.glimpse.markdown".into(),
+                    name: Some("Markdown Viewer".into()),
+                    name_i18n: HashMap::new(),
+                    description: None,
+                    description_i18n: HashMap::new(),
+                    category: Some("document".into()),
+                    extensions: vec!["md".into()],
+                    bundled: true,
+                    repo: "RainVice/glimpse-plugin".into(),
+                    homepage: "https://github.com/RainVice/glimpse-plugin".into(),
+                    latest_version: Some("1.0.0-alpha.12".into()),
+                    release_tag: Some("v1.0.0-alpha.12".into()),
+                    published_at: None,
+                    min_glimpse_version: None,
+                    targets,
+                },
+            ],
         };
 
         let updates = compute_plugin_updates(&installed, &index, Locale::En);
         assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].id, "dev.glimpse.office");
         assert_eq!(updates[0].current_version, "0.2.1");
-        assert_eq!(updates[0].latest_version, "1.0.0-alpha.1");
+        assert_eq!(updates[0].latest_version, "1.0.0-alpha.12");
     }
 
     #[test]

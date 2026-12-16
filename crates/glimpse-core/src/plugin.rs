@@ -5,6 +5,25 @@ use thiserror::Error;
 
 use crate::FileProbe;
 
+/// Official early-v2 plugins whose everyday formats are now built directly into `glimpse-builtin`.
+/// Locally installed legacy copies are automatically disabled during routing so they never shadow
+/// built-in previews, while remaining visible in Plugin Manager for user-initiated cleanup.
+pub const RETIRED_BUILTIN_PLUGIN_IDS: &[&str] = &[
+    "dev.glimpse.folder",
+    "dev.glimpse.font",
+    "dev.glimpse.formatter",
+    "dev.glimpse.html",
+    "dev.glimpse.image",
+    "dev.glimpse.markdown",
+    "dev.glimpse.pdf",
+    "dev.glimpse.text",
+];
+
+/// Returns `true` if `plugin_id` is one of the 8 retired official plugins built into Glimpse core.
+pub fn is_retired_builtin_plugin(plugin_id: &str) -> bool {
+    RETIRED_BUILTIN_PLUGIN_IDS.contains(&plugin_id)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PluginRuntime {

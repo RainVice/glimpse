@@ -70,12 +70,19 @@ impl CategoryFilter {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum BatchKind {
+    CorePack,
+    UpdateAll,
+    CleanRetired,
+}
+
 #[derive(Debug, Clone)]
 struct BatchProgress {
     done: usize,
     total: usize,
     current_name: String,
-    is_core_pack: bool,
+    kind: BatchKind,
 }
 
 #[derive(Debug)]
@@ -95,7 +102,7 @@ enum ManagerAsyncResult {
     BatchProgress(BatchProgress),
     BatchCompleted {
         installed_count: usize,
-        is_core_pack: bool,
+        kind: BatchKind,
         errors: Vec<String>,
     },
 }
@@ -117,6 +124,7 @@ struct DisplayPluginRow {
     homepage: Option<String>,
     bundled: bool,
     official: bool,
+    retired_builtin: bool,
     installed_version: Option<String>,
     latest_version: Option<String>,
     download_asset: Option<ReleaseAsset>,
@@ -399,6 +407,9 @@ impl PluginManagerWindow {
 
         if let Some(index) = &self.catalog {
             for entry in &index.plugins {
+                if glimpse_core::is_retired_builtin_plugin(&entry.id) {
+                    continue;
+                }
                 seen_ids.insert(entry.id.clone());
                 rows.push(row_from_registry(
                     entry,
@@ -408,11 +419,12 @@ impl PluginManagerWindow {
             }
         }
 
-        // Also include locally installed third-party plugins not present in remote index.json.
+        // Also include locally installed third-party or retired built-in plugins not in remote index.json.
         for local in &self.installed {
             if seen_ids.contains(&local.manifest.id) {
                 continue;
             }
+            let retired_builtin = glimpse_core::is_retired_builtin_plugin(&local.manifest.id);
             let exts: Vec<String> = local
                 .manifest
                 .capabilities
@@ -420,19 +432,33 @@ impl PluginManagerWindow {
                 .flat_map(|c| c.extensions.iter().cloned())
                 .take(8)
                 .collect();
+            let description = if retired_builtin {
+                self.locale
+                    .tr(
+                        "该格式现已内置于 Glimpse 主程序，此旧版外部插件已自动停用，可直接卸载释放空间。",
+                        "該格式現已內建於 Glimpse 主程式，此舊版外部外掛已自動停用，可直接解除安裝釋放空間。",
+                        "この形式は Glimpse 本体に内蔵済みのため旧プラグインは自動無効化されています。安全に削除できます。",
+                        "Now built directly into Glimpse core. This legacy external plugin is disabled automatically and can be safely uninstalled.",
+                    )
+                    .to_string()
+            } else {
+                local.manifest.description.clone()
+            };
             rows.push(DisplayPluginRow {
                 id: local.manifest.id.clone(),
                 name: local.manifest.name.clone(),
-                description: local.manifest.description.clone(),
+                description,
                 category: None,
                 extensions: exts,
                 homepage: local.manifest.repository.clone(),
                 bundled: false,
-                official: local
-                    .manifest
-                    .repository
-                    .as_deref()
-                    .is_some_and(|r| r.contains("RainVice/glimpse-plugin")),
+                official: retired_builtin
+                    || local
+                        .manifest
+                        .repository
+                        .as_deref()
+                        .is_some_and(|r| r.contains("RainVice/glimpse-plugin")),
+                retired_builtin,
                 installed_version: Some(local.manifest.version.clone()),
                 latest_version: None,
                 download_asset: None,
@@ -443,6 +469,7 @@ impl PluginManagerWindow {
         rows.sort_by(|a, b| {
             b.has_update
                 .cmp(&a.has_update)
+                .then_with(|| b.retired_builtin.cmp(&a.retired_builtin))
                 .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
         });
         rows
@@ -555,8 +582,10 @@ impl PluginManagerWindow {
                 );
 
             if has_update_btn {
-                let (label, tooltip) = if let Some(bp) =
-                    self.batch_progress.as_ref().filter(|b| !b.is_core_pack)
+                let (label, tooltip) = if let Some(bp) = self
+                    .batch_progress
+                    .as_ref()
+                    .filter(|b| b.kind == BatchKind::UpdateAll)
                 {
                     let compact = format!("{} ({}/{})", s.pm_batch_progress, bp.done + 1, bp.total);
                     let full = format!("{compact} · {}", bp.current_name);
@@ -823,6 +852,7 @@ fn row_from_registry(
         },
         bundled: entry.bundled,
         official: entry.repo.eq_ignore_ascii_case("RainVice/glimpse-plugin"),
+        retired_builtin: false,
         installed_version,
         latest_version,
         download_asset,

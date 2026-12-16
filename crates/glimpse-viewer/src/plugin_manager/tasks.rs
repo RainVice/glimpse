@@ -13,7 +13,8 @@ use tracing::{info, warn};
 use crate::settings_view::AppUpdateUiState;
 
 use super::{
-    BatchProgress, ManagerAsyncResult, MutationKind, PluginManagerWindow, load_installed_sorted,
+    BatchKind, BatchProgress, ManagerAsyncResult, MutationKind, PluginManagerWindow,
+    load_installed_sorted,
 };
 
 impl PluginManagerWindow {
@@ -177,17 +178,22 @@ impl PluginManagerWindow {
                 }
                 ManagerAsyncResult::BatchCompleted {
                     installed_count,
-                    is_core_pack,
+                    kind,
                     errors,
                 } => {
                     self.batch_progress = None;
                     self.busy_plugins.clear();
                     self.installed = load_installed_sorted();
                     if errors.is_empty() {
-                        let label = if is_core_pack {
-                            s.pm_toast_core_installed
-                        } else {
-                            s.pm_toast_all_updated
+                        let label = match kind {
+                            BatchKind::CorePack => s.pm_toast_core_installed,
+                            BatchKind::UpdateAll => s.pm_toast_all_updated,
+                            BatchKind::CleanRetired => self.locale.tr(
+                                "已移除已内置旧插件",
+                                "已移除已內建舊外掛",
+                                "内蔵済みの旧プラグインを削除しました",
+                                "Removed retired built-in plugins",
+                            ),
                         };
                         self.status_notice = Some(format!("{label} ({installed_count})"));
                     } else {
@@ -281,7 +287,7 @@ impl PluginManagerWindow {
     fn run_batch_install(
         &mut self,
         targets: Vec<(String, String, ReleaseAsset)>,
-        is_core_pack: bool,
+        kind: BatchKind,
         cx: &mut Context<Self>,
     ) {
         if self.is_batch_running() || targets.is_empty() {
@@ -293,7 +299,7 @@ impl PluginManagerWindow {
             done: 0,
             total,
             current_name: first_name,
-            is_core_pack,
+            kind,
         });
         for (id, _, _) in &targets {
             self.busy_plugins.insert(id.clone());
@@ -311,7 +317,7 @@ impl PluginManagerWindow {
                         done: idx,
                         total,
                         current_name: name,
-                        is_core_pack,
+                        kind,
                     }));
                     wake.notify();
                     match download_and_extract_single(&id, &asset) {
@@ -322,7 +328,7 @@ impl PluginManagerWindow {
                 notify_plugins_reloaded();
                 let _ = tx.send(ManagerAsyncResult::BatchCompleted {
                     installed_count: succeeded,
-                    is_core_pack,
+                    kind,
                     errors,
                 });
                 wake.notify();
@@ -338,7 +344,7 @@ impl PluginManagerWindow {
             .filter(|r| r.has_update)
             .filter_map(|r| r.download_asset.map(|a| (r.id, r.name, a)))
             .collect();
-        self.run_batch_install(targets, false, cx);
+        self.run_batch_install(targets, BatchKind::UpdateAll, cx);
     }
 
     pub(super) fn install_core_pack(&mut self, cx: &mut Context<Self>) {
@@ -348,7 +354,68 @@ impl PluginManagerWindow {
             .filter(|r| r.bundled && r.installed_version.is_none())
             .filter_map(|r| r.download_asset.map(|a| (r.id, r.name, a)))
             .collect();
-        self.run_batch_install(targets, true, cx);
+        self.run_batch_install(targets, BatchKind::CorePack, cx);
+    }
+
+    pub(super) fn remove_retired_builtin_plugins(&mut self, cx: &mut Context<Self>) {
+        let targets: Vec<(String, String)> = self
+            .installed
+            .iter()
+            .filter(|p| glimpse_core::is_retired_builtin_plugin(&p.manifest.id))
+            .map(|p| (p.manifest.id.clone(), p.manifest.name.clone()))
+            .collect();
+        if self.is_batch_running() || targets.is_empty() {
+            return;
+        }
+        let total = targets.len();
+        let first_name = targets[0].1.clone();
+        self.batch_progress = Some(BatchProgress {
+            done: 0,
+            total,
+            current_name: first_name,
+            kind: BatchKind::CleanRetired,
+        });
+        for (id, _) in &targets {
+            self.busy_plugins.insert(id.clone());
+        }
+        let tx = self.async_tx.clone();
+        let wake = Arc::clone(&self.async_wake);
+        std::thread::Builder::new()
+            .name("glimpse-pm-clean-retired".to_string())
+            .spawn(move || {
+                release_preview_workers();
+                let plugins_dir = default_plugins_dir();
+                let mut removed = 0usize;
+                let mut errors = Vec::new();
+                for (idx, (id, name)) in targets.into_iter().enumerate() {
+                    let _ = tx.send(ManagerAsyncResult::BatchProgress(BatchProgress {
+                        done: idx,
+                        total,
+                        current_name: name,
+                        kind: BatchKind::CleanRetired,
+                    }));
+                    wake.notify();
+                    match glimpse_plugin::uninstall_plugin(&id, &plugins_dir) {
+                        Ok(()) => {
+                            info!(id = %id, "removed retired built-in plugin");
+                            removed += 1;
+                        }
+                        Err(err) => {
+                            warn!(id = %id, error = %err, "failed to remove retired built-in plugin");
+                            errors.push(format!("{id}: {err}"));
+                        }
+                    }
+                }
+                notify_plugins_reloaded();
+                let _ = tx.send(ManagerAsyncResult::BatchCompleted {
+                    installed_count: removed,
+                    kind: BatchKind::CleanRetired,
+                    errors,
+                });
+                wake.notify();
+            })
+            .ok();
+        cx.notify();
     }
 }
 
